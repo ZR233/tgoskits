@@ -1,3 +1,5 @@
+pub mod common;
+
 use std::{ptr::NonNull, sync::Mutex};
 
 #[cfg(feature = "pci")]
@@ -46,6 +48,7 @@ fn optional_pci_binding_info_can_be_empty() {
             interrupt_pin: 0,
             interrupt_line: 0,
             dma_coherent: false,
+            iommu: None,
             intx_route: None,
         },
         PciIrqRequirement::Optional,
@@ -64,6 +67,7 @@ fn required_pci_binding_info_reports_unresolved_irq() {
             interrupt_pin: 0,
             interrupt_line: 0,
             dma_coherent: false,
+            iommu: None,
             intx_route: None,
         },
         PciIrqRequirement::Required,

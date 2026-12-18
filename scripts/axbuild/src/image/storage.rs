@@ -16,7 +16,7 @@ use super::{
     spec::ImageSpecRef,
 };
 use crate::support::download::{
-    DownloadOutcome, acquire_path_lock, download_file_verified_sha256, http_client,
+    DownloadOutcome, PathLock, acquire_path_lock, download_file_verified_sha256, http_client,
 };
 
 pub const REGISTRY_FILENAME: &str = "images.toml";
@@ -84,14 +84,29 @@ impl Storage {
     }
 
     pub async fn pull_rootfs_image(&self, spec: ImageSpecRef<'_>) -> anyhow::Result<PathBuf> {
+        self.pull_rootfs_image_with_prepare(spec, |_| Ok(())).await
+    }
+
+    /// Prepare a fresh extraction in place before publishing it. Reused images
+    /// are returned unchanged. The callback runs under the destination image's
+    /// lock and must not acquire that lock again.
+    pub(crate) async fn pull_rootfs_image_with_prepare(
+        &self,
+        spec: ImageSpecRef<'_>,
+        prepare_new: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<PathBuf> {
         let image = self.resolve_image(spec)?;
         ensure_rootfs_image_name(&image.name)?;
         let archive_path = self.download_dir.join(image_archive_filename(image, spec));
         let archive_outcome = self.ensure_archive(image, &archive_path).await?;
         let rootfs_path = self.extract_dir.join(&image.name);
-        let _lock = acquire_path_lock(&rootfs_path).await?;
+        let image_lock = acquire_path_lock(&rootfs_path).await?;
+        let pending_path = rootfs_path.with_extension("img.pending");
 
-        if archive_outcome == DownloadOutcome::Reused && rootfs_path.is_file() {
+        if archive_outcome == DownloadOutcome::Reused
+            && rootfs_path.is_file()
+            && !pending_path.exists()
+        {
             println!(
                 "image archive is unchanged; keeping rootfs at {}",
                 rootfs_path.display()
@@ -99,7 +114,23 @@ impl Storage {
             return Ok(rootfs_path);
         }
 
-        extract_rootfs_archive(&archive_path, &rootfs_path, &image.name).await?;
+        // This is an unfinished publication, not an image version. A failed
+        // preparation keeps the old image, but must not let archive reuse
+        // suppress the next extraction attempt.
+        fs::write(&pending_path, b"rootfs publication pending\n").with_context(|| {
+            format!(
+                "failed to start rootfs publication {}",
+                rootfs_path.display()
+            )
+        })?;
+        extract_rootfs_archive(
+            &archive_path,
+            &rootfs_path,
+            &image.name,
+            image_lock,
+            prepare_new,
+        )
+        .await?;
         println!("image extracted to {}", rootfs_path.display());
         Ok(rootfs_path)
     }
@@ -135,8 +166,8 @@ pub(crate) fn default_rootfs_image(arch: &str) -> Option<&'static str> {
 }
 
 /// Returns the directory containing mutable, extracted rootfs images.
-pub(crate) fn rootfs_dir(workspace_root: &Path) -> anyhow::Result<PathBuf> {
-    Ok(ImageConfig::read_config(workspace_root)?.extract_dir)
+pub(crate) fn rootfs_dir(workspace_root: &Path, target_dir: &Path) -> anyhow::Result<PathBuf> {
+    Ok(ImageConfig::read_config(workspace_root, target_dir)?.extract_dir)
 }
 
 /// Resolves a QEMU rootfs reference into the configured extraction directory.
@@ -145,11 +176,12 @@ pub(crate) fn rootfs_dir(workspace_root: &Path) -> anyhow::Result<PathBuf> {
 /// portable reference. A configured extraction directory replaces that prefix.
 pub(crate) fn resolve_managed_rootfs_path(
     workspace_root: &Path,
+    target_dir: &Path,
     path: &Path,
 ) -> anyhow::Result<Option<PathBuf>> {
     let path = resolve_workspace_path(workspace_root, path);
-    let rootfs_dir = rootfs_dir(workspace_root)?;
-    let default_rootfs_dir = crate::context::axbuild_tmp_dir(workspace_root).join("rootfs");
+    let rootfs_dir = rootfs_dir(workspace_root, target_dir)?;
+    let default_rootfs_dir = workspace_root.join("target/axbuild/rootfs");
     if !path.starts_with(&rootfs_dir) && !path.starts_with(&default_rootfs_dir) {
         return Ok(None);
     }
@@ -159,7 +191,7 @@ pub(crate) fn resolve_managed_rootfs_path(
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("invalid managed rootfs path `{}`", path.display()))?;
     ensure_rootfs_image_name(image_name)?;
-    rootfs_image_path(workspace_root, image_name).map(Some)
+    rootfs_image_path(workspace_root, target_dir, image_name).map(Some)
 }
 
 /// Resolves a user-facing rootfs argument into the image storage path.
@@ -169,6 +201,7 @@ pub(crate) fn resolve_managed_rootfs_path(
 /// are treated as explicit user-managed paths.
 pub(crate) fn resolve_rootfs_path(
     workspace_root: &Path,
+    target_dir: &Path,
     arch: &str,
     rootfs: PathBuf,
 ) -> anyhow::Result<PathBuf> {
@@ -195,30 +228,37 @@ pub(crate) fn resolve_rootfs_path(
         keyword.into_owned()
     };
 
-    rootfs_image_path(workspace_root, &image_name)
+    rootfs_image_path(workspace_root, target_dir, &image_name)
 }
 
 pub(crate) fn resolve_explicit_rootfs(
     workspace_root: &Path,
+    target_dir: &Path,
     arch: &str,
     rootfs: PathBuf,
 ) -> anyhow::Result<PathBuf> {
-    resolve_rootfs_path(workspace_root, arch, rootfs)
+    resolve_rootfs_path(workspace_root, target_dir, arch, rootfs)
 }
 
-pub(crate) fn default_rootfs_path(workspace_root: &Path, arch: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn default_rootfs_path(
+    workspace_root: &Path,
+    target_dir: &Path,
+    arch: &str,
+) -> anyhow::Result<PathBuf> {
     let image_name = default_rootfs_image(arch)
         .ok_or_else(|| anyhow!("no managed rootfs image available for arch `{arch}`"))?;
-    rootfs_image_path(workspace_root, image_name)
+    rootfs_image_path(workspace_root, target_dir, image_name)
 }
 
 pub(crate) async fn ensure_rootfs_for_arch(
     workspace_root: &Path,
+    target_dir: &Path,
     arch: &str,
 ) -> anyhow::Result<PathBuf> {
     let image_name = default_rootfs_image(arch)
         .ok_or_else(|| anyhow!("no managed rootfs image available for arch `{arch}`"))?;
-    let storage = Storage::new_from_config(&ImageConfig::read_config(workspace_root)?).await?;
+    let storage =
+        Storage::new_from_config(&ImageConfig::read_config(workspace_root, target_dir)?).await?;
     storage
         .pull_rootfs_image(ImageSpecRef::parse(image_name))
         .await
@@ -226,6 +266,7 @@ pub(crate) async fn ensure_rootfs_for_arch(
 
 pub(crate) async fn ensure_managed_rootfs(
     workspace_root: &Path,
+    target_dir: &Path,
     arch: &str,
     path: &Path,
 ) -> anyhow::Result<()> {
@@ -233,7 +274,7 @@ pub(crate) async fn ensure_managed_rootfs(
         return Ok(());
     }
 
-    let Some(path) = resolve_managed_rootfs_path(workspace_root, path)? else {
+    let Some(path) = resolve_managed_rootfs_path(workspace_root, target_dir, path)? else {
         return Ok(());
     };
 
@@ -242,7 +283,8 @@ pub(crate) async fn ensure_managed_rootfs(
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("invalid managed rootfs path `{}`", path.display()))?;
     ensure_rootfs_image_name(image_name)?;
-    let storage = Storage::new_from_config(&ImageConfig::read_config(workspace_root)?).await?;
+    let storage =
+        Storage::new_from_config(&ImageConfig::read_config(workspace_root, target_dir)?).await?;
     // A managed rootfs that is not a registry image but already exists locally was
     // produced on-host (e.g. by a Starry app `prebuild.sh` that bakes its own
     // rootfs into the canonical image-storage path). Accept the prepared file
@@ -270,11 +312,12 @@ pub(crate) async fn ensure_managed_rootfs(
 
 pub(crate) async fn ensure_optional_managed_rootfs(
     workspace_root: &Path,
+    target_dir: &Path,
     arch: &str,
     path: Option<&Path>,
 ) -> anyhow::Result<()> {
     if let Some(path) = path {
-        ensure_managed_rootfs(workspace_root, arch, path).await?;
+        ensure_managed_rootfs(workspace_root, target_dir, arch, path).await?;
     }
     Ok(())
 }
@@ -347,6 +390,8 @@ async fn extract_rootfs_archive(
     archive_path: &Path,
     rootfs_path: &Path,
     image_name: &str,
+    image_lock: PathLock,
+    prepare_new: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let archive_path = archive_path.to_path_buf();
     let rootfs_path = rootfs_path.to_path_buf();
@@ -358,6 +403,9 @@ async fn extract_rootfs_archive(
     let archive_path_for_task = archive_path.clone();
     let rootfs_path_for_task = rootfs_path.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        // Cancellation of the async caller must not unlock a publication
+        // whose extraction and preparation are still running.
+        let _lock = image_lock;
         let extract_parent = rootfs_path_for_task.parent().ok_or_else(|| {
             anyhow!(
                 "rootfs output path has no parent: {}",
@@ -377,7 +425,14 @@ async fn extract_rootfs_archive(
             .with_context(|| format!("failed to open {}", archive_path_for_task.display()))?;
         unpack_archive(&archive_path_for_task, &mut archive_file, temp_dir.path())?;
         let extracted_rootfs = find_extracted_rootfs_image(temp_dir.path(), &image_name)?;
-        replace_extracted_rootfs(&extracted_rootfs, &rootfs_path_for_task)
+        prepare_new(&extracted_rootfs).context("failed to prepare extracted rootfs")?;
+        replace_extracted_rootfs(&extracted_rootfs, &rootfs_path_for_task)?;
+        fs::remove_file(rootfs_path_for_task.with_extension("img.pending")).with_context(|| {
+            format!(
+                "failed to finish rootfs publication {}",
+                rootfs_path_for_task.display()
+            )
+        })
     })
     .await
     .context("rootfs extraction task failed")?;
@@ -462,9 +517,13 @@ fn unpack_archive(
         .with_context(|| format!("failed to extract into {}", extract_dir.display()))
 }
 
-fn rootfs_image_path(workspace_root: &Path, image_name: &str) -> anyhow::Result<PathBuf> {
+fn rootfs_image_path(
+    workspace_root: &Path,
+    target_dir: &Path,
+    image_name: &str,
+) -> anyhow::Result<PathBuf> {
     ensure_rootfs_image_name(image_name)?;
-    let config = ImageConfig::read_config(workspace_root)?;
+    let config = ImageConfig::read_config(workspace_root, target_dir)?;
     Ok(config.extract_dir.join(image_name))
 }
 

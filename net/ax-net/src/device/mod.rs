@@ -34,12 +34,15 @@ use crate::config::InterfaceId;
 mod driver;
 mod ethernet;
 mod loopback;
+mod tun;
 #[cfg(feature = "vsock")]
 mod vsock;
 
 pub use driver::*;
 pub use ethernet::*;
 pub use loopback::*;
+pub use tun::TunShared;
+pub(crate) use tun::{create_tap, create_tun, tap_mac};
 #[cfg(feature = "vsock")]
 pub use vsock::*;
 
@@ -92,6 +95,7 @@ pub(crate) enum DeviceRxPoll {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// One neighbor or ARP entry reported by a device for userspace queries.
 pub struct ArpEntry {
     /// IPv4 address in network byte order.
     pub ip_addr: [u8; 4],

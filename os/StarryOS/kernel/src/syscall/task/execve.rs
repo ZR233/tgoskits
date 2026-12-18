@@ -9,8 +9,7 @@ use core::{
     mem::size_of,
 };
 
-use ax_fs_ng::vfs::current_fs_context;
-use ax_runtime::hal::cpu::uspace::UserContext;
+use ax_runtime::hal::cpu::user::UserContext;
 use axfs_ng_vfs::Location;
 use kernel_elf_parser::AuxType;
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
@@ -18,7 +17,7 @@ use starry_vm::VmError;
 
 use crate::{
     StarryError, StarryResult,
-    file::{ResolveAtResult, memfd::Memfd, resolve_at, resolve_fd},
+    file::{ResolveAtResult, memfd::Memfd, resolve_at},
     mm::{
         MAX_EXEC_ARG_BYTES, MmHandle, load_user_app, new_user_image_builder,
         validate_exec_arg_size, vm_load_string, vm_load_until_nul,
@@ -96,29 +95,10 @@ pub fn sys_execve(
     envp: *const *const c_char,
 ) -> crate::StarryResult<isize> {
     let path = vm_load_string(current, path)?;
-    let loc = if let Some(fd) = self_fd_number(&path) {
-        match resolve_fd(fd)? {
-            ResolveAtResult::File(loc) => loc,
-            ResolveAtResult::Other(file) => file
-                .downcast_ref::<Memfd>()
-                .ok_or(StarryError::PermissionDenied)?
-                .inner()
-                .inner()
-                .location()
-                .clone(),
-        }
-    } else {
-        current_fs_context().lock().resolve(&path)?
-    };
+    let cred = current.as_thread().cred();
+    let loc =
+        crate::file::current_fs_snapshot().resolve_checked(&path, |dir| cred.check_search(dir))?;
     do_execve(current, uctx, loc, path, argv, envp)
-}
-
-fn self_fd_number(path: &str) -> Option<c_int> {
-    ["/proc/self/fd/", "/dev/fd/"]
-        .into_iter()
-        .find_map(|prefix| path.strip_prefix(prefix))?
-        .parse()
-        .ok()
 }
 
 /// execveat(2) — like execve, but the program is identified by `dirfd` plus
@@ -144,7 +124,12 @@ pub fn sys_execveat(
     // has no path but wraps a tmpfs-backed `Location` we can still load — this
     // is systemd's `execveat(memfd, "", AT_EMPTY_PATH)` path. Other anonymous
     // fds (sockets, eventfd, …) are not executable.
-    let (loc, disp_path) = match resolve_at(dirfd, Some(path.as_str()), flags)? {
+    let (loc, disp_path) = match resolve_at(
+        dirfd,
+        Some(path.as_str()),
+        flags,
+        &current.as_thread().cred(),
+    )? {
         ResolveAtResult::File(loc) => {
             let disp = loc.absolute_path().map(|p| p.to_string()).unwrap_or(path);
             (loc, disp)
@@ -324,77 +309,6 @@ fn do_execve(
     // Nothing below may fail; errors here would leave the process broken.
     // ----------------------------------------------------------------
 
-    // Publish only this process's new MM. CLONE_VM peers keep their owner.
-    commit_address_space_handoff(
-        || proc_data.stage_memory_replacement(prepared_memory),
-        || curr.switch_address_space(scheduler_address_space),
-        |old_memory| old_memory.retire(),
-    );
-
-    // PR_SET_KEEPCAPS is deliberately not inherited by a new executable
-    // image. Do this only after crossing the point of no return so a failed
-    // exec leaves the caller's credential state untouched.
-    let old_cred = thr.cred();
-    if old_cred.keep_capabilities() {
-        let mut new_cred = (*old_cred).clone();
-        new_cred.set_keep_capabilities(false);
-        thr.set_cred(new_cred);
-    }
-
-    curr.set_name(&new_name);
-    proc_data.set_exe_path(new_exe_path);
-    proc_data.set_cmdline(new_cmdline);
-    proc_data.set_envp(new_envp);
-    let auxv_len = auxv.len();
-    let has_ldso = auxv.iter().any(|e| e.get_type() == AuxType::BASE);
-    proc_data.set_auxv(auxv);
-
-    // Reset signal state for the new image, per POSIX/Linux semantics
-    // (see `flush_signal_handlers` + `do_execveat_common` in Linux):
-    //
-    //   - Custom user handlers go back to SIG_DFL with cleared flags/mask.
-    //   - Explicit `SIG_IGN` is preserved across exec (POSIX); default
-    //     dispositions stay `SIG_DFL` even when the signal's default
-    //     action is Ignore.
-    //   - Pending signals at both process and thread level are *kept*:
-    //     POSIX requires that signals already queued (including blocked
-    //     ones) survive `execve` and be delivered against the new image's
-    //     handlers. The blocked-signals mask itself is also preserved.
-    //   - The alternate signal stack registered via `sigaltstack` is
-    //     reset, since its `ss_sp` pointed into the old aspace which is
-    //     no longer mapped.
-    proc_data.signal.reset_actions_for_exec();
-    thr.signal().reset_stack();
-    proc_data.posix_timers().clear();
-
-    // Pointers cached in the thread that referenced user memory in the
-    // OLD aspace are now dangling. Clear them so subsequent syscalls and
-    // the thread-exit path don't dereference freed user pages.
-    thr.set_clear_child_tid(0);
-    thr.set_robust_list_head(0);
-    thr.clear_rseq_state();
-
-    // Scan after sibling teardown so their final CLOEXEC changes are visible.
-    // As in Linux do_close_on_exec, detach one owner under the table lock and
-    // perform filp_close-equivalent callbacks after unlocking. No temporary
-    // Vec allocation or last descriptor drop occurs under the table guard.
-    let fd_table_owner = crate::file::current_fd_table();
-    let mut cursor = 0;
-    loop {
-        let closing = {
-            let mut table = fd_table_owner.write();
-            let next = table
-                .ids()
-                .find(|fd| *fd >= cursor && table.get(*fd).is_some_and(|entry| entry.cloexec));
-            next.and_then(|fd| table.remove(fd).map(|descriptor| (fd, descriptor)))
-        };
-        let Some((fd, descriptor)) = closing else {
-            break;
-        };
-        cursor = fd + 1;
-        crate::file::release_locks_on_close(descriptor);
-    }
-
     // de_thread leader transfer (non-leader caller only).
     //
     // After the sibling-teardown loop above, the only remaining task in
@@ -423,6 +337,83 @@ fn do_execve(
             .signal
             .rename_child(my_tid.get(), leader_tid.get());
         proc_data.proc.rename_thread(my_tid, leader_tid);
+    }
+
+    // Linux exec_mmap calls exec_mm_release while the old MM is installed.
+    // Shared robust locks must report owner death before that mapping is lost.
+    crate::task::release_robust_futexes(curr);
+
+    // Publish only this process's new MM. CLONE_VM peers keep their owner.
+    commit_address_space_handoff(
+        || proc_data.stage_memory_replacement(prepared_memory),
+        || curr.switch_address_space(scheduler_address_space),
+        |old_memory| old_memory.retire(),
+    );
+
+    // PR_SET_KEEPCAPS is deliberately not inherited by a new executable
+    // image. Do this only after crossing the point of no return so a failed
+    // exec leaves the caller's credential state untouched.
+    let old_cred = thr.cred();
+    if old_cred.keep_capabilities() {
+        let mut new_cred = (*old_cred).clone();
+        new_cred.set_keep_capabilities(false);
+        thr.set_cred(new_cred);
+    }
+
+    curr.set_name(&new_name);
+    proc_data.set_exe_path(new_exe_path);
+    proc_data.set_cmdline(new_cmdline);
+    proc_data.set_envp(new_envp);
+    let auxv_len = auxv.len();
+    let has_ldso = auxv.iter().any(|e| e.get_type() == AuxType::BASE);
+    proc_data.set_auxv(auxv);
+    // Clear Linux's PF_FORKNOEXEC equivalent once the new image is committed so
+    // the parent can no longer change this child's process group via setpgid().
+    proc_data.proc.mark_did_exec();
+
+    // Reset signal state for the new image, per POSIX/Linux semantics
+    // (see `flush_signal_handlers` + `do_execveat_common` in Linux):
+    //
+    //   - Custom user handlers go back to SIG_DFL with cleared flags/mask.
+    //   - Explicit `SIG_IGN` is preserved across exec (POSIX); default
+    //     dispositions stay `SIG_DFL` even when the signal's default
+    //     action is Ignore.
+    //   - Pending signals at both process and thread level are *kept*:
+    //     POSIX requires that signals already queued (including blocked
+    //     ones) survive `execve` and be delivered against the new image's
+    //     handlers. The blocked-signals mask itself is also preserved.
+    //   - The alternate signal stack registered via `sigaltstack` is
+    //     reset, since its `ss_sp` pointed into the old aspace which is
+    //     no longer mapped.
+    proc_data.signal.reset_actions_for_exec();
+    thr.signal().reset_stack();
+    proc_data.posix_timers().clear();
+
+    // Pointers cached in the thread that referenced user memory in the
+    // OLD aspace are now dangling. Clear them so subsequent syscalls and
+    // the thread-exit path don't dereference freed user pages.
+    thr.set_clear_child_tid(0);
+    thr.clear_rseq_state();
+
+    // Scan after sibling teardown so their final CLOEXEC changes are visible.
+    // As in Linux do_close_on_exec, detach one owner under the table lock and
+    // perform filp_close-equivalent callbacks after unlocking. No temporary
+    // Vec allocation or last descriptor drop occurs under the table guard.
+    let fd_table_owner = crate::file::current_fd_table();
+    let mut cursor = 0;
+    loop {
+        let closing = {
+            let mut table = fd_table_owner.write();
+            let next = table
+                .ids()
+                .find(|fd| *fd >= cursor && table.get(*fd).is_some_and(|entry| entry.cloexec));
+            next.and_then(|fd| table.remove(fd).map(|descriptor| (fd, descriptor)))
+        };
+        let Some((fd, descriptor)) = closing else {
+            break;
+        };
+        cursor = fd + 1;
+        crate::file::release_locks_on_close(descriptor);
     }
 
     // Reset every user-visible register to a fresh-process state, not
@@ -462,6 +453,7 @@ fn do_execve(
     // `perf stat -- cmd` relies on this to start counting at the child's exec.
     #[cfg(target_arch = "aarch64")]
     crate::perf::task::on_exec(thr);
+    crate::perf::sw::on_exec(thr);
     // Emit COMM + MMAP2 side-band records for the new image so `perf report` can
     // symbolize this task's samples (the new aspace + name are committed above).
     #[cfg(target_arch = "aarch64")]
@@ -470,7 +462,7 @@ fn do_execve(
     // Unblock a vfork parent waiting for this child to exec.
     // Must be last: by now CLOEXEC fds are closed so the parent's pipe
     // read will see EOF correctly.
-    proc_data.notify_vfork_done();
+    thr.notify_vfork_done();
 
     Ok(0)
 }

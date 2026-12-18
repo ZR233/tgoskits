@@ -28,9 +28,10 @@ use kbpf_basic::{
 use rbpf::ebpf::Insn;
 
 use crate::{
-    ebpf::{KernelRawMutex, map::BpfMap},
+    ebpf::map::BpfMap,
     file::get_file_like,
-    mm::{VmBytes, VmBytesMut, vm_load_string},
+    mm::{VmBytes, VmBytesMut, vm_load_string, vm_load_string_nofault},
+    sync::RawSpinLockIrqSaveBackend,
 };
 
 /// Per-cpu variants implementation backed by a fixed-length `Vec<T>` of
@@ -126,7 +127,7 @@ impl<T: Send + Sync + Clone> PerCpuVariants<T> for PerCpuVariantsImpl<T> {
 pub struct EbpfKernelAuxiliary;
 
 impl KernelAuxiliaryOps for EbpfKernelAuxiliary {
-    type MapLock = KernelRawMutex;
+    type MapLock = RawSpinLockIrqSaveBackend;
     fn get_unified_map_from_ptr<F, R>(ptr: *const u8, func: F) -> kbpf_basic::BpfResult<R>
     where
         F: FnOnce(&UnifiedMap<Self::MapLock>) -> kbpf_basic::BpfResult<R>,
@@ -209,6 +210,11 @@ impl KernelAuxiliaryOps for EbpfKernelAuxiliary {
     }
 
     fn string_from_user_cstr(ptr: *const u8) -> kbpf_basic::BpfResult<String> {
+        // Probe exceptions run BPF programs with local IRQs disabled, where a
+        // user page fault cannot be serviced.
+        if !ax_runtime::hal::cpu::interrupt::irqs_enabled() {
+            return vm_load_string_nofault(ptr as *const _).map_err(|_| BpfError::EFAULT);
+        }
         let current = crate::task::current_user_task();
         vm_load_string(&current, ptr as *const _).map_err(|_| BpfError::EFAULT)
     }

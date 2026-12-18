@@ -15,7 +15,6 @@ impl Ext4FileSystem {
             let group_idx = BGIndex::new(u32::try_from(idx).map_err(|_| Ext4Error::overflow())?);
             let bitmap_block = AbsoluteBN::new(desc.block_bitmap());
             let cache_key = CacheKey::new_block(group_idx);
-            let mut alloc_res: Result<BlockAlloc, Ext4Error> = Err(Ext4Error::no_space());
             let block_uninit = desc.is_block_bitmap_uninit();
             let initialized_bitmap = if block_uninit {
                 let mut bitmap = vec![0; self.block_size()];
@@ -65,33 +64,30 @@ impl Ext4FileSystem {
                 }
             }
 
-            // The actual allocation happens under the bitmap-cache mutation so
-            // the updated bitmap bytes remain coherent with cache state.
+            // Searching a fragmented group must not dirty an unchanged bitmap:
+            // its eviction could otherwise consume this allocation's credits.
+            let mut candidate = match initialized_bitmap {
+                Some(bitmap) => bitmap,
+                None => self
+                    .bitmap_cache
+                    .get_or_load(block_dev, cache_key, bitmap_block)?
+                    .data
+                    .as_ref()
+                    .clone(),
+            };
+            let alloc =
+                match self
+                    .block_allocator
+                    .alloc_contiguous_blocks(&mut candidate, group_idx, count)
+                {
+                    Ok(allocated) => allocated,
+                    Err(error) if error.kind() == Ext4ErrorKind::NoSpace => continue,
+                    Err(error) => return Err(error),
+                };
             self.bitmap_cache
                 .modify(block_dev, cache_key, bitmap_block, |data| {
-                    let mut candidate = initialized_bitmap.as_deref().unwrap_or(data).to_vec();
-                    alloc_res = self.block_allocator.alloc_contiguous_blocks(
-                        &mut candidate,
-                        group_idx,
-                        count,
-                    );
-                    if alloc_res.is_ok() {
-                        data.copy_from_slice(&candidate);
-                    }
+                    data.copy_from_slice(&candidate);
                 })?;
-
-            // Check the allocation result *before* doing any mutable descriptor
-            // work. If the bitmap had no free block despite the descriptor claiming
-            // otherwise, the group is stale/inconsistent (e.g. dirty unmount with
-            // lazy initialisation). Skip to the next group instead of failing
-            // immediately so that groups with consistent bitmaps are still tried.
-            let alloc = match alloc_res {
-                Ok(a) => a,
-                Err(e) if e.kind() == Ext4ErrorKind::NoSpace => {
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
 
             if ext4_superblock_has_metadata_csum(&self.superblock) {
                 let sb = self.superblock;
@@ -131,6 +127,9 @@ impl Ext4FileSystem {
         Err(Ext4Error::no_space())
     }
 
+    /// Allocates one data block and returns its physical block number.
+    ///
+    /// Returns a no-space error when no block group can satisfy the request.
     pub fn alloc_block<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -168,6 +167,7 @@ impl Ext4FileSystem {
             ));
         }
 
+        let inodes_per_group = self.superblock.s_inodes_per_group;
         for (group_idx, bitmap_block, inode_uninit, desc) in group_meta {
             let cache_key = CacheKey::new_inode(group_idx);
             let mut inodes: Vec<InodeNumber> = Vec::with_capacity(count as usize);
@@ -191,8 +191,11 @@ impl Ext4FileSystem {
                     let mut candidate = data.to_vec();
                     // When EXT4_BG_INODE_UNINIT is set the on-disk bitmap is
                     // stale. Linux synthesizes an all-free bitmap in memory.
+                    // The padding bits past the group's last inode are set,
+                    // because e2fsck rejects a bitmap whose padding is clear.
                     if inode_uninit {
                         candidate.fill(0);
+                        mark_inode_bitmap_padding(&mut candidate, inodes_per_group);
                     }
                     for _ in 0..count {
                         match self.inode_allocator.alloc_inode_in_group(
@@ -285,6 +288,10 @@ impl Ext4FileSystem {
         Err(Ext4Error::no_space())
     }
 
+    /// Allocates and initializes one inode, returning its inode number.
+    ///
+    /// The record is reset to a clean reused-inode baseline and its generation
+    /// counter is incremented. Returns a no-space error when no inode is free.
     pub fn alloc_inode<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -473,6 +480,8 @@ impl Ext4FileSystem {
         Ok(())
     }
 
+    /// Returns the lowest-index block group whose descriptor reports free
+    /// blocks, without scanning its bitmap.
     pub fn find_group_with_free_blocks(&self) -> Option<BGIndex> {
         for (idx, desc) in self.group_descs.iter().enumerate() {
             if desc.free_blocks_count() > 0 {
@@ -483,6 +492,8 @@ impl Ext4FileSystem {
         None
     }
 
+    /// Returns the lowest-index block group whose descriptor reports free
+    /// inodes, without scanning its bitmap.
     pub fn find_group_with_free_inodes(&self) -> Option<BGIndex> {
         for (idx, desc) in self.group_descs.iter().enumerate() {
             if desc.free_inodes_count() > 0 {
@@ -491,6 +502,17 @@ impl Ext4FileSystem {
             }
         }
         None
+    }
+}
+
+/// Sets the bits past the group's last inode, up to the end of the bitmap
+/// block. e2fsck checks that they are set; the Linux kernel sets them the
+/// same way in `ext4_mark_bitmap_end`.
+fn mark_inode_bitmap_padding(bitmap: &mut [u8], inodes_per_group: u32) {
+    let first = inodes_per_group as usize;
+    let end = bitmap.len() * 8;
+    for bit in first.min(end)..end {
+        bitmap[bit / 8] |= 1 << (bit % 8);
     }
 }
 
@@ -625,6 +647,7 @@ mod tests {
             mmp: Default::default(),
             journal_sb_block_start: None,
             system_zones: SystemZoneMap::default(),
+            pending_shrinks: ::alloc::collections::BTreeSet::new(),
         }
     }
 
@@ -675,6 +698,7 @@ mod tests {
             mmp: Default::default(),
             journal_sb_block_start: None,
             system_zones,
+            pending_shrinks: ::alloc::collections::BTreeSet::new(),
         }
     }
 
@@ -721,6 +745,7 @@ mod tests {
             mmp: Default::default(),
             journal_sb_block_start: None,
             system_zones: SystemZoneMap::default(),
+            pending_shrinks: ::alloc::collections::BTreeSet::new(),
         }
     }
 
@@ -743,6 +768,10 @@ mod tests {
             .get(&CacheKey::new_inode(BGIndex::new(0)))
             .unwrap();
         assert_eq!(bitmap.data[0], 0b0000_0001);
+        // Bits past the group's last inode are padding, and e2fsck requires
+        // them set ("Padding at end of inode bitmap is not set").
+        assert_eq!(bitmap.data.len(), BLOCK_SIZE);
+        assert!(bitmap.data[1..].iter().all(|byte| *byte == 0xff));
     }
 
     #[test]
@@ -764,6 +793,36 @@ mod tests {
             .get(&CacheKey::new_block(BGIndex::new(1)))
             .unwrap();
         assert_eq!(bitmap.data[0], 0b0011_1111);
+    }
+
+    #[cfg(feature = "USE_MULTILEVEL_CACHE")]
+    #[test]
+    fn fragmented_group_search_does_not_consume_bitmap_write_credits() {
+        let mut dev = Jbd2Dev::initial_jbd2dev(0, MemBlockDev::new(32), false);
+        let mut fs = fs_with_uninit_block_bitmap();
+        fs.bitmap_cache = BitmapCache::new(1);
+        fs.group_descs[0].bg_free_blocks_count_lo = 5;
+        fs.superblock.s_free_blocks_count_lo = 16;
+        // Metadata blocks stay allocated; the five free data blocks are isolated.
+        dev.read_block(AbsoluteBN::new(2)).unwrap();
+        dev.buffer_mut().fill(0xff);
+        dev.buffer_mut()[0] = 0xbf;
+        dev.buffer_mut()[1] = 0xaa;
+        dev.write_block(AbsoluteBN::new(2), true).unwrap();
+
+        let allocated = fs
+            .with_metadata_transaction(&mut dev, 1, |fs, dev| {
+                let allocated = fs.alloc_blocks(dev, 2)?;
+                fs.bitmap_cache.flush_all(dev)?;
+                Ok(allocated)
+            })
+            .expect("only the successful group's allocation bitmap may consume a write credit");
+
+        assert_eq!(allocated, [AbsoluteBN::new(21), AbsoluteBN::new(22)]);
+        assert_eq!(fs.group_descs[0].free_blocks_count(), 5);
+        assert_eq!(fs.group_descs[1].free_blocks_count(), 9);
+        dev.read_block(AbsoluteBN::new(2)).unwrap();
+        assert_eq!(&dev.buffer()[..2], &[0xbf, 0xaa]);
     }
 
     #[test]

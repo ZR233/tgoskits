@@ -1,29 +1,19 @@
 mod acpi;
 mod fdt;
+mod linux;
 pub(super) mod probe;
 mod resources;
 
-use std::{format, sync::Arc, vec::Vec};
+use std::{sync::Arc, vec::Vec};
 
 use axdevice::{FwCfgKernelPayload, FwCfgPlatformConfig, FwCfgRamRegion};
 use axdevice_base::InterruptControllerId;
 use axvmconfig::{GuestConfig, VMBootProtocol};
-pub(crate) use resources::{
-    LoongArchGuestIrqRoute, get_guest_irq_routes, prepare_uefi_fdt_config,
-    prepare_uefi_runtime_config,
-};
+pub(crate) use resources::{prepare_direct_fdt_config, prepare_uefi_fdt_config};
 
-use crate::{
-    architecture::*,
-    boot::{images::*, *},
-    *,
-};
+use crate::{architecture::*, boot::images::*, *};
 
 pub(crate) const UEFI_FIRMWARE_FDT_BASE: usize = 0x0010_0000;
-
-pub fn init() {
-    resources::init();
-}
 
 #[derive(Clone, Debug)]
 pub struct GuestPlatform {
@@ -33,7 +23,6 @@ pub struct GuestPlatform {
     pub interrupt: InterruptTopology,
     pub fw_cfg: MmioRegion,
     pub firmware_devices: FirmwareDevices,
-    pub irq_routes: Vec<probe::GuestIrqRoute>,
     pub(crate) configured_fdt_devices: Vec<crate::boot::fdt::device::ResolvedFdtDevice>,
     pub(crate) configured_acpi_devices: Vec<crate::boot::acpi::ResolvedAcpiDevice>,
 }
@@ -112,7 +101,7 @@ pub struct GedDevice {
 }
 
 impl GuestPlatform {
-    pub fn discover(vm: &AxVMRef, _config: &GuestConfig) -> AxVmResult<Self> {
+    pub fn discover(vm: &AxVM, _config: &GuestConfig) -> AxVmResult<Self> {
         let serial = resolved_serial(vm)?;
         let (fdt_firmware, acpi_firmware) = vm.with_planned_device_graph(|graph| {
             Ok((
@@ -128,6 +117,10 @@ impl GuestPlatform {
             .build();
         platform.interrupt.controller = special.controller;
         platform.interrupt.pch_pic = special.pch_pic;
+        platform.pci.ecam = special.pci_ecam;
+        platform.pci.mmio = special.pci_memory;
+        platform.pci.io_base = special.pci_io.base;
+        platform.pci.io_size = special.pci_io.size;
         platform.configured_fdt_devices = fdt_firmware.devices;
         platform.configured_acpi_devices = acpi_firmware.devices;
         Ok(platform)
@@ -151,6 +144,9 @@ impl GuestPlatform {
 struct LoongArchSpecialFirmware {
     controller: InterruptControllerId,
     pch_pic: MmioRegion,
+    pci_ecam: MmioRegion,
+    pci_memory: MmioRegion,
+    pci_io: MmioRegion,
     fw_cfg: MmioRegion,
 }
 
@@ -164,12 +160,12 @@ fn resolve_special_firmware(
         fdt::device::{ResolvedFdtProperty, ResolvedFdtSpecialKind},
     };
 
-    if fdt.len() != 3 || acpi.len() != 3 {
+    if fdt.len() != 4 || acpi.len() != 4 {
         return Err(AxVmError::unsupported(
             "resolve LoongArch firmware topology",
             std::format!(
-                "expected interrupt-controller, console, and fw_cfg contributions in both FDT and \
-                 ACPI; found {} FDT and {} ACPI",
+                "expected interrupt-controller, PCI host, console, and fw_cfg contributions in \
+                 both FDT and ACPI; found {} FDT and {} ACPI",
                 fdt.len(),
                 acpi.len()
             ),
@@ -226,6 +222,60 @@ fn resolve_special_firmware(
     {
         return Err(AxVmError::invalid_config(
             "LoongArch PCH-PIC FDT and ACPI contributions disagree",
+        ));
+    }
+
+    let fdt_pci = single_fdt_special(
+        fdt,
+        |kind| kind == ResolvedFdtSpecialKind::PciHostBridge,
+        "PCI host bridge",
+    )?;
+    let acpi_pci = single_acpi_special(
+        acpi,
+        |kind| kind == ResolvedAcpiSpecialKind::PciHostBridge,
+        "PCI host bridge",
+    )?;
+    let [pci_ecam, pci_memory, pci_io] = fdt_pci.registers.as_slice() else {
+        return Err(AxVmError::invalid_config(
+            "LoongArch FDT PCI host contribution must resolve ECAM, memory, and I/O windows",
+        ));
+    };
+    let [
+        ResolvedAcpiRegister::Mmio {
+            base: acpi_ecam_base,
+            size: acpi_ecam_size,
+        },
+        ResolvedAcpiRegister::Mmio {
+            base: acpi_memory_base,
+            size: acpi_memory_size,
+        },
+        ResolvedAcpiRegister::Mmio {
+            base: acpi_io_base,
+            size: acpi_io_size,
+        },
+    ] = acpi_pci.registers.as_slice()
+    else {
+        return Err(AxVmError::invalid_config(
+            "LoongArch ACPI PCI host contribution must resolve ECAM, memory, and I/O windows",
+        ));
+    };
+    if *pci_ecam != (*acpi_ecam_base, *acpi_ecam_size)
+        || *pci_memory != (*acpi_memory_base, *acpi_memory_size)
+        || *pci_io != (*acpi_io_base, *acpi_io_size)
+        || fdt_pci.node_name != "pcie"
+        || fdt_pci.compatible.as_slice() != ["pci-host-ecam-generic"]
+        || !fdt_pci.interrupts.is_empty()
+        || !matches!(
+            fdt_pci.properties.as_slice(),
+            [ResolvedFdtProperty::Empty(name)] if name == "dma-coherent"
+        )
+        || acpi_pci.name != "PCI0"
+        || acpi_pci.hid.as_deref() != Some("PNP0A08")
+        || !acpi_pci.interrupts.is_empty()
+        || !acpi_pci.properties.is_empty()
+    {
+        return Err(AxVmError::invalid_config(
+            "LoongArch PCI host FDT and ACPI contributions disagree",
         ));
     }
 
@@ -359,6 +409,18 @@ fn resolve_special_firmware(
             base: pch_pic.0,
             size: pch_pic.1,
         },
+        pci_ecam: MmioRegion {
+            base: pci_ecam.0,
+            size: pci_ecam.1,
+        },
+        pci_memory: MmioRegion {
+            base: pci_memory.0,
+            size: pci_memory.1,
+        },
+        pci_io: MmioRegion {
+            base: pci_io.0,
+            size: pci_io.1,
+        },
         fw_cfg: MmioRegion {
             base: fw_cfg.0,
             size: fw_cfg.1,
@@ -402,7 +464,7 @@ fn single_acpi_special<'a>(
     Ok(special)
 }
 
-fn resolved_serial(vm: &AxVMRef) -> AxVmResult<SerialDevice> {
+fn resolved_serial(vm: &AxVM) -> AxVmResult<SerialDevice> {
     vm.with_planned_device_graph(|graph| {
         let serials = crate::machine::resolved_serial_devices(graph)?;
         let serial = serials
@@ -437,38 +499,27 @@ fn resolved_serial(vm: &AxVMRef) -> AxVmResult<SerialDevice> {
     })
 }
 
-pub fn load_firmware_fdt(vm: &AxVMRef, config: &GuestConfig) -> AxVmResult {
+fn build_firmware_fdt(
+    vm: &AxVM,
+    config: &GuestConfig,
+    cmdline: Option<&str>,
+    initrd: Option<(u64, u64)>,
+) -> AxVmResult<Vec<u8>> {
     let platform = GuestPlatform::discover(vm, config)?;
-    let fdt = fdt::guest_firmware_dtb::build(&platform)?;
+    fdt::guest_firmware_dtb::build(&platform, cmdline, initrd)
+}
+
+fn install_firmware_fdt(vm: &mut AxVM, config: &GuestConfig, fdt: Vec<u8>) -> AxVmResult {
     debug!(
-        "VM[{}] loading LoongArch UEFI firmware FDT: {} bytes at {:#x}",
+        "VM[{}] loading LoongArch guest FDT: {} bytes at {:#x}",
         config.base.id,
         fdt.len(),
         UEFI_FIRMWARE_FDT_BASE
     );
-    vm.with_config(|config| {
-        config.set_dtb_load_gpa(GuestPhysAddr::from(UEFI_FIRMWARE_FDT_BASE));
-    });
-    load_vm_image_from_memory(
-        &fdt,
-        GuestPhysAddr::from(UEFI_FIRMWARE_FDT_BASE),
-        vm.clone(),
-    )?;
+    vm.config_mut()
+        .set_dtb_load_gpa(GuestPhysAddr::from(UEFI_FIRMWARE_FDT_BASE));
+    load_vm_image_from_memory(&fdt, GuestPhysAddr::from(UEFI_FIRMWARE_FDT_BASE), vm)?;
     vm.set_guest_device_tree(GuestPhysAddr::from(UEFI_FIRMWARE_FDT_BASE), fdt)
-}
-
-pub fn guest_irq_routes(
-    vm: &AxVMRef,
-    config: &GuestConfig,
-) -> AxVmResult<Vec<LoongArchGuestIrqRoute>> {
-    Ok(GuestPlatform::discover(vm, config)?
-        .irq_routes
-        .into_iter()
-        .map(|route| LoongArchGuestIrqRoute {
-            physical_irq: route.physical_irq,
-            guest_vector: route.guest_vector,
-        })
-        .collect())
 }
 
 impl BootImagePlatform for super::LoongArch64Arch {
@@ -476,31 +527,22 @@ impl BootImagePlatform for super::LoongArch64Arch {
         super::make_guest_memory_visible(addr, size);
     }
 
-    fn load_images_from_memory(
-        loader: &mut ImageLoaderCore<'_>,
-        images: StaticVmImage,
-    ) -> AxVmResult {
-        ensure_uefi_boot(loader)?;
-        load_uefi_firmware_dtb(loader)?;
-        add_uefi_fw_cfg(
-            loader,
-            Arc::from(images.kernel),
-            images.ramdisk.map(Arc::from),
-        )?;
-        let firmware = images
-            .bios
-            .or_else(|| provider_firmware_image(loader))
-            .ok_or_else(|| {
-                ax_err_type!(
-                    NotFound,
-                    "LoongArch UEFI boot requires a build-time firmware image"
-                )
-            })?;
-        load_uefi_firmware_image(loader, firmware)
-    }
-
-    #[cfg(any(feature = "fs", feature = "host-fs"))]
     fn load_images_from_filesystem(loader: &mut ImageLoaderCore<'_>) -> AxVmResult {
+        if loader.config.kernel.effective_boot_protocol() == VMBootProtocol::Direct {
+            let kernel = crate::boot::images::fs::read_full_image(
+                &loader.config.kernel.kernel_path,
+                loader.provider,
+            )?;
+            let ramdisk = if let Some(path) = loader.config.kernel.ramdisk_path.clone() {
+                Some(crate::boot::images::fs::read_full_image(
+                    &path,
+                    loader.provider,
+                )?)
+            } else {
+                None
+            };
+            return load_direct_linux(loader, &kernel, ramdisk.as_deref());
+        }
         ensure_uefi_boot(loader)?;
         load_uefi_firmware_dtb(loader)?;
 
@@ -509,21 +551,19 @@ impl BootImagePlatform for super::LoongArch64Arch {
             loader.provider,
         )?;
         let kernel = Arc::from(kernel);
-        let ramdisk = if let Some(path) = &loader.config.kernel.ramdisk_path {
-            let ramdisk = crate::boot::images::fs::read_full_image(path, loader.provider)?;
+        let ramdisk = if let Some(path) = loader.config.kernel.ramdisk_path.clone() {
+            let ramdisk = crate::boot::images::fs::read_full_image(&path, loader.provider)?;
             Some(Arc::from(ramdisk))
         } else {
             None
         };
-        add_uefi_fw_cfg(loader, kernel, ramdisk)?;
+        add_fw_cfg(loader, FwCfgKernelPayload::unsplit(kernel), ramdisk)?;
 
-        let firmware = provider_firmware_image(loader).ok_or_else(|| {
-            ax_err_type!(
-                NotFound,
-                "LoongArch UEFI boot requires a build-time firmware image"
-            )
+        let firmware_path = loader.config.kernel.boot_firmware_path().ok_or_else(|| {
+            ax_err_type!(NotFound, "LoongArch UEFI boot requires a firmware file")
         })?;
-        load_uefi_firmware_image(loader, firmware)
+        let firmware = loader.provider.read_file(firmware_path)?;
+        load_uefi_firmware_image(loader, &firmware)
     }
 }
 
@@ -535,17 +575,58 @@ fn ensure_uefi_boot(loader: &ImageLoaderCore<'_>) -> AxVmResult {
     }
 }
 
-fn load_uefi_firmware_dtb(loader: &ImageLoaderCore<'_>) -> AxVmResult {
-    prepare_uefi_runtime_config(&loader.vm, &loader.config)?;
-    load_firmware_fdt(&loader.vm, &loader.config)
+fn load_uefi_firmware_dtb(loader: &mut ImageLoaderCore<'_>) -> AxVmResult {
+    let fdt = build_firmware_fdt(&*loader.vm, &loader.config, None, None)?;
+    install_firmware_fdt(&mut *loader.vm, &loader.config, fdt)
 }
 
-fn add_uefi_fw_cfg(
-    loader: &ImageLoaderCore<'_>,
-    kernel: Arc<[u8]>,
+fn load_direct_linux(
+    loader: &mut ImageLoaderCore<'_>,
+    kernel: &[u8],
+    ramdisk: Option<&[u8]>,
+) -> AxVmResult {
+    let initrd = ramdisk
+        .map(|ramdisk| -> AxVmResult<(GuestPhysAddr, usize)> {
+            let load_gpa = loader.ramdisk_load_gpa()?;
+            Ok((load_gpa, ramdisk.len()))
+        })
+        .transpose()?;
+    let initrd_fdt = initrd
+        .map(|(start, size)| -> AxVmResult<(u64, u64)> {
+            let start = start.as_usize() as u64;
+            let end = start.checked_add(size as u64).ok_or_else(|| {
+                ax_err_type!(InvalidData, "LoongArch initramfs address range overflows")
+            })?;
+            Ok((start, end))
+        })
+        .transpose()?;
+    let fdt = build_firmware_fdt(
+        &*loader.vm,
+        &loader.config,
+        loader.config.kernel.cmdline.as_deref(),
+        initrd_fdt,
+    )?;
+    linux::validate_image_layout(kernel, initrd, fdt.len())?;
+
+    linux::load_elf(kernel, loader)?;
+    if let Some(ramdisk) = ramdisk {
+        loader.load_ramdisk_from_memory(ramdisk)?;
+    }
+    linux::load_boot_info(loader)?;
+    add_fw_cfg(loader, FwCfgKernelPayload::empty(), None)?;
+    install_firmware_fdt(&mut *loader.vm, &loader.config, fdt)
+}
+
+pub(super) const fn direct_linux_boot_args() -> [usize; 3] {
+    linux::boot_args()
+}
+
+fn add_fw_cfg(
+    loader: &mut ImageLoaderCore<'_>,
+    kernel: FwCfgKernelPayload,
     ramdisk: Option<Arc<[u8]>>,
 ) -> AxVmResult {
-    let platform = GuestPlatform::discover(&loader.vm, &loader.config)?;
+    let platform = GuestPlatform::discover(&*loader.vm, &loader.config)?;
     let fw_cfg = platform.fw_cfg;
     loader.vm.add_fw_cfg_device(crate::FwCfgDeviceConfig {
         base: GuestPhysAddr::from(
@@ -554,7 +635,7 @@ fn add_uefi_fw_cfg(
         ),
         size: usize::try_from(fw_cfg.size)
             .map_err(|_| crate::AxVmError::invalid_config("fw_cfg size does not fit usize"))?,
-        kernel: FwCfgKernelPayload::unsplit(kernel),
+        kernel,
         initrd: ramdisk,
         cmdline: loader.config.kernel.cmdline.clone(),
         cpu_num: loader.config.base.cpu_num as u16,
@@ -562,16 +643,7 @@ fn add_uefi_fw_cfg(
     })
 }
 
-fn provider_firmware_image(loader: &ImageLoaderCore<'_>) -> Option<&'static [u8]> {
-    loader
-        .provider
-        .static_firmware_images()
-        .iter()
-        .find(|image| image.id == loader.config.base.id)
-        .and_then(|image| image.bios)
-}
-
-fn load_uefi_firmware_image(loader: &ImageLoaderCore<'_>, firmware: &[u8]) -> AxVmResult {
+fn load_uefi_firmware_image(loader: &mut ImageLoaderCore<'_>, firmware: &[u8]) -> AxVmResult {
     let load_gpa = loader
         .bios_load_gpa
         .ok_or_else(|| ax_err_type!(NotFound, "LoongArch UEFI firmware load addr is missed"))?;
@@ -582,34 +654,28 @@ fn load_uefi_firmware_image(loader: &ImageLoaderCore<'_>, firmware: &[u8]) -> Ax
         .iter()
         .find(|region| region.gpa == load_gpa.as_usize())
         .map_or(firmware.len(), |region| region.size);
-    fill_vm_region(load_gpa, flash_len, 0xff, loader.vm.clone())?;
-    load_vm_image_from_memory(firmware, load_gpa, loader.vm.clone())
+    fill_vm_region(load_gpa, flash_len, 0xff, &mut *loader.vm)?;
+    load_vm_image_from_memory(firmware, load_gpa, &mut *loader.vm)
 }
 
-fn fill_vm_region(load_addr: GuestPhysAddr, size: usize, byte: u8, vm: AxVMRef) -> AxVmResult {
-    let regions = vm.get_image_load_region(load_addr, size)?;
-    let mut filled_size = 0;
-    for region in regions {
-        // SAFETY: AxVM returned this writable guest-memory region and the fill
-        // is bounded by its length.
-        unsafe { std::ptr::write_bytes(region.as_mut_ptr(), byte, region.len()) };
-        crate::arch::current::make_guest_memory_visible(
-            (region.as_ptr() as usize).into(),
-            region.len(),
-        );
-        filled_size += region.len();
+fn fill_vm_region(load_addr: GuestPhysAddr, size: usize, byte: u8, vm: &mut AxVM) -> AxVmResult {
+    // Bytes written per guest-memory fill step.
+    const FILL_CHUNK_SIZE: usize = 0x40_0000;
+
+    let chunk = std::vec![byte; size.min(FILL_CHUNK_SIZE)];
+    let mut offset = 0;
+    while offset < size {
+        let chunk_len = (size - offset).min(chunk.len());
+        vm.write_to_guest(
+            GuestPhysAddr::from(load_addr.as_usize() + offset),
+            &chunk[..chunk_len],
+        )?;
+        offset += chunk_len;
     }
-    if filled_size == size {
-        Ok(())
-    } else {
-        ax_err!(
-            InvalidData,
-            format!("VM memory was only partially filled: {filled_size}/{size} bytes")
-        )
-    }
+    Ok(())
 }
 
-fn ram_regions(vm: &AxVMRef) -> Vec<MemoryRegion> {
+fn ram_regions(vm: &AxVM) -> Vec<MemoryRegion> {
     let mut regions = vm
         .memory_regions()
         .into_iter()

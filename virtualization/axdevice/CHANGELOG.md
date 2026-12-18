@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5](https://github.com/rcore-os/tgoskits/compare/axdevice-v0.8.4...axdevice-v0.8.5) - 2026-09-22
+
+### Fixed
+
+- *(axvisor)* preserve guest console output under backpressure ([#2473](https://github.com/rcore-os/tgoskits/pull/2473))
+
+## [0.8.4](https://github.com/rcore-os/tgoskits/compare/axdevice-v0.8.3...axdevice-v0.8.4) - 2026-09-21
+
+### Other
+
+- updated the following local packages: ax-runtime
+
+## [0.8.3](https://github.com/rcore-os/tgoskits/compare/axdevice-v0.8.2...axdevice-v0.8.3) - 2026-09-18
+
+### Added
+
+- *(axvm)* support LoongArch PCI direct boot ([#2405](https://github.com/rcore-os/tgoskits/pull/2405))
+- *(axvm)* support x86 virtio-blk file backends ([#2390](https://github.com/rcore-os/tgoskits/pull/2390))
+
+## [0.8.2](https://github.com/rcore-os/tgoskits/compare/axdevice-v0.8.1...axdevice-v0.8.2) - 2026-09-13
+
+### Other
+
+- updated the following local packages: ax-runtime
+
+## [0.8.1](https://github.com/rcore-os/tgoskits/compare/axdevice-v0.8.0...axdevice-v0.8.1) - 2026-09-12
+
+### Other
+
+- updated the following local packages: ax-runtime
+
+## [0.8.0](https://github.com/rcore-os/tgoskits/compare/axdevice-v0.7.0...axdevice-v0.8.0) - 2026-09-11
+
+### Added
+
+- *(virtio)* add synchronized VirtIO block PCI ramdisk ([#2070](https://github.com/rcore-os/tgoskits/pull/2070))
+
 ## [0.7.0](https://github.com/rcore-os/tgoskits/compare/axdevice-v0.6.2...axdevice-v0.7.0) - 2026-09-09
 
 ### Added

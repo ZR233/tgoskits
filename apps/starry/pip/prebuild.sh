@@ -35,6 +35,11 @@ ensure_host_packages() {
         return
     fi
 
+    if [[ "${TGOSKITS_PREBUILT_CONTAINER:-}" = 1 ]]; then
+        echo "error: missing host dependencies in prepared container: ${missing[*]}" >&2
+        exit 1
+    fi
+
     if ! command -v apt-get >/dev/null 2>&1; then
         echo "error: missing required host packages and apt-get is unavailable: ${missing[*]}" >&2
         exit 1
@@ -154,6 +159,8 @@ populate_overlay() {
     fi
 
     copy_runtime_dependencies /usr/bin/python3
+    # ensurepip imports pyexpat, which loads Expat separately from the interpreter.
+    copy_file_to_overlay /usr/lib/libexpat.so.1 0644
 
     # Copy Python standard library
     local pyver

@@ -1,5 +1,3 @@
-#[cfg(any(kmod, umod))]
-use alloc::vec::Vec;
 use alloc::{boxed::Box, sync::Arc};
 use core::{
     any::Any,
@@ -8,9 +6,9 @@ use core::{
     task::{Context, Poll},
 };
 
-use ax_sync::SpinLock;
+use ax_sync::RawSpinLock;
 #[cfg(any(kmod, umod))]
-use usb_if::endpoint::{IsoPacketResult, TransferStatus};
+use usb_if::endpoint::TransferStatus;
 use usb_if::{
     descriptor::EndpointType,
     endpoint::{EndpointInfo, RequestId, TransferCompletion, TransferRequest},
@@ -56,10 +54,14 @@ struct EndpointInner {
     lifecycle: EndpointLifecycle,
 }
 
+/// Cloneable capability for one USB endpoint in an active interface configuration.
+///
+/// Clones share the underlying endpoint state. Revoking the endpoint or
+/// disconnecting its device invalidates every clone for new submissions.
 #[derive(Clone)]
 pub struct EndpointHandle {
     info: EndpointInfo,
-    inner: Arc<SpinLock<EndpointInner>>,
+    inner: Arc<RawSpinLock<EndpointInner>>,
 }
 
 impl EndpointHandle {
@@ -67,17 +69,23 @@ impl EndpointHandle {
     pub(crate) fn new(info: EndpointInfo, raw: impl EndpointOp) -> Self {
         Self {
             info,
-            inner: Arc::new(SpinLock::new(EndpointInner {
+            inner: Arc::new(RawSpinLock::new(EndpointInner {
                 raw: Box::new(raw),
                 lifecycle: EndpointLifecycle::Active,
             })),
         }
     }
 
+    /// Returns the endpoint's descriptor-derived transfer configuration.
     pub fn info(&self) -> EndpointInfo {
         self.info
     }
 
+    /// Submits a transfer request to the endpoint.
+    ///
+    /// Returns a [`RequestId`] for completion polling, or an error if the
+    /// request type does not match the endpoint, the endpoint was revoked, or
+    /// the device disconnected.
     pub fn submit(&self, request: TransferRequest) -> Result<RequestId, TransferError> {
         self.validate_request(&request)?;
         let mut inner = self.inner.lock();
@@ -88,6 +96,10 @@ impl EndpointHandle {
         }
     }
 
+    /// Claims a completed request without blocking.
+    ///
+    /// Returns `Ok(None)` while the request is still pending, `Ok(Some(_))` once
+    /// complete, or the transfer error reported by the backend.
     pub fn reclaim(&self, id: RequestId) -> Result<Option<TransferCompletion>, TransferError> {
         match self.inner.lock().raw.reclaim_request(id) {
             Some(result) => result.map(Some),
@@ -95,6 +107,10 @@ impl EndpointHandle {
         }
     }
 
+    /// Polls a request for completion and registers `cx`'s waker when it is pending.
+    ///
+    /// Returns `Poll::Ready` with the completion or error, or `Poll::Pending`
+    /// after rechecking the backend following waker registration.
     pub fn poll_request(
         &self,
         id: RequestId,
@@ -113,6 +129,10 @@ impl EndpointHandle {
         }
     }
 
+    /// Requests cancellation of a submitted transfer.
+    ///
+    /// Backends that do not implement cancellation return
+    /// [`TransferError::NotSupported`].
     pub fn cancel(&self, id: RequestId) -> Result<(), TransferError> {
         self.inner.lock().raw.cancel_request(id)
     }
@@ -123,6 +143,10 @@ impl EndpointHandle {
         self.inner.lock().raw.reset()
     }
 
+    /// Submits a transfer and awaits its completion.
+    ///
+    /// Returns the completion record or a submission, completion, or transfer
+    /// error. Dropping the future does not cancel an already submitted request.
     pub async fn wait(
         &self,
         request: TransferRequest,
@@ -182,24 +206,10 @@ impl Future for EndpointRequestFuture<'_> {
 
 #[cfg(any(kmod, umod))]
 pub(crate) fn transfer_to_completion(id: RequestId, transfer: Transfer) -> TransferCompletion {
-    let iso_packets = match &transfer.kind {
-        usb_if::endpoint::TransferKind::Isochronous { packet_lengths } => packet_lengths
-            .iter()
-            .copied()
-            .zip(transfer.iso_packet_actual_lengths.iter().copied())
-            .map(|(requested_length, actual_length)| IsoPacketResult {
-                requested_length,
-                actual_length,
-                status: TransferStatus::Completed,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-
     TransferCompletion {
         request_id: id,
         status: TransferStatus::Completed,
         actual_length: transfer.transfer_len,
-        iso_packets,
+        iso_packets: transfer.iso_packets,
     }
 }

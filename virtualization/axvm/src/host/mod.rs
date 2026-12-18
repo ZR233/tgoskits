@@ -4,6 +4,8 @@ pub(crate) mod arceos;
 pub(crate) mod paging;
 #[cfg(any(test, target_arch = "aarch64"))]
 pub(crate) mod percpu_irq;
+/// Shared-backing allocation for ivshmem links.
+pub mod shared_backing;
 #[cfg(any(test, target_arch = "aarch64"))]
 pub(crate) mod shared_mmio;
 pub(crate) mod task;
@@ -38,21 +40,8 @@ pub mod cpu {
 }
 
 /// Shut down host filesystems before their devices are transferred to a guest.
-#[cfg(any(feature = "fs", feature = "host-fs"))]
 pub fn shutdown_filesystems() -> crate::AxVmResult {
     arceos::shutdown_host_filesystems()
-}
-
-/// Register any host interrupt route required by the selected block-passthrough profile.
-#[cfg(all(feature = "host-fs", target_arch = "x86_64"))]
-pub fn register_block_passthrough_irq(vm: &crate::AxVMRef) -> crate::AxVmResult {
-    arceos::register_qemu_block_passthrough_irq(vm)
-}
-
-/// Other architectures do not require a host block interrupt forwarding route.
-#[cfg(all(feature = "host-fs", not(target_arch = "x86_64")))]
-pub fn register_block_passthrough_irq(_vm: &crate::AxVMRef) -> crate::AxVmResult {
-    Ok(())
 }
 
 /// Detach any host block device selected for guest passthrough.
@@ -61,3 +50,6 @@ pub fn prepare_block_passthrough_device() {
     #[cfg(target_arch = "x86_64")]
     arceos::prepare_qemu_block_passthrough_device();
 }
+
+#[cfg(any(feature = "host-fs", test))]
+pub mod storage;

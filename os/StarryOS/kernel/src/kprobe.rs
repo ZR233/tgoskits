@@ -18,6 +18,7 @@
 //! - [`handle_debug`]: Entry point for debug exceptions (x86_64 single-step only)
 
 use alloc::{
+    boxed::Box,
     collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
@@ -25,14 +26,18 @@ use alloc::{
 use core::{
     fmt,
     num::NonZeroI32,
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicI32, AtomicUsize, Ordering},
 };
 
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
-use ax_runtime::hal::{
-    cpu::{KernelTrapFrame, UserRegisters},
-    paging::MappingFlags,
+use ax_runtime::{
+    hal::{
+        cpu::context::{KernelTrapFrame, UserRegisters},
+        paging::MappingFlags,
+        percpu::this_cpu_id,
+    },
+    task::sync::Semaphore,
 };
 use kprobe::{
     KprobeAuxiliaryOps, KretprobeBuilder, ProbeBuilder, ProbePointList,
@@ -44,13 +49,13 @@ use kprobe::{
 
 use crate::{
     StarryError, StarryResult,
-    sync::{IrqMutex, RawSpinNoIrq},
+    sync::{Mutex, RawSpinLock, RawSpinLockIrqSaveBackend},
     task::PidIdentity,
 };
 
 static NEXT_UPROBE_TARGET_ID: AtomicI32 = AtomicI32::new(1);
-static UPROBE_TARGETS: IrqMutex<BTreeMap<UprobeTargetId, Weak<PidIdentity>>> =
-    IrqMutex::new(BTreeMap::new());
+static UPROBE_TARGETS: RawSpinLock<BTreeMap<UprobeTargetId, Weak<PidIdentity>>> =
+    RawSpinLock::new(BTreeMap::new());
 
 /// Opaque handle passed through `kprobe`; it is never interpreted as a Linux PID.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -80,7 +85,9 @@ pub(crate) struct UprobeTargetLease {
 impl UprobeTargetLease {
     pub(crate) fn register(identity: Arc<PidIdentity>) -> StarryResult<Self> {
         let id = UprobeTargetId::allocate()?;
-        UPROBE_TARGETS.lock().insert(id, Arc::downgrade(&identity));
+        UPROBE_TARGETS
+            .lock_irqsave()
+            .insert(id, Arc::downgrade(&identity));
         Ok(Self { id, identity })
     }
 
@@ -100,7 +107,7 @@ impl fmt::Debug for UprobeTargetLease {
 
 impl Drop for UprobeTargetLease {
     fn drop(&mut self) {
-        UPROBE_TARGETS.lock().remove(&self.id);
+        UPROBE_TARGETS.lock_irqsave().remove(&self.id);
     }
 }
 
@@ -109,7 +116,7 @@ fn uprobe_target_task(opaque_id: i32) -> crate::task::UserTaskRef {
         .map(UprobeTargetId)
         .expect("uprobe target handle must be non-zero");
     let identity = UPROBE_TARGETS
-        .lock()
+        .lock_irqsave()
         .get(&id)
         .and_then(Weak::upgrade)
         .expect("uprobe target generation is no longer registered");
@@ -117,19 +124,6 @@ fn uprobe_target_task(opaque_id: i32) -> crate::task::UserTaskRef {
         .live_task()
         .expect("uprobe target task exited while probe remained armed")
 }
-
-/// Raw mutex used as the `L` type parameter for the `kprobe` crate's
-/// `ProbeManager` / `Kprobe` / `Kretprobe` (the perf subsystem refers to the
-/// concrete probe types parameterized on it — see [`KernelKprobe`] /
-/// [`KernelKretprobe`]).
-///
-/// Backed by [`RawSpinNoIrq`], which disables kernel preemption and
-/// local IRQs across the critical section (`PreemptIrqGuard` semantics, the
-/// same as the rest of the kernel's spin locks). This matters because the lock
-/// is taken on trap / kprobe-callback paths: a plain atomic spin lock that left
-/// preemption and IRQs enabled could be re-entered on the same CPU and would
-/// then deadlock spinning on a lock it already holds.
-pub type KernelRawMutex = RawSpinNoIrq;
 
 #[derive(Debug)]
 pub struct KernelKprobeOps;
@@ -203,7 +197,7 @@ impl KprobeAuxiliaryOps for KernelKprobeOps {
                 .expect("uprobe: target address not mapped");
             let kvaddr = ax_runtime::hal::mem::phys_to_virt(paddr);
             action(kvaddr.as_mut_ptr());
-            ax_runtime::hal::cache::sync_kernel_text(vaddr.align_down_4k(), PAGE_SIZE_4K);
+            ax_cpu::cache::sync_kernel_text(vaddr.align_down_4k(), PAGE_SIZE_4K);
             return;
         }
         let addr = VirtAddr::from(address);
@@ -262,7 +256,7 @@ impl KprobeAuxiliaryOps for KernelKprobeOps {
             .expect("uprobe: exec page not mapped after populate");
         let kvaddr = ax_runtime::hal::mem::phys_to_virt(paddr);
         action(kvaddr.as_mut_ptr());
-        ax_runtime::hal::cache::sync_kernel_text(vaddr, PAGE_SIZE_4K);
+        ax_cpu::cache::sync_kernel_text(vaddr, PAGE_SIZE_4K);
         vaddr.as_mut_ptr()
     }
 
@@ -283,7 +277,7 @@ impl KprobeAuxiliaryOps for KernelKprobeOps {
             task.push_kretprobe(instance);
             return;
         }
-        let Some(mut instances) = kernel_kretprobe_stack().try_lock() else {
+        let Some(mut instances) = kernel_kretprobe_stack().try_lock_irqsave() else {
             panic!("nested kretprobe tried to re-enter the kernel stack");
         };
         if instances.len() == KERNEL_KRETPROBE_STACK_CAPACITY {
@@ -297,98 +291,214 @@ impl KprobeAuxiliaryOps for KernelKprobeOps {
         if let Some(task) = crate::task::try_current_user_irq_view() {
             return task.pop_kretprobe();
         }
-        let Some(mut instances) = kernel_kretprobe_stack().try_lock() else {
+        let Some(mut instances) = kernel_kretprobe_stack().try_lock_irqsave() else {
             panic!("nested kretprobe tried to re-enter the kernel stack");
         };
         instances.pop().expect("kernel kretprobe stack underflow")
     }
 }
 
-pub(crate) type KprobeManager = kprobe::ProbeManager<KernelRawMutex, KernelKprobeOps>;
+/// Manager for the kernel's global kprobes.
+///
+/// The `kprobe` crate parameterizes `ProbeManager`, `Kprobe` and `Kretprobe` on
+/// a raw-mutex backend. Starry uses [`RawSpinLockIrqSaveBackend`], which
+/// disables kernel preemption and local IRQs across the critical section (the
+/// same `PreemptIrqSaveGuard` semantics as the rest of the kernel's spin
+/// locks). This matters because the lock is taken on trap / kprobe-callback
+/// paths: a plain atomic spin lock that left preemption and IRQs enabled could
+/// be re-entered on the same CPU and would then deadlock spinning on a lock it
+/// already holds.
+pub(crate) type KprobeManager = kprobe::ProbeManager<RawSpinLockIrqSaveBackend, KernelKprobeOps>;
 pub(crate) type KprobePointList = ProbePointList<KernelKprobeOps>;
 
 /// Concrete `kprobe::Kprobe` parameterized on the kernel's `RawMutex` and
 /// auxiliary ops, named to match what the perf module expects.
-pub type KernelKprobe = kprobe::Kprobe<KernelRawMutex, KernelKprobeOps>;
+pub type KernelKprobe = kprobe::Kprobe<RawSpinLockIrqSaveBackend, KernelKprobeOps>;
 /// Concrete `kprobe::Kretprobe`.
-pub type KernelKretprobe = kprobe::Kretprobe<KernelRawMutex, KernelKprobeOps>;
+pub type KernelKretprobe = kprobe::Kretprobe<RawSpinLockIrqSaveBackend, KernelKprobeOps>;
 /// The `KprobeAuxiliaryOps` impl, aliased under the name the perf module uses.
 pub type KprobeAuxiliary = KernelKprobeOps;
 
 static KPROBE_MANAGER: KprobeManager = KprobeManager::new();
-static KPROBE_POINT_LIST: IrqMutex<KprobePointList> = IrqMutex::new(KprobePointList::new());
+// Probe points are only added and removed from task context; the trap handlers
+// look probes up through `KPROBE_MANAGER`. Installing or removing a point patches
+// kernel text through `stop_machine`, which sleeps, so this lock must too.
+static KPROBE_POINT_LIST: Mutex<KprobePointList> = Mutex::new(KprobePointList::new());
+// Serializes probe-point updates so that `KPROBE_POINT_LIST` is never
+// contended. A semaphore, whose waiters sleep, because a holder waits in
+// `stop_machine` for every CPU's stopper thread to run.
+static KPROBE_POINT_UPDATE: Semaphore = Semaphore::new(1);
 const KERNEL_KRETPROBE_STACK_CAPACITY: usize = 64;
-static INSTANCE: LazyInit<IrqMutex<Vec<RetprobeInstance>>> = LazyInit::new();
+static INSTANCE: LazyInit<RawSpinLock<Vec<RetprobeInstance>>> = LazyInit::new();
 
-fn kernel_kretprobe_stack() -> &'static IrqMutex<Vec<RetprobeInstance>> {
+fn kernel_kretprobe_stack() -> &'static RawSpinLock<Vec<RetprobeInstance>> {
     INSTANCE
         .get()
         .expect("kernel kretprobe stack must be prepared before probes are armed")
 }
 
-fn with_manager<F, R>(f: F) -> R
+/// Kprobe trap handlers running on one CPU.
+///
+/// A trap handler works on clones of the probes registered at the trapping
+/// address, and of their event callbacks. Unregistration waits for the
+/// handlers that may have found a probe before it was removed, so that the
+/// last reference, whose drop restores kernel text, is released in task
+/// context. Linux `unregister_kprobe()` waits with `synchronize_rcu()` for the
+/// same reason.
+struct TrapHandlerCount {
+    depth: AtomicUsize,
+    exits: AtomicUsize,
+}
+
+static KPROBE_TRAP_HANDLERS: LazyInit<Box<[TrapHandlerCount]>> = LazyInit::new();
+
+fn with_trap_handler<F, R>(f: F) -> R
 where
     F: FnOnce(&KprobeManager) -> R,
 {
-    f(&KPROBE_MANAGER)
+    let Some(counts) = KPROBE_TRAP_HANDLERS.get() else {
+        return f(&KPROBE_MANAGER);
+    };
+    let count = &counts[this_cpu_id()];
+    count.depth.fetch_add(1, Ordering::AcqRel);
+    let result = f(&KPROBE_MANAGER);
+    if count.depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+        count.exits.fetch_add(1, Ordering::AcqRel);
+    }
+    result
+}
+
+/// Waits until the trap handlers running on any CPU when it is called have
+/// returned. Handlers that start later cannot find the probes removed before.
+fn wait_for_trap_handlers() {
+    let Some(counts) = KPROBE_TRAP_HANDLERS.get() else {
+        return;
+    };
+    for count in counts.iter() {
+        if count.depth.load(Ordering::Acquire) != 0 {
+            wait_for_trap_handler_exit(count);
+        }
+    }
+}
+
+/// Waits until the trap handlers running on one CPU have returned.
+///
+/// Only called while a handler is running there. Kept out of line so that the
+/// point where an unregistration starts waiting can be probed; the
+/// `kprobe-perf-register` regression relies on it.
+#[inline(never)]
+fn wait_for_trap_handler_exit(count: &TrapHandlerCount) {
+    let exits = count.exits.load(Ordering::Acquire);
+    while count.depth.load(Ordering::Acquire) != 0 && count.exits.load(Ordering::Acquire) == exits
+    {
+        crate::task::yield_now();
+    }
 }
 
 fn with_manager_and_list<F, R>(f: F) -> R
 where
     F: FnOnce(&KprobeManager, &mut KprobePointList) -> R,
 {
-    let mut list = KPROBE_POINT_LIST.try_lock().unwrap();
-    f(&KPROBE_MANAGER, &mut list)
+    KPROBE_POINT_UPDATE
+        .down()
+        .expect("kprobe updates require a sleepable task context");
+    KPROBE_TRAP_HANDLERS.get_or_init(|| {
+        (0..ax_runtime::hal::cpu_num())
+            .map(|_| TrapHandlerCount {
+                depth: AtomicUsize::new(0),
+                exits: AtomicUsize::new(0),
+            })
+            .collect()
+    });
+    let result = f(&KPROBE_MANAGER, &mut KPROBE_POINT_LIST.lock());
+    KPROBE_POINT_UPDATE
+        .up()
+        .expect("kprobe update semaphore overflow");
+    result
 }
 
 /// Register a kprobe into the global manager, returning the live handle.
+///
+/// # Errors
+///
+/// Returns [`StarryError::InvalidInput`] when the target address cannot host a
+/// breakpoint: the instruction at the entry could not be decoded, relocated or
+/// patched, or is not supported by the architecture.  Attaching a probe is a
+/// diagnostic action, so a rejected probe point must not take the kernel down.
+///
+/// The rejection is reported as a bad argument rather than as an absent
+/// feature, which is what the callers of `perf_event_open` act on: an address
+/// that cannot host a breakpoint is one they chose, not a capability this
+/// kernel lacks.
 #[inline(never)]
-pub fn register_kprobe(builder: ProbeBuilder<KernelKprobeOps>) -> Arc<KernelKprobe> {
+pub fn register_kprobe(
+    builder: ProbeBuilder<KernelKprobeOps>,
+) -> StarryResult<Arc<KernelKprobe>> {
     with_manager_and_list(|mgr, list| {
-        kprobe_crate_register_kprobe(mgr, list, builder).expect("Failed to register kprobe")
+        kprobe_crate_register_kprobe(mgr, list, builder).map_err(|error| {
+            warn!("kprobe registration rejected: {error:?}");
+            StarryError::InvalidInput
+        })
     })
 }
 
 /// Unregister a previously registered kprobe.
+///
+/// Returns once no trap handler holds a clone of the probe or of its event
+/// callbacks.
 #[inline(never)]
 pub fn unregister_kprobe(kprobe: Arc<KernelKprobe>) {
     with_manager_and_list(|mgr, list| kprobe_crate_unregister_kprobe(mgr, list, kprobe));
+    wait_for_trap_handlers();
 }
 
 /// Register a kretprobe and return its live handle.
+///
+/// # Errors
+///
+/// Returns [`StarryError::InvalidInput`] under the same conditions as
+/// [`register_kprobe`].
 #[inline(never)]
-pub fn register_kretprobe(builder: KretprobeBuilder<KernelRawMutex>) -> Arc<KernelKretprobe> {
-    INSTANCE.get_or_init(|| IrqMutex::new(Vec::with_capacity(KERNEL_KRETPROBE_STACK_CAPACITY)));
+pub fn register_kretprobe(
+    builder: KretprobeBuilder<RawSpinLockIrqSaveBackend>,
+) -> StarryResult<Arc<KernelKretprobe>> {
+    INSTANCE.get_or_init(|| RawSpinLock::new(Vec::with_capacity(KERNEL_KRETPROBE_STACK_CAPACITY)));
     with_manager_and_list(|mgr, list| {
-        kprobe_crate_register_kretprobe(mgr, list, builder).expect("Failed to register kretprobe")
+        kprobe_crate_register_kretprobe(mgr, list, builder).map_err(|error| {
+            warn!("kretprobe registration rejected: {error:?}");
+            StarryError::InvalidInput
+        })
     })
 }
 
 /// Unregister a previously registered kretprobe.
+///
+/// Waits for trap handlers like [`unregister_kprobe`].
 #[inline(never)]
 pub fn unregister_kretprobe(kretprobe: Arc<KernelKretprobe>) {
     with_manager_and_list(|mgr, list| kprobe_crate_unregister_kretprobe(mgr, list, kretprobe));
+    wait_for_trap_handlers();
 }
 
 pub(crate) fn trapframe_to_ptregs(tf: &UserRegisters) -> kprobe::PtRegs {
     #[cfg(target_arch = "x86_64")]
     {
         kprobe::PtRegs {
-            r15: tf.r15 as usize,
-            r14: tf.r14 as usize,
-            r13: tf.r13 as usize,
-            r12: tf.r12 as usize,
-            rbp: tf.rbp as usize,
-            rbx: tf.rbx as usize,
-            r11: tf.r11 as usize,
-            r10: tf.r10 as usize,
-            r9: tf.r9 as usize,
-            r8: tf.r8 as usize,
-            rax: tf.rax as usize,
-            rcx: tf.rcx as usize,
-            rdx: tf.rdx as usize,
-            rsi: tf.rsi as usize,
-            rdi: tf.rdi as usize,
+            r15: tf.regs.r15 as usize,
+            r14: tf.regs.r14 as usize,
+            r13: tf.regs.r13 as usize,
+            r12: tf.regs.r12 as usize,
+            rbp: tf.regs.rbp as usize,
+            rbx: tf.regs.rbx as usize,
+            r11: tf.regs.r11 as usize,
+            r10: tf.regs.r10 as usize,
+            r9: tf.regs.r9 as usize,
+            r8: tf.regs.r8 as usize,
+            rax: tf.regs.rax as usize,
+            rcx: tf.regs.rcx as usize,
+            rdx: tf.regs.rdx as usize,
+            rsi: tf.regs.rsi as usize,
+            rdi: tf.regs.rdi as usize,
             orig_rax: tf.vector as usize,
             rip: tf.rip as usize,
             cs: tf.cs as usize,
@@ -502,21 +612,21 @@ pub(crate) fn trapframe_to_ptregs(tf: &UserRegisters) -> kprobe::PtRegs {
 pub(crate) fn ptregs_write_back(pt: &kprobe::PtRegs, tf: &mut UserRegisters) {
     #[cfg(target_arch = "x86_64")]
     {
-        tf.r15 = pt.r15 as u64;
-        tf.r14 = pt.r14 as u64;
-        tf.r13 = pt.r13 as u64;
-        tf.r12 = pt.r12 as u64;
-        tf.rbp = pt.rbp as u64;
-        tf.rbx = pt.rbx as u64;
-        tf.r11 = pt.r11 as u64;
-        tf.r10 = pt.r10 as u64;
-        tf.r9 = pt.r9 as u64;
-        tf.r8 = pt.r8 as u64;
-        tf.rax = pt.rax as u64;
-        tf.rcx = pt.rcx as u64;
-        tf.rdx = pt.rdx as u64;
-        tf.rsi = pt.rsi as u64;
-        tf.rdi = pt.rdi as u64;
+        tf.regs.r15 = pt.r15 as u64;
+        tf.regs.r14 = pt.r14 as u64;
+        tf.regs.r13 = pt.r13 as u64;
+        tf.regs.r12 = pt.r12 as u64;
+        tf.regs.rbp = pt.rbp as u64;
+        tf.regs.rbx = pt.rbx as u64;
+        tf.regs.r11 = pt.r11 as u64;
+        tf.regs.r10 = pt.r10 as u64;
+        tf.regs.r9 = pt.r9 as u64;
+        tf.regs.r8 = pt.r8 as u64;
+        tf.regs.rax = pt.rax as u64;
+        tf.regs.rcx = pt.rcx as u64;
+        tf.regs.rdx = pt.rdx as u64;
+        tf.regs.rsi = pt.rsi as u64;
+        tf.regs.rdi = pt.rdi as u64;
         tf.rip = pt.rip as u64;
         tf.cs = pt.cs as u64;
         tf.vector = pt.orig_rax as u64;
@@ -607,7 +717,7 @@ pub(crate) fn ptregs_write_back(pt: &kprobe::PtRegs, tf: &mut UserRegisters) {
 pub fn handle_breakpoint(tf: &mut KernelTrapFrame<'_>) -> bool {
     let mut updated = tf.snapshot();
     let mut pt_regs = trapframe_to_ptregs(&updated);
-    let handled = with_manager(|manager| kprobe::kprobe_handler_from_break(manager, &mut pt_regs));
+    let handled = with_trap_handler(|manager| kprobe::kprobe_handler_from_break(manager, &mut pt_regs));
     if handled.is_some() {
         ptregs_write_back(&pt_regs, &mut updated);
         tf.apply_registers(&updated);
@@ -620,7 +730,8 @@ pub fn handle_breakpoint(tf: &mut KernelTrapFrame<'_>) -> bool {
 pub fn handle_debug(tf: &mut KernelTrapFrame<'_>) -> bool {
     let mut updated = tf.snapshot();
     let mut pt_regs = trapframe_to_ptregs(&updated);
-    let handled = with_manager(|manager| kprobe::kprobe_handler_from_debug(manager, &mut pt_regs));
+    let handled =
+        with_trap_handler(|manager| kprobe::kprobe_handler_from_debug(manager, &mut pt_regs));
     if handled.is_some() {
         ptregs_write_back(&pt_regs, &mut updated);
         tf.apply_registers(&updated);

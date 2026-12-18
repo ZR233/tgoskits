@@ -8,9 +8,9 @@
 //!
 //! Public binds are checked through `SocketSetWrapper` so wildcard and specific
 //! address conflicts match Linux expectations. When a socket is connected or
-//! sends to a destination, the control plane selects the source address and
-//! device binding from the route table unless the socket was explicitly bound
-//! to a concrete local address/interface.
+//! sends to a new destination, the socket checks broadcast permission on the
+//! selected route. An explicit local address overrides the route's source
+//! without bypassing that check.
 //!
 //! # Datagram Semantics
 //!
@@ -31,7 +31,7 @@ use core::{
 };
 
 use ax_io::prelude::*;
-use ax_sync::{Mutex, SpinLock};
+use ax_sync::{Mutex, RawSpinLock};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use smoltcp::{
@@ -85,7 +85,7 @@ pub struct UdpSocket {
     /// Generation published for each socket readiness wake.
     readiness_version: ReadinessVersion,
     /// Egress IP_TOS policies registered for recently used UDP destinations.
-    tos_keys: SpinLock<Vec<EgressIpTosKey>>,
+    tos_keys: RawSpinLock<Vec<EgressIpTosKey>>,
     /// MSG_MORE corking state: captures endpoint at first MSG_MORE
     /// so the merged datagram always goes to the correct peer.
     // Linux serializes UDP corking with the process-context socket lock. This
@@ -109,7 +109,7 @@ impl UdpSocket {
             general: GeneralOptions::new(2, 2, 17), // SOCK_DGRAM
             poll_state: Arc::new(PollSet::new()),
             readiness_version: ReadinessVersion::new(),
-            tos_keys: SpinLock::new(Vec::new()),
+            tos_keys: RawSpinLock::new(Vec::new()),
             cork: Mutex::new(None),
         }
     }
@@ -143,33 +143,22 @@ impl UdpSocket {
         }
     }
 
-    /// Selects the source address used to reach `remote`.
-    fn source_for_remote(&self, remote: &IpAddress) -> NetResult<IpAddress> {
-        Ok(get_control()
-            .select_route_with_binding(remote, self.general.device_binding())?
-            .source)
-    }
-
     fn send_source_for_remote(&self, remote: &IpAddress) -> NetResult<IpAddress> {
-        if let Some(local_ep) = *self.local_addr.lock()
-            && !local_ep.addr.is_unspecified()
-        {
-            Ok(local_ep.addr)
-        } else {
-            self.source_for_remote(remote)
-        }
+        self.source_and_binding_update_for_remote(remote)
+            .map(|(source, _)| source)
     }
 
     fn source_and_binding_update_for_remote(
         &self,
         remote: &IpAddress,
     ) -> NetResult<(IpAddress, bool)> {
+        let source = self.general.select_datagram_source(remote)?;
         if let Some(local_ep) = *self.local_addr.lock()
             && !local_ep.addr.is_unspecified()
         {
             Ok((local_ep.addr, false))
         } else {
-            Ok((self.source_for_remote(remote)?, true))
+            Ok((source, true))
         }
     }
 
@@ -354,55 +343,48 @@ impl SocketOps for UdpSocket {
         let more = options.flags.contains(SendFlags::MORE);
 
         if more {
-            let (remote_addr, source_addr) = match options.to.clone() {
-                Some(addr) => {
-                    let addr = IpEndpoint::from(addr.into_ip()?);
-                    let src = self.send_source_for_remote(&addr.addr)?;
-                    (addr, src)
+            let mut cork = self.cork.lock();
+            // Linux retains the first datagram's route and broadcast permission
+            // while appending to an already corked message.
+            let (remote_addr, source_addr) = if let Some(pending) = cork.as_ref() {
+                (pending.remote, pending.source)
+            } else {
+                match options.to.clone() {
+                    Some(addr) => {
+                        let addr = IpEndpoint::from(addr.into_ip()?);
+                        let src = self.send_source_for_remote(&addr.addr)?;
+                        (addr, src)
+                    }
+                    None => self
+                        .remote_endpoint()
+                        .map_err(|_| NetError::DestAddrRequired)?,
                 }
-                None => match self.remote_endpoint() {
-                    Ok((endpoint, src)) => (endpoint, src),
-                    Err(_) => return Err(NetError::DestAddrRequired),
-                },
             };
             if remote_addr.port == 0 || remote_addr.addr.is_unspecified() {
                 return Err(NetError::InvalidInput);
             }
             let len = src.remaining();
-            if len > CORK_MAX {
+            let previous_len = cork.as_ref().map_or(0, |pending| pending.buf.len());
+            if previous_len
+                .checked_add(len)
+                .ok_or(NetError::MessageTooLong)?
+                > CORK_MAX
+            {
                 return Err(NetError::MessageTooLong);
             }
             let mut tmp = alloc::vec![0u8; len];
             let read = src.read(&mut tmp)?;
-            let mut cork = self.cork.lock();
-            if cork.is_none() {
+            if let Some(pending) = cork.as_mut() {
+                pending.buf.extend_from_slice(&tmp[..read]);
+            } else {
                 *cork = Some(CorkState {
                     buf: tmp[..read].to_vec(),
                     remote: remote_addr,
                     source: source_addr,
                 });
-            } else {
-                let prev = cork.as_ref().unwrap().buf.len();
-                let new_len = prev.checked_add(read).ok_or(NetError::MessageTooLong)?;
-                if new_len > CORK_MAX {
-                    return Err(NetError::MessageTooLong);
-                }
-                cork.as_mut().unwrap().buf.extend_from_slice(&tmp[..read]);
             }
             return Ok(read);
         }
-
-        // Resolve destination for direct send or cork flush.
-        // None means unconnected socket without explicit destination;
-        // the poller closure checks cork before demanding an address.
-        let resolved = match options.to.clone() {
-            Some(addr) => {
-                let addr = IpEndpoint::from(addr.into_ip()?);
-                let src = self.send_source_for_remote(&addr.addr)?;
-                Some((addr, src))
-            }
-            None => self.remote_endpoint().ok(),
-        };
 
         request_poll();
         let mut cork_guard = self.cork.lock();
@@ -419,6 +401,14 @@ impl SocketOps for UdpSocket {
             }
             (c.remote, Some(c.source), total)
         } else {
+            let resolved = match options.to.clone() {
+                Some(addr) => {
+                    let addr = IpEndpoint::from(addr.into_ip()?);
+                    let src = self.send_source_for_remote(&addr.addr)?;
+                    Some((addr, src))
+                }
+                None => self.remote_endpoint().ok(),
+            };
             match resolved {
                 Some((remote, source)) => {
                     if remote.port == 0 || remote.addr.is_unspecified() {
@@ -536,7 +526,7 @@ impl SocketOps for UdpSocket {
 
                         let read = dst.write(src)?;
                         if read < src.len() {
-                            warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
+                            trace!("UDP message truncated: {} -> {} bytes", src.len(), read);
                             if let Some(ref mut truncated) = options.truncated {
                                 **truncated = true;
                             }

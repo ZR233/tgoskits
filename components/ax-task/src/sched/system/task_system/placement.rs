@@ -43,7 +43,7 @@ impl TaskSystem {
         let placement_is_allowed = [sched.placement.queued_cpu(), sched.placement.on_cpu()]
             .into_iter()
             .flatten()
-            .all(|cpu| sched.affinity.affinity.contains(cpu));
+            .all(|cpu| sched.affinity.requested_affinity.contains(cpu));
         if !placement_is_allowed {
             return false;
         }
@@ -133,9 +133,16 @@ impl TaskSystem {
             return Err(TaskError::UnsafeContext);
         }
         validate_affinity(&affinity, self.config.cpu_count())?;
-        let state = self.state.lock();
-        let root_domain = self.root_domain.lock();
+        let mut state = self.state.lock();
         let record = state.thread_record(thread)?;
+        let domain = self.domain_of_thread(&record.sched);
+        if affinity
+            .iter()
+            .any(|cpu| !core::ptr::eq(domain, self.domain_of_cpu(cpu)))
+        {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        let root_domain = domain.lock();
         let core = Arc::clone(&record.core);
         let mut sched = record.sched.lock();
         if sched.lifecycle.state() == ThreadState::Exited {
@@ -161,19 +168,40 @@ impl TaskSystem {
                 SchedulePolicy::Fair { .. } => state.select_initial_fair_cpu(&affinity, preferred),
                 SchedulePolicy::Fifo { .. }
                 | SchedulePolicy::RoundRobin { .. }
-                | SchedulePolicy::Deadline(_) => {
-                    self.select_priority_cpu(policy, Some(&entity), &affinity, preferred, None)
+                | SchedulePolicy::Deadline(_) => self.select_priority_cpu(
+                    policy,
+                    Some(&entity),
+                    domain,
+                    &affinity,
+                    preferred,
+                    None,
+                ),
+                SchedulePolicy::KernelStop => {
+                    self.select_fallback_active_cpu(domain, &affinity, None)
                 }
-                SchedulePolicy::KernelStop => self.select_fallback_active_cpu(&affinity, None),
             })
             .ok_or(TaskError::InvalidConfiguration)?;
+        // An unpublished task can have its affinity changed through a published
+        // OS identity. Reserve the replacement target before committing the mask.
+        let replacement = if record.activation.is_some() {
+            Some(self.prepare_owner_migration(
+                &core,
+                sched.placement.assigned_cpu().expect("new task CPU"),
+                target,
+            )?)
+        } else {
+            None
+        };
         let generation = sched
             .affinity
             .affinity_generation
             .checked_add(1)
             .ok_or(TaskError::InvalidConfiguration)?;
         sched.affinity.affinity_generation = generation;
-        sched.affinity.affinity = Arc::new(affinity);
+        sched.affinity.requested_affinity = Arc::new(affinity);
+        if sched.affinity.migration_depth == 0 {
+            sched.affinity.affinity = Arc::clone(&sched.affinity.requested_affinity);
+        }
         // The affinity mask is task metadata, but physical placement belongs
         // to one runqueue owner. A remote writer only publishes a reconciliation
         // request; it never rewrites Queued/Running or the independent
@@ -188,7 +216,15 @@ impl TaskSystem {
         let publication = owner.map_or(Ok(()), |owner| {
             state.publish_affinity_update(&core, owner, target)
         });
+        let previous = replacement.and_then(|delivery| {
+            state
+                .thread_record_mut(thread)
+                .expect("locked task identity")
+                .activation
+                .replace(delivery)
+        });
         drop(state);
+        drop(previous);
         if completed {
             core.notify_affinity_waiters();
         }
@@ -210,8 +246,15 @@ impl TaskSystem {
         self.ensure_owner_cpu_context(&cpu)?;
         validate_affinity(&affinity, self.config.cpu_count())?;
         self.ensure_owner_cpu_online(&cpu)?;
-        let root_domain = self.root_domain.lock();
         let core = cpu.current_core().ok_or(TaskError::NoRunnableThread)?;
+        let domain = self.domain_of_thread(core.sched());
+        if affinity
+            .iter()
+            .any(|cpu| !core::ptr::eq(domain, self.domain_of_cpu(cpu)))
+        {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        let root_domain = domain.lock();
         let current = core.id();
         let mut sched = core.sched().lock();
         if sched.placement.queued_cpu() != Some(cpu.owner())
@@ -229,6 +272,9 @@ impl TaskSystem {
             return Err(TaskError::ActiveTimerAffinity);
         }
         let owner = cpu.owner();
+        if sched.affinity.migration_depth != 0 && !affinity.contains(owner) {
+            return Err(TaskError::UnsafeContext);
+        }
         let must_migrate = !affinity.contains(owner);
         let remote = Arc::clone(cpu.remote());
         let mut transaction = OwnerRqTxn::begin(self, &remote);
@@ -249,6 +295,7 @@ impl TaskSystem {
                         self.select_priority_cpu(
                             policy,
                             Some(&entity),
+                            self.domain_of_thread(core.sched()),
                             &affinity,
                             Some(owner),
                             must_migrate.then_some(owner),
@@ -272,7 +319,10 @@ impl TaskSystem {
             }
         };
         sched.affinity.affinity_generation = generation;
-        sched.affinity.affinity = Arc::new(affinity);
+        sched.affinity.requested_affinity = Arc::new(affinity);
+        if sched.affinity.migration_depth == 0 {
+            sched.affinity.affinity = Arc::clone(&sched.affinity.requested_affinity);
+        }
         transaction.update_thread_affinity(current, Arc::clone(&sched.affinity.affinity));
         sched
             .placement

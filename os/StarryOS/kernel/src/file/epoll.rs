@@ -14,10 +14,12 @@ use alloc::{
 };
 use core::{
     hash::{Hash, Hasher},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    ptr,
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering},
     task::Waker,
 };
 
+use ax_lazyinit::OnceLock;
 use axpoll::{
     ExclusiveConsumer, ExclusiveRegistrationSink, IoEvents, PollRegistrar, SharedObserver,
     SharedRegistrationSink,
@@ -28,17 +30,109 @@ use hashbrown::HashMap;
 use linux_raw_sys::general::{EPOLLET, EPOLLEXCLUSIVE, EPOLLONESHOT, epoll_event};
 
 #[cfg(all(test, axtest))]
-use super::epoll_axtest::epoll_add_test_barrier;
+use super::epoll_axtest::{
+    epoll_add_test_barrier, epoll_callback_release_parked_owner_for_test,
+    record_epoll_inner_drop_for_test, record_epoll_notify_worker_thread_for_test,
+};
 use super::epoll_topology::{
     EpollTopology, EpollTopologyLink, commit_nested_link, detach_nested_link, lock_epoll_topology,
     prepare_nested_link, reserve_nested_link,
 };
+#[cfg(all(test, axtest))]
+use super::epoll_topology::epoll_topology_lock_is_held_for_test;
+#[cfg(not(all(test, not(axtest))))]
+use crate::sync::Mutex;
 use crate::{
     StarryError, StarryResult,
     file::{FileLike, get_file_like, signalfd::Signalfd},
-    sync::IrqMutex,
-    task::{ProcessData, current_user_task},
+    sync::RawSpinLock,
+    task::{ProcessData, current_user_task, future::IrqNotify},
 };
+
+static EPOLL_NOTIFY: IrqNotify = IrqNotify::new();
+static EPOLL_NOTIFY_QUEUE: RawSpinLock<()> = RawSpinLock::new(());
+static EPOLL_NOTIFY_HEAD: AtomicPtr<EpollInner> = AtomicPtr::new(ptr::null_mut());
+static EPOLL_NOTIFY_STARTED: OnceLock<()> = OnceLock::new();
+/// Published once by the notification worker before it first enters its wait
+/// loop. Axtest uses it to wait for worker startup instead of racing the first
+/// `EPOLL_NOTIFY.wait` registration; production builds compile it away.
+#[cfg(all(test, axtest))]
+static EPOLL_NOTIFY_WORKER_READY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn start_epoll_notify_worker() {
+    EPOLL_NOTIFY_STARTED.call_once(|| {
+        crate::task::kernel_thread_builder("epoll-notify".into())
+            .spawn(|| {
+                // Publish readiness before the first notification registration
+                // so an axtest can observe that this thread has actually been
+                // scheduled rather than racing its startup. The thread identity
+                // precedes the readiness flag so an acquire on the flag also
+                // publishes the identity.
+                #[cfg(all(test, axtest))]
+                record_epoll_notify_worker_thread_for_test();
+                #[cfg(all(test, axtest))]
+                EPOLL_NOTIFY_WORKER_READY.store(true, Ordering::Release);
+                loop {
+                    EPOLL_NOTIFY.wait();
+                    let mut current = {
+                        let _queue = EPOLL_NOTIFY_QUEUE.lock_irqsave();
+                        EPOLL_NOTIFY_HEAD.swap(ptr::null_mut(), Ordering::AcqRel)
+                    };
+                    while !current.is_null() {
+                        let epoll = unsafe {
+                            // SAFETY: queue insertion transfers exactly one strong
+                            // reference through Arc::into_raw. The queue lock gives
+                            // this sole consumer exclusive ownership of the detached
+                            // list, so each node is reconstructed exactly once.
+                            Arc::from_raw(current)
+                        };
+                        let next = epoll.notify_next.swap(ptr::null_mut(), Ordering::Acquire);
+                        let state = epoll.notify_state.swap(0, Ordering::SeqCst);
+                        for _ in 0..state / NOTIFY_DEFERRED_REF {
+                            unsafe {
+                                // SAFETY: each count is a strong reference that a
+                                // callback handed over without dropping it, and the
+                                // reconstructed node keeps the count above zero.
+                                Arc::decrement_strong_count(Arc::as_ptr(&epoll));
+                            }
+                        }
+                        epoll.flush_ready_waiters();
+                        current = next;
+                    }
+                }
+            })
+            .expect("failed to spawn epoll notification worker");
+    });
+}
+
+/// Waits, with a bounded budget, for the notification worker to publish its
+/// startup readiness.
+///
+/// Returns `false` if the worker never reached its wait loop because it was
+/// never scheduled or the spawn silently failed, so an axtest can distinguish
+/// a startup race from a deferred-wake delivery failure.
+#[cfg(all(test, axtest))]
+pub(super) fn wait_epoll_notify_worker_ready() -> bool {
+    for _ in 0..EPOLL_NOTIFY_WORKER_READY_YIELDS {
+        if EPOLL_NOTIFY_WORKER_READY.load(Ordering::Acquire) {
+            return true;
+        }
+        crate::task::yield_now();
+    }
+    EPOLL_NOTIFY_WORKER_READY.load(Ordering::Acquire)
+}
+
+/// Bounded yield budget for the worker startup handshake.
+#[cfg(all(test, axtest))]
+const EPOLL_NOTIFY_WORKER_READY_YIELDS: usize = 4096;
+
+/// `EpollInner::notify_state` bit set from queueing an epoll for the
+/// notification worker until the worker takes it off the queue.
+#[cfg(not(all(test, not(axtest))))]
+const NOTIFY_QUEUED: usize = 1;
+/// `EpollInner::notify_state` unit for one strong reference handed to the
+/// notification worker by a poll callback.
+const NOTIFY_DEFERRED_REF: usize = 2;
 
 pub struct EpollEvent {
     pub events: IoEvents,
@@ -130,6 +224,10 @@ struct EntryKey {
 }
 
 impl EntryKey {
+    fn is_live(&self) -> bool {
+        self.file.strong_count() != 0
+    }
+
     fn new(fd: i32) -> StarryResult<Self> {
         let file = get_file_like(fd)?;
         if !file.supports_epoll() {
@@ -143,6 +241,21 @@ impl EntryKey {
 
     #[inline]
     fn get_file(&self) -> Option<Arc<dyn FileLike>> {
+        // Axtest-only observation point: upgrading the target while the
+        // global topology lock is held can turn that temporary reference
+        // into the last one and destroy the file under the lock. Record the
+        // violation and, when a test parked the file's last external
+        // reference, release it so the destruction happens here, exactly as
+        // a concurrent close of the target fd completing at this point
+        // would. Production builds compile this away.
+        #[cfg(all(test, axtest))]
+        {
+            if epoll_topology_lock_is_held_for_test() {
+                super::epoll_axtest::observe_entry_key_upgrade_under_topology_lock_for_test(
+                    &self.file,
+                );
+            }
+        }
         self.file.upgrade()
     }
 
@@ -178,12 +291,15 @@ struct EpollInterest {
     // A weak owner preserves same-process waiter refreshes without extending
     // the originating process lifetime.
     signalfd_registration_owner: Option<Weak<ProcessData>>,
-    registration_order: usize,
-    mode: IrqMutex<TriggerMode>,
+    mode: RawSpinLock<TriggerMode>,
     exclusive: bool,
     in_ready_queue: AtomicBool,
     owner_repoll_pending: AtomicBool,
-    registration: IrqMutex<Option<InterestRegistration>>,
+    #[cfg(not(all(test, not(axtest))))]
+    registration_refresh: Mutex<()>,
+    #[cfg(all(test, not(axtest)))]
+    registration_refresh: std::sync::Mutex<()>,
+    registration: RawSpinLock<Option<InterestRegistration>>,
 }
 
 enum InterestRegistration {
@@ -197,22 +313,23 @@ impl EpollInterest {
         event: EpollEvent,
         flags: EpollFlags,
         nested_link: Option<EpollTopologyLink>,
-        registration_order: usize,
+        is_signalfd: bool,
     ) -> Self {
         Self {
-            signalfd_registration_owner: key
-                .get_file()
-                .filter(|file| file.is::<Signalfd>())
-                .map(|_| Arc::downgrade(&current_user_task().as_thread().proc_data)),
+            signalfd_registration_owner: is_signalfd
+                .then(|| Arc::downgrade(&current_user_task().as_thread().proc_data)),
             key,
             event,
             nested_link,
-            registration_order,
-            mode: IrqMutex::new(TriggerMode::from_flags(flags)),
+            mode: RawSpinLock::new(TriggerMode::from_flags(flags)),
             exclusive: flags.contains(EpollFlags::EXCLUSIVE),
             in_ready_queue: AtomicBool::new(false),
             owner_repoll_pending: AtomicBool::new(false),
-            registration: IrqMutex::new(None),
+            #[cfg(not(all(test, not(axtest))))]
+            registration_refresh: Mutex::new(()),
+            #[cfg(all(test, not(axtest)))]
+            registration_refresh: std::sync::Mutex::new(()),
+            registration: RawSpinLock::new(None),
         }
     }
 
@@ -223,17 +340,12 @@ impl EpollInterest {
 
     #[inline]
     fn is_enabled(&self) -> bool {
-        self.mode.lock().is_enabled()
+        self.mode.lock_irqsave().is_enabled()
     }
 
     #[inline]
     fn is_edge_triggered(&self) -> bool {
-        matches!(*self.mode.lock(), TriggerMode::Edge)
-    }
-
-    #[inline]
-    fn is_level_triggered(&self) -> bool {
-        matches!(*self.mode.lock(), TriggerMode::Level)
+        matches!(*self.mode.lock_irqsave(), TriggerMode::Edge)
     }
 
     #[inline]
@@ -262,7 +374,7 @@ impl EpollInterest {
             return ConsumeResult::NoEvent;
         }
 
-        let mut mode = self.mode.lock();
+        let mut mode = self.mode.lock_irqsave();
         let old_mode = *mode;
         let (should_notify, new_mode) = mode.should_notify();
         trace!(
@@ -289,7 +401,7 @@ impl EpollInterest {
     }
 
     fn restore_mode(&self, mode: TriggerMode) {
-        *self.mode.lock() = mode;
+        *self.mode.lock_irqsave() = mode;
     }
 
     fn can_refresh_waker_from_current_process(&self) -> bool {
@@ -302,8 +414,10 @@ impl EpollInterest {
             })
     }
 
-    fn request_owner_repoll(&self) {
-        self.owner_repoll_pending.store(true, Ordering::Release);
+    fn request_owner_repoll(&self) -> bool {
+        self.owner_repoll_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     fn requires_owner_repoll(&self) -> bool {
@@ -315,8 +429,16 @@ impl EpollInterest {
             && self.owner_repoll_pending.swap(false, Ordering::AcqRel)
     }
 
+    fn registration_is_armed(&self) -> bool {
+        match &*self.registration.lock_irqsave() {
+            Some(InterestRegistration::Shared(registrar)) => registrar.is_armed(),
+            Some(InterestRegistration::Exclusive(registrar)) => registrar.is_armed(),
+            None => false,
+        }
+    }
+
     fn replace_registration(&self, registration: Option<InterestRegistration>) {
-        let previous = core::mem::replace(&mut *self.registration.lock(), registration);
+        let previous = core::mem::replace(&mut *self.registration.lock_irqsave(), registration);
         if let Some(mut previous) = previous {
             previous.clear();
         }
@@ -332,9 +454,49 @@ impl InterestRegistration {
     }
 }
 
+const REGISTRATION_WAKE_REGISTERING: u8 = 0;
+const REGISTRATION_WAKE_PENDING: u8 = 1;
+const REGISTRATION_WAKE_REGISTERED: u8 = 2;
+
+struct RegistrationWakeState(AtomicU8);
+
+impl RegistrationWakeState {
+    fn new() -> Self {
+        Self(AtomicU8::new(REGISTRATION_WAKE_REGISTERING))
+    }
+
+    fn request_publish(&self) -> bool {
+        let mut state = self.0.load(Ordering::Acquire);
+        loop {
+            match state {
+                REGISTRATION_WAKE_REGISTERING => match self.0.compare_exchange(
+                    REGISTRATION_WAKE_REGISTERING,
+                    REGISTRATION_WAKE_PENDING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return false,
+                    Err(observed) => state = observed,
+                },
+                REGISTRATION_WAKE_PENDING => return false,
+                REGISTRATION_WAKE_REGISTERED => return true,
+                _ => unreachable!("invalid epoll registration wake state"),
+            }
+        }
+    }
+
+    fn finish_register(&self) -> bool {
+        let previous = self.0.swap(REGISTRATION_WAKE_REGISTERED, Ordering::AcqRel);
+        debug_assert_ne!(previous, REGISTRATION_WAKE_REGISTERED);
+        previous == REGISTRATION_WAKE_PENDING
+    }
+}
+
 struct InterestWaker {
     epoll: Weak<EpollInner>,
+    key: EntryKey,
     interest: Weak<EpollInterest>,
+    registration_wake: RegistrationWakeState,
 }
 
 impl Wake for InterestWaker {
@@ -343,69 +505,85 @@ impl Wake for InterestWaker {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
+        // The single state modification order hands each wake to exactly one
+        // publisher: registration completion or this callback.
+        if self.registration_wake.request_publish() {
+            self.publish();
+        }
+    }
+}
+
+impl InterestWaker {
+    fn new(epoll: &Arc<EpollInner>, interest: &Arc<EpollInterest>) -> Arc<Self> {
+        Arc::new(Self {
+            epoll: Arc::downgrade(epoll),
+            key: interest.key.clone(),
+            interest: Arc::downgrade(interest),
+            registration_wake: RegistrationWakeState::new(),
+        })
+    }
+
+    fn finish_register(&self, ready: bool) {
+        let had_deferred_wake = self.registration_wake.finish_register();
+        if ready || had_deferred_wake {
+            self.publish();
+        }
+    }
+
+    fn publish(&self) {
         let Some(epoll) = self.epoll.upgrade() else {
             return;
         };
-
-        let Some(interest) = self.interest.upgrade() else {
-            return;
-        };
-
-        // signalfd readiness includes the calling thread's pending signals, so
-        // even a callback running in the same process cannot safely poll or
-        // re-register on behalf of the epoll waiter. A child after fork is an
-        // additional case where doing so would steal the parent's registration.
-        // Wake the original waiter and let it refresh exactly once in context.
-        if interest.requires_owner_repoll() {
-            interest.request_owner_repoll();
-            epoll.wake_ready_waiters(1);
-            return;
-        }
-
-        if interest.is_edge_triggered() {
-            // A target may invoke its waker while holding an internal lock.
-            // The callback must therefore only publish epoll-owned state; in
-            // particular, calling file.poll() or file.register() here could
-            // re-enter that target lock on the same thread. The epoll waiter
-            // rearms the consumed PollSet entry from task context.
-            if interest.is_enabled() && interest.try_mark_in_queue() {
-                epoll.enqueue_marked_ready(&interest);
-                trace!(
-                    "Epoll: fd={} added to ready queue, events={:?}",
-                    interest.key.fd, interest.event.events
-                );
-            }
-            return;
-        }
-        epoll.publish_ready_for_file(&interest);
+        // Gives the ownership-handoff axtest a deterministic last-reference
+        // window inside the callback; a no-op unless that test armed it.
+        #[cfg(all(test, axtest))]
+        epoll_callback_release_parked_owner_for_test(&epoll);
+        epoll.publish_from_callback(&self.key, &self.interest);
+        // Callbacks may run with interrupts disabled under the waking source's
+        // lock. A concurrent close can leave this reference as the last one,
+        // and destroying the interests there may sleep.
+        EpollInner::release_from_callback(epoll);
     }
 }
 
 pub(super) struct EpollInner {
-    interests: IrqMutex<HashMap<EntryKey, Arc<EpollInterest>>>,
+    interests: RawSpinLock<HashMap<EntryKey, Arc<EpollInterest>>>,
     pub(super) topology: EpollTopology,
-    ready_queue: IrqMutex<VecDeque<Weak<EpollInterest>>>,
+    ready_queue: RawSpinLock<VecDeque<Weak<EpollInterest>>>,
     overflow_ready: AtomicBool,
     poll_ready: PollSet,
-    next_registration_order: AtomicUsize,
+    pending_wakes: AtomicUsize,
+    notify_state: AtomicUsize,
+    notify_next: AtomicPtr<EpollInner>,
 }
 
 impl Default for EpollInner {
     fn default() -> Self {
         Self {
-            interests: IrqMutex::new(HashMap::new()),
+            interests: RawSpinLock::new(HashMap::new()),
             topology: EpollTopology::default(),
-            ready_queue: IrqMutex::new(VecDeque::new()),
+            ready_queue: RawSpinLock::new(VecDeque::new()),
             overflow_ready: AtomicBool::new(false),
             poll_ready: PollSet::new(),
-            next_registration_order: AtomicUsize::new(0),
+            pending_wakes: AtomicUsize::new(0),
+            notify_state: AtomicUsize::new(0),
+            notify_next: AtomicPtr::new(ptr::null_mut()),
         }
+    }
+}
+
+/// Records the releasing context of a watched epoll for the ownership-handoff
+/// axtest; production builds compile this away.
+#[cfg(all(test, axtest))]
+impl Drop for EpollInner {
+    fn drop(&mut self) {
+        record_epoll_inner_drop_for_test(self);
     }
 }
 
 impl EpollInner {
     pub(super) fn has_ready_events(&self) -> bool {
-        !self.ready_queue.lock().is_empty() || self.overflow_ready.load(Ordering::Acquire)
+        !self.ready_queue.lock_irqsave().is_empty() || self.overflow_ready.load(Ordering::Acquire)
     }
 
     pub(super) unsafe fn register_shared_poll_waiter(&self, sink: &mut dyn SharedRegistrationSink) {
@@ -419,10 +597,18 @@ impl EpollInner {
         unsafe { sink.register_exclusive(&self.poll_ready, IoEvents::IN) };
     }
 
-    fn register_waker_only(
+    fn register_waker(
         self: &Arc<Self>,
         interest: &Arc<EpollInterest>,
-    ) -> Option<(Arc<dyn FileLike>, Waker)> {
+        recheck: bool,
+    ) -> Option<Arc<InterestWaker>> {
+        #[cfg(not(all(test, not(axtest))))]
+        let _refresh = interest.registration_refresh.lock();
+        #[cfg(all(test, not(axtest)))]
+        let _refresh = interest
+            .registration_refresh
+            .lock()
+            .expect("epoll registration refresh lock poisoned");
         let Some(file) = interest.key.get_file() else {
             interest.replace_registration(None);
             return None;
@@ -433,10 +619,11 @@ impl EpollInner {
             return None;
         }
 
-        let waker = Waker::from(Arc::new(InterestWaker {
-            epoll: Arc::downgrade(self),
-            interest: Arc::downgrade(interest),
-        }));
+        // A selected callback from the previous registration remains valid
+        // until it runs. Serialize refreshes so the stored ownership lease and
+        // the new callback cannot be reordered by concurrent epoll waiters.
+        let interest_waker = InterestWaker::new(self, interest);
+        let waker = Waker::from(Arc::clone(&interest_waker));
         let events = register_events(interest.event.events);
         let registration = if interest.is_exclusive() {
             let mut registrar = PollRegistrar::<ExclusiveConsumer>::new(&waker);
@@ -448,16 +635,25 @@ impl EpollInner {
             InterestRegistration::Shared(registrar)
         };
         interest.replace_registration(Some(registration));
-        Some((file, waker))
+        let ready = recheck && !match_ready_events(file.poll(), interest.event.events).is_empty();
+        interest_waker.finish_register(ready);
+        Some(interest_waker)
     }
 
     /// Remove an interest while the global topology mutex is held.
-    fn remove_interest_locked(&self, key: &EntryKey) -> Option<Arc<EpollInterest>> {
-        let interest = self.interests.lock().remove(key)?;
-        if let Some(link) = &interest.nested_link {
-            detach_nested_link(self, link);
-        }
-        Some(interest)
+    ///
+    /// The second element is the nested child upgraded while detaching the
+    /// link; the caller must drop it after releasing the topology mutex.
+    fn remove_interest_locked(
+        &self,
+        key: &EntryKey,
+    ) -> Option<(Arc<EpollInterest>, Option<Arc<EpollInner>>)> {
+        let interest = self.interests.lock_irqsave().remove(key)?;
+        let nested_child = interest
+            .nested_link
+            .as_ref()
+            .and_then(|link| detach_nested_link(self, link));
+        Some((interest, nested_child))
     }
 
     /// Remove a stale snapshot only if it is still the current map entry.
@@ -466,7 +662,7 @@ impl EpollInner {
             let _topology = lock_epoll_topology();
             let should_remove = self
                 .interests
-                .lock()
+                .lock_irqsave()
                 .get(&candidate.key)
                 .is_some_and(|current| Arc::ptr_eq(current, candidate));
             should_remove
@@ -478,7 +674,7 @@ impl EpollInner {
 
     fn reserve_ready_capacity(&self, min_capacity: usize) -> StarryResult<()> {
         loop {
-            if self.ready_queue.lock().capacity() >= min_capacity {
+            if self.ready_queue.lock_irqsave().capacity() >= min_capacity {
                 return Ok(());
             }
 
@@ -487,7 +683,7 @@ impl EpollInner {
                 .try_reserve(min_capacity)
                 .map_err(|_| StarryError::NoMemory)?;
 
-            let mut queue = self.ready_queue.lock();
+            let mut queue = self.ready_queue.lock_irqsave();
             if queue.capacity() >= min_capacity {
                 return Ok(());
             }
@@ -504,10 +700,7 @@ impl EpollInner {
 
     fn enqueue_marked_ready_without_wake(&self, interest: &Arc<EpollInterest>) {
         let queued = {
-            let mut queue = self.ready_queue.lock();
-            if queue.len() == queue.capacity() {
-                queue.retain(|entry| entry.upgrade().is_some());
-            }
+            let mut queue = self.ready_queue.lock_irqsave();
             if queue.len() < queue.capacity() {
                 queue.push_back(Arc::downgrade(interest));
                 true
@@ -532,79 +725,140 @@ impl EpollInner {
         }
     }
 
+    fn defer_ready_waiters(self: &Arc<Self>, published: usize) {
+        if published == 0 {
+            return;
+        }
+
+        // Keep the count-before-CAS and clear-before-swap pairs in one order:
+        // a producer that observes an already queued node must have its count
+        // included in that worker's swap, or another node will be queued.
+        self.pending_wakes.fetch_add(published, Ordering::SeqCst);
+        #[cfg(not(all(test, not(axtest))))]
+        if self.notify_state.fetch_or(NOTIFY_QUEUED, Ordering::SeqCst) & NOTIFY_QUEUED == 0 {
+            Arc::clone(self).queue_notify();
+        }
+    }
+
+    /// Hands a poll callback's strong reference to the notification worker,
+    /// which drops it in task context.
+    #[cfg(not(all(test, not(axtest))))]
+    fn release_from_callback(this: Arc<Self>) {
+        let this = core::mem::ManuallyDrop::new(this);
+        let mut state = this.notify_state.load(Ordering::SeqCst);
+        loop {
+            let next = if state & NOTIFY_QUEUED == 0 {
+                state | NOTIFY_QUEUED
+            } else {
+                state + NOTIFY_DEFERRED_REF
+            };
+            match this.notify_state.compare_exchange_weak(
+                state,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => state = observed,
+            }
+        }
+        // When already queued, the update gave the reference to the worker that
+        // clears the queued bit, and `this` must not be touched again.
+        if state & NOTIFY_QUEUED == 0 {
+            core::mem::ManuallyDrop::into_inner(this).queue_notify();
+        }
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn release_from_callback(this: Arc<Self>) {
+        drop(this);
+    }
+
+    /// Publishes this epoll to the notification worker, transferring `self`.
+    #[cfg(not(all(test, not(axtest))))]
+    fn queue_notify(self: Arc<Self>) {
+        {
+            // The queue lock serializes publication with list detachment.
+            // The transferred Arc keeps this embedded link alive until the
+            // notification worker reconstructs and drops that reference.
+            let _queue = EPOLL_NOTIFY_QUEUE.lock_irqsave();
+            let head = EPOLL_NOTIFY_HEAD.load(Ordering::Relaxed);
+            self.notify_next.store(head, Ordering::Relaxed);
+            EPOLL_NOTIFY_HEAD.store(Arc::into_raw(self).cast_mut(), Ordering::Release);
+        }
+        EPOLL_NOTIFY.notify_irq();
+    }
+
+    fn flush_ready_waiters(&self) {
+        let published = self.pending_wakes.swap(0, Ordering::SeqCst);
+        self.wake_ready_waiters(published);
+    }
+
     fn enqueue_marked_ready(&self, interest: &Arc<EpollInterest>) {
         self.enqueue_marked_ready_without_wake(interest);
-        // Ready queue or overflow state is published before giving one
-        // exclusive epoll waiter a chance to consume it. Linux registers
-        // epoll_wait callers as exclusive waiters so one callback cannot make
-        // multiple callers race over the same level-triggered ready entry.
         self.wake_ready_waiters(1);
     }
 
-    fn publish_ready_for_file(&self, source: &Arc<EpollInterest>) {
-        let interests = match self.snapshot_callback_batch(source) {
-            Ok(interests) => interests,
-            Err(_) => {
-                // Allocation failure must not lose the callback that reached
-                // us. The overflow path will rediscover other ready aliases.
-                self.overflow_ready.store(true, Ordering::Release);
-                if source.is_enabled() && source.try_mark_in_queue() {
-                    self.enqueue_marked_ready(source);
-                } else {
-                    self.wake_ready_waiters(1);
-                }
-                return;
+    fn publish_ready_interest(self: &Arc<Self>, interest: &Arc<EpollInterest>) {
+        let published = {
+            let interests = self.interests.lock_irqsave();
+            let is_current = interests
+                .get(&interest.key)
+                .is_some_and(|current| Arc::ptr_eq(current, interest));
+            if !is_current || !interest.is_enabled() || !interest.try_mark_in_queue() {
+                0
+            } else {
+                self.enqueue_marked_ready_without_wake(interest);
+                1
             }
         };
+        self.defer_ready_waiters(published);
+    }
 
-        // One file readiness transition can invoke multiple registered
-        // callbacks for dup aliases. Publish all matching interests before
-        // waking epoll_wait callers so a re-entrant waiter cannot consume and
-        // requeue the first LT item ahead of an alias from the same callback
-        // batch. Do not call back into the target here: poll wakeups may run
-        // while the target holds an internal lock, and readiness is rechecked
-        // when epoll_wait consumes each queued interest.
-        let mut published = 0;
-        let mut interests = interests;
-        // Linux's non-exclusive poll callbacks are linked at the wait-queue
-        // head, so the most recently registered alias callback runs first.
-        // Preserve that ordering instead of exposing HashMap iteration order.
-        interests.sort_unstable_by_key(|interest| core::cmp::Reverse(interest.registration_order));
-        for interest in interests {
-            let same_callback_batch = source.is_level_triggered()
-                && interest.is_level_triggered()
-                && Weak::ptr_eq(&interest.key.file, &source.key.file);
-            if (!same_callback_batch && !Arc::ptr_eq(&interest, source))
-                || !interest.is_enabled()
-                || interest.is_in_queue()
-            {
-                continue;
+    /// Publishes the interest a poll callback was registered for.
+    ///
+    /// The interest is borrowed from the interest map rather than upgraded, so
+    /// a callback never holds a reference that outlives the map's. `target`
+    /// keeps its allocation, so its address cannot name a newer interest.
+    fn publish_from_callback(self: &Arc<Self>, key: &EntryKey, target: &Weak<EpollInterest>) {
+        let published = {
+            let interests = self.interests.lock_irqsave();
+            let Some(interest) = interests.get(key).filter(|current| {
+                ptr::eq(Arc::as_ptr(current), target.as_ptr()) && current.is_enabled()
+            }) else {
+                return;
+            };
+            // signalfd readiness includes the calling thread's pending signals,
+            // so even a callback running in the same process cannot safely poll
+            // or re-register on behalf of the epoll waiter. A child after fork
+            // is an additional case where doing so would steal the parent's
+            // registration. Wake the original waiter and let it refresh exactly
+            // once in context.
+            if interest.requires_owner_repoll() {
+                usize::from(interest.request_owner_repoll())
+            } else if interest.try_mark_in_queue() {
+                self.enqueue_marked_ready_without_wake(interest);
+                1
+            } else {
+                0
             }
-            if interest.try_mark_in_queue() {
-                self.enqueue_marked_ready_without_wake(&interest);
-                published += 1;
-                trace!(
-                    "Epoll: fd={} added to ready queue, events={:?}",
-                    interest.key.fd, interest.event.events
-                );
-            }
-        }
-        self.wake_ready_waiters(published);
+        };
+        self.defer_ready_waiters(published);
     }
 
     fn remove_ready_entries_for(&self, target: &Weak<EpollInterest>) {
         self.ready_queue
-            .lock()
+            .lock_irqsave()
             .retain(|entry| entry.strong_count() != 0 && !Weak::ptr_eq(entry, target));
     }
 
     fn drain_ready_queue(&self) -> StarryResult<VecDeque<Weak<EpollInterest>>> {
         loop {
-            let len = self.ready_queue.lock().len();
+            let len = self.ready_queue.lock_irqsave().len();
             let mut txlist = VecDeque::new();
             txlist.try_reserve(len).map_err(|_| StarryError::NoMemory)?;
 
-            let mut queue = self.ready_queue.lock();
+            let mut queue = self.ready_queue.lock_irqsave();
             if queue.len() > txlist.capacity() {
                 continue;
             }
@@ -615,66 +869,15 @@ impl EpollInner {
         }
     }
 
-    /// Whether a readiness callback that reached `source` may publish
-    /// `interest`: the source itself, or a descriptor registered on the same
-    /// file.
-    fn in_callback_batch(interest: &Arc<EpollInterest>, source: &Arc<EpollInterest>) -> bool {
-        Arc::ptr_eq(interest, source) || Weak::ptr_eq(&interest.key.file, &source.key.file)
-    }
-
-    /// The interests one readiness callback can publish.
-    ///
-    /// A file becoming ready can only publish the interests registered on that
-    /// file, and that is almost always one. Taking the whole epoll set to find
-    /// them charged every callback a reference count per registered
-    /// descriptor and a sort of the entire set, so the candidates are picked
-    /// out by pointer identity first. Pointer identity is also all that may be
-    /// tested here: it takes no further lock, which is what lets it run while
-    /// the interests lock is held.
-    fn snapshot_callback_batch(
-        &self,
-        source: &Arc<EpollInterest>,
-    ) -> StarryResult<Vec<Arc<EpollInterest>>> {
-        loop {
-            let len = self
-                .interests
-                .lock()
-                .values()
-                .filter(|interest| Self::in_callback_batch(interest, source))
-                .count();
-            let mut batch = Vec::new();
-            batch.try_reserve(len).map_err(|_| StarryError::NoMemory)?;
-
-            let interests = self.interests.lock();
-            let mut matched = 0;
-            for interest in interests.values() {
-                if !Self::in_callback_batch(interest, source) {
-                    continue;
-                }
-                matched += 1;
-                if matched > batch.capacity() {
-                    break;
-                }
-                batch.push(Arc::clone(interest));
-            }
-            // An alias registered while the count was not held sends this
-            // round back rather than growing the vector under the lock.
-            if matched > batch.capacity() {
-                continue;
-            }
-            return Ok(batch);
-        }
-    }
-
     fn snapshot_interests(&self) -> StarryResult<Vec<Arc<EpollInterest>>> {
         loop {
-            let len = self.interests.lock().len();
+            let len = self.interests.lock_irqsave().len();
             let mut snapshot = Vec::new();
             snapshot
                 .try_reserve(len)
                 .map_err(|_| StarryError::NoMemory)?;
 
-            let interests = self.interests.lock();
+            let interests = self.interests.lock_irqsave();
             if interests.len() > snapshot.capacity() {
                 continue;
             }
@@ -734,7 +937,15 @@ impl Epoll {
             return;
         }
 
-        let _ = self.inner.register_waker_only(interest);
+        // A lease that no source has notified is still queued on its source,
+        // so replacing it on every wait only repeats the same registration.
+        // Disabled one-shot interests and interests whose file is gone still
+        // take the refresh below, which releases their leases.
+        if interest.is_enabled() && interest.key.is_live() && interest.registration_is_armed() {
+            return;
+        }
+
+        let _ = self.inner.register_waker(interest, false);
     }
 
     fn register_waker_and_recheck(&self, interest: &Arc<EpollInterest>) {
@@ -742,13 +953,7 @@ impl Epoll {
             return;
         }
 
-        let Some((file, waker)) = self.inner.register_waker_only(interest) else {
-            return;
-        };
-
-        if !match_ready_events(file.poll(), interest.event.events).is_empty() {
-            waker.wake_by_ref();
-        }
+        let _ = self.inner.register_waker(interest, true);
     }
 
     /// Registers enabled interests with the thread currently waiting in epoll.
@@ -759,8 +964,9 @@ impl Epoll {
                 // A callback consumed outside owner context cannot safely poll
                 // signalfd readiness there. Recheck exactly once in the owner
                 // waiter without turning ordinary EPOLLET waits into LT polls.
-                let _ = self.inner.register_waker_only(interest);
-                self.inner.publish_ready_for_file(interest);
+                if self.inner.register_waker(interest, false).is_some() {
+                    self.inner.publish_ready_interest(interest);
+                }
             } else {
                 self.register_waker_only(interest);
             }
@@ -770,34 +976,7 @@ impl Epoll {
 
     // for add/modify
     fn check_and_register_waker(&self, interest: &Arc<EpollInterest>) {
-        let Some(file) = interest.key.get_file() else {
-            return;
-        };
-
-        if !interest.is_enabled() {
-            return;
-        }
-
-        let waker = Waker::from(Arc::new(InterestWaker {
-            epoll: Arc::downgrade(&self.inner),
-            interest: Arc::downgrade(interest),
-        }));
-
-        let current = match_ready_events(file.poll(), interest.event.events);
-
-        if !current.is_empty() {
-            interest.replace_registration(None);
-            waker.wake_by_ref();
-        } else {
-            let Some((file, waker)) = self.inner.register_waker_only(interest) else {
-                return;
-            };
-
-            let current = match_ready_events(file.poll(), interest.event.events);
-            if !current.is_empty() {
-                waker.wake_by_ref();
-            }
-        }
+        self.register_waker_and_recheck(interest);
     }
 
     pub fn add(&self, fd: i32, event: EpollEvent, flags: EpollFlags) -> StarryResult<()> {
@@ -811,20 +990,32 @@ impl Epoll {
         event: EpollEvent,
         flags: EpollFlags,
     ) -> StarryResult<()> {
-        let nested_target = key
-            .get_file()
+        // Do not upgrade the target file under the epoll locks below: that
+        // temporary strong reference may be the last one and its destructor
+        // can sleep.
+        let target_file = key.get_file();
+        let is_signalfd = target_file
+            .as_ref()
+            .is_some_and(|file| file.is::<Signalfd>());
+        let nested_target = target_file
             .and_then(|file| file.downcast_arc::<Epoll>().ok())
             .map(|epoll| Arc::clone(&epoll.inner));
 
         #[cfg(all(test, axtest))]
         epoll_add_test_barrier();
 
+        // Nodes upgraded by the topology scan may hold the last reference to
+        // an epoll closed concurrently, and dropping an epoll can sleep. They
+        // are declared before the guard so that they are dropped after it on
+        // every return path.
+        let mut scanned_nodes = Vec::new();
+
         // Lock order for topology mutation is global topology mutex, then one
         // node's interests/parents/children spinlock. Poll and registration
         // callbacks run only after the global mutex is released.
         let topology = lock_epoll_topology();
         let target_capacity = {
-            let mut interests = self.inner.interests.lock();
+            let mut interests = self.inner.interests.lock_irqsave();
             if interests.contains_key(&key) {
                 return Err(StarryError::AlreadyExists);
             }
@@ -836,7 +1027,7 @@ impl Epoll {
 
         let nested_link = nested_target
             .as_ref()
-            .map(|target| prepare_nested_link(&self.inner, target))
+            .map(|target| prepare_nested_link(&self.inner, target, &mut scanned_nodes))
             .transpose()?;
 
         // Complete all fallible allocations before changing either the
@@ -851,18 +1042,17 @@ impl Epoll {
             event,
             flags,
             nested_link.clone(),
-            self.inner
-                .next_registration_order
-                .fetch_add(1, Ordering::Relaxed),
+            is_signalfd,
         ));
         self.inner
             .interests
-            .lock()
+            .lock_irqsave()
             .insert(key.clone(), Arc::clone(&interest));
         if let (Some(link), Some(target)) = (&nested_link, &nested_target) {
             commit_nested_link(&self.inner, target, link);
         }
         drop(topology);
+        drop(scanned_nodes);
 
         trace!(
             "Epoll add fd: {} interest {:?} ",
@@ -885,7 +1075,36 @@ impl Epoll {
         )
     }
 
-    #[cfg(all(test, not(axtest)))]
+    /// Adds an interest whose target file is only kept alive by a reference
+    /// parked by the test.
+    ///
+    /// The target identity only builds the insertion key: the strong
+    /// reference taken here is released before the insertion path runs, so
+    /// a reference parked by the test remains the last external one.
+    #[cfg(all(test, axtest))]
+    pub(super) fn add_parked_file_for_test(
+        &self,
+        fd: i32,
+        target: &Weak<dyn FileLike>,
+        user_data: u64,
+    ) -> StarryResult<()> {
+        let key = {
+            let target = target
+                .upgrade()
+                .expect("parked target must be alive while building the add key");
+            EntryKey::for_test(fd, &target)
+        };
+        self.add_interest(
+            key,
+            EpollEvent {
+                events: IoEvents::IN,
+                user_data,
+            },
+            EpollFlags::empty(),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn add_file_for_test(
         &self,
         fd: i32,
@@ -903,34 +1122,40 @@ impl Epoll {
         )
     }
 
-    /// How many interests one readiness callback on `fd` would snapshot.
-    ///
-    /// What the callback publishes is the same either way, so the size of the
-    /// snapshot is the only thing that separates a per-file batch from a copy
-    /// of the whole epoll set.
     #[cfg(all(test, not(axtest)))]
-    pub(super) fn callback_batch_len_for_test(
+    pub(super) fn flush_ready_waiters_for_test(&self) {
+        self.inner.flush_ready_waiters();
+    }
+
+    /// Removes an interest by its synthetic key, mirroring EPOLL_CTL_DEL.
+    #[cfg(all(test, axtest))]
+    pub(super) fn delete_file_for_test(
         &self,
         fd: i32,
-        file: &Arc<dyn FileLike>,
-    ) -> Option<usize> {
-        let source = self
-            .inner
-            .interests
-            .lock()
-            .get(&EntryKey::for_test(fd, file))
-            .cloned()?;
-        self.inner
-            .snapshot_callback_batch(&source)
-            .ok()
-            .map(|batch| batch.len())
+        target: &Arc<dyn FileLike>,
+    ) -> StarryResult<()> {
+        self.delete_interest(&EntryKey::for_test(fd, target))
+    }
+
+    #[cfg(all(test, axtest))]
+    pub(super) fn defer_ready_waiters_for_test(&self, published: usize) {
+        self.inner.defer_ready_waiters(published);
     }
 
     pub fn modify(&self, fd: i32, event: EpollEvent, flags: EpollFlags) -> StarryResult<()> {
         let key = EntryKey::new(fd)?;
+        self.modify_interest(key, event, flags)
+    }
+
+    // for modify
+    fn modify_interest(&self, key: EntryKey, event: EpollEvent, flags: EpollFlags) -> StarryResult<()> {
+        // Classify the target before taking the topology mutex and the
+        // interests spinlock: upgrading the file under them may release the
+        // last reference to a file whose destructor can sleep.
+        let is_signalfd = key.get_file().is_some_and(|file| file.is::<Signalfd>());
 
         let topology = lock_epoll_topology();
-        let mut guard = self.inner.interests.lock();
+        let mut guard = self.inner.interests.lock_irqsave();
         let old = guard.get_mut(&key).ok_or(StarryError::NotFound)?;
         // Linux forbids modifying an entry that was added as exclusive.
         if old.is_exclusive() {
@@ -941,7 +1166,7 @@ impl Epoll {
             event,
             flags,
             old.nested_link.clone(),
-            old.registration_order,
+            is_signalfd,
         ));
 
         // Preserve ready-queue membership across the swap. The ready_queue
@@ -968,26 +1193,84 @@ impl Epoll {
         drop(old_interest);
         trace!(
             "Epoll: modify fd={}, events={:?}",
-            fd, interest.event.events
+            key.fd, interest.event.events
         );
         // reset waker
         self.check_and_register_waker(&interest);
         Ok(())
     }
 
+    /// Modifies an interest whose target file is only kept alive by a
+    /// reference parked by the test.
+    ///
+    /// The target identity only builds the modification key: the strong
+    /// reference taken here is released before the modification path runs,
+    /// so a reference parked by the test remains the last external one.
+    #[cfg(all(test, axtest))]
+    pub(super) fn modify_parked_file_for_test(
+        &self,
+        fd: i32,
+        target: &Weak<dyn FileLike>,
+        user_data: u64,
+    ) -> StarryResult<()> {
+        let key = {
+            let target = target
+                .upgrade()
+                .expect("parked target must be alive while building the modify key");
+            EntryKey::for_test(fd, &target)
+        };
+        self.modify_interest(
+            key,
+            EpollEvent {
+                events: IoEvents::IN,
+                user_data,
+            },
+            EpollFlags::empty(),
+        )
+    }
+
     pub fn delete(&self, fd: i32) -> StarryResult<()> {
         let key = EntryKey::new(fd)?;
+        self.delete_interest(&key)
+    }
+
+    /// Removes one interest by key, without consulting the fd table.
+    fn delete_interest(&self, key: &EntryKey) -> StarryResult<()> {
         let topology = lock_epoll_topology();
-        let interest = self
+        let (interest, nested_child) = self
             .inner
-            .remove_interest_locked(&key)
+            .remove_interest_locked(key)
             .ok_or(StarryError::NotFound)?;
         drop(topology);
+        // Dropping the child epoll may be the last reference to it, and its
+        // destructor can sleep; it must run after the topology lock.
+        drop(nested_child);
         let ready_entry = Arc::downgrade(&interest);
         self.inner.remove_ready_entries_for(&ready_entry);
         interest.mark_not_in_queue();
-        trace!("Epoll: delete fd={fd}");
+        trace!("Epoll: delete fd={}", key.fd);
         Ok(())
+    }
+
+    /// Deletes an interest installed by `add_nested_for_test`.
+    ///
+    /// The child identity only builds the deletion key: the strong reference
+    /// taken here is released before the deletion path runs, so a reference
+    /// parked by the test remains the last external one.
+    #[cfg(all(test, axtest))]
+    pub(super) fn delete_nested_for_test(
+        &self,
+        fd: i32,
+        target: &Weak<Epoll>,
+    ) -> StarryResult<()> {
+        let key = {
+            let target = target
+                .upgrade()
+                .expect("nested test child must be alive while building the delete key");
+            let file: Arc<dyn FileLike> = target;
+            EntryKey::for_test(fd, &file)
+        };
+        self.delete_interest(&key)
     }
 
     pub fn poll_events_with(
@@ -1154,6 +1437,18 @@ fn epoll_hup_does_not_synthesize_readable_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
+    #[test]
+    fn registration_wake_state_preserves_both_handoff_orders() {
+        let wake_first = super::RegistrationWakeState::new();
+        assert!(!wake_first.request_publish());
+        assert!(wake_first.finish_register());
+        assert!(wake_first.request_publish());
+
+        let register_first = super::RegistrationWakeState::new();
+        assert!(!register_first.finish_register());
+        assert!(register_first.request_publish());
+    }
+
     #[cfg(all(test, not(axtest)))]
     #[test]
     fn epoll_event_matching_rules_hold() {

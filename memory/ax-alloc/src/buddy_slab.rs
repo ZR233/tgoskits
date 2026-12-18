@@ -6,9 +6,9 @@ use core::{
     slice,
 };
 
-use ax_sync::SpinLock;
+use ax_sync::{PreemptIrqSaveGuard, RawSpinLock};
 use buddy_slab_allocator::{
-    GlobalAllocator as InnerAllocator, SizeClass, SlabAllocResult, SlabAllocator,
+    GlobalAllocator as InnerAllocator, RemoteFreeHint, SizeClass, SlabAllocResult, SlabAllocator,
     SlabDeallocResult, SlabPoolTrait, SlabTrait, interface::BuddySlabIf,
 };
 
@@ -16,7 +16,11 @@ use super::{AllocResult, AllocatorOps, UsageKind, Usages};
 
 /// The global allocator instance for buddy-slab mode.
 #[cfg_attr(
-    all(any(target_os = "none", feature = "global-allocator"), not(test)),
+    all(
+        any(target_os = "none", feature = "global-allocator"),
+        not(feature = "alloc-audit"),
+        not(test)
+    ),
     global_allocator
 )]
 static GLOBAL_ALLOCATOR: GlobalAllocator = GlobalAllocator::new();
@@ -33,14 +37,16 @@ static SLAB_POOL: SlabPool = SlabPool;
 
 struct PercpuSlab<const PAGE_SIZE: usize = 0x1000> {
     cpu_id: Option<u16>,
-    inner: SpinLock<SlabAllocator<PAGE_SIZE>>,
+    inner: RawSpinLock<SlabAllocator<PAGE_SIZE>>,
+    remote_hint: RemoteFreeHint,
 }
 
 impl<const PAGE_SIZE: usize> PercpuSlab<PAGE_SIZE> {
     const fn new_uninit() -> Self {
         Self {
             cpu_id: None,
-            inner: SpinLock::new(SlabAllocator::new()),
+            inner: RawSpinLock::new(SlabAllocator::new()),
+            remote_hint: RemoteFreeHint::new(),
         }
     }
 
@@ -52,6 +58,7 @@ impl<const PAGE_SIZE: usize> PercpuSlab<PAGE_SIZE> {
         );
         self.cpu_id = Some(cpu_id);
         *self.inner.get_mut() = SlabAllocator::new();
+        self.remote_hint.clear();
     }
 
     fn cpu_id_checked(&self) -> u16 {
@@ -70,7 +77,9 @@ impl<const PAGE_SIZE: usize> SlabTrait for PercpuSlab<PAGE_SIZE> {
     }
 
     fn alloc(&self, layout: Layout) -> buddy_slab_allocator::AllocResult<SlabAllocResult> {
-        self.inner.lock_irqsave().alloc(layout)
+        self.inner
+            .lock_irqsave()
+            .alloc_hinted(layout, Some(&self.remote_hint))
     }
 
     fn add_slab(&self, size_class: SizeClass, base: usize, bytes: usize) {
@@ -82,10 +91,14 @@ impl<const PAGE_SIZE: usize> SlabTrait for PercpuSlab<PAGE_SIZE> {
     fn dealloc_local(&self, ptr: NonNull<u8>, layout: Layout) -> SlabDeallocResult {
         self.inner.lock_irqsave().dealloc(ptr, layout)
     }
+
+    fn remote_free_hint(&self) -> Option<&RemoteFreeHint> {
+        Some(&self.remote_hint)
+    }
 }
 
 fn current_percpu_slab() -> NonNull<PercpuSlab<PAGE_SIZE>> {
-    // SAFETY: the outer allocator lock disables local IRQs/preemption before
+    // SAFETY: the heap gate disables local IRQs/preemption before
     // upstream buddy-slab-allocator calls this hook. CPU areas live until
     // shutdown and PercpuSlab serializes all later interior mutation.
     unsafe { ax_percpu::with_cpu_pin(|pin| PERCPU_SLAB.current_ptr(pin)) }
@@ -105,7 +118,7 @@ struct SlabPool;
 impl SlabPoolTrait for SlabPool {
     fn current_slab(&self) -> &dyn SlabTrait {
         // SAFETY: CPU areas outlive the global pool, and the allocator's outer
-        // guard pins the current CPU while the returned trait borrow is used.
+        // heap gate pins the current CPU while the returned trait borrow is used.
         unsafe { current_percpu_slab().as_ref() }
     }
 
@@ -131,8 +144,11 @@ impl BuddySlabIf for BuddySlabIfImpl {
 
 /// The global allocator used by ArceOS when `buddy-slab` is enabled.
 pub struct GlobalAllocator {
-    inner: SpinLock<InnerAllocator<PAGE_SIZE>>,
-    usages: SpinLock<Usages>,
+    // Byte operations retain their common gate: remote slab publication must
+    // finish before an owner drains and returns the slab to the buddy.
+    heap_gate: RawSpinLock<()>,
+    inner: InnerAllocator<PAGE_SIZE>,
+    usages: RawSpinLock<Usages>,
 }
 
 impl Default for GlobalAllocator {
@@ -145,8 +161,9 @@ impl GlobalAllocator {
     /// Creates an empty [`GlobalAllocator`].
     pub const fn new() -> Self {
         Self {
-            inner: SpinLock::new(InnerAllocator::<PAGE_SIZE>::new()),
-            usages: SpinLock::new(Usages::new()),
+            heap_gate: RawSpinLock::new(()),
+            inner: InnerAllocator::<PAGE_SIZE>::new(),
+            usages: RawSpinLock::new(Usages::new()),
         }
     }
 
@@ -162,7 +179,8 @@ impl GlobalAllocator {
             start_vaddr, size
         );
         let region = unsafe { slice::from_raw_parts_mut(start_vaddr as *mut u8, size) };
-        unsafe { self.inner.lock_irqsave().init(region) }.map_err(Into::into)
+        let _heap = self.heap_gate.lock_irqsave();
+        unsafe { self.inner.init(region) }.map_err(Into::into)
     }
 
     /// Add the given region to the allocator.
@@ -172,7 +190,23 @@ impl GlobalAllocator {
             start_vaddr, size
         );
         let region = unsafe { slice::from_raw_parts_mut(start_vaddr as *mut u8, size) };
-        unsafe { self.inner.lock_irqsave().add_region(region) }.map_err(Into::into)
+        let _heap = self.heap_gate.lock_irqsave();
+        unsafe { self.inner.add_region(region) }.map_err(Into::into)
+    }
+
+    /// Adds a region and reports allocator-visible bytes after metadata and padding.
+    /// Small fragments use page alignment; regions that can hold a 2 MiB heap
+    /// use 2 MiB heap alignment. Alignment padding consumes a prefix of the region.
+    ///
+    /// # Safety
+    /// The address range must be writable, uniquely owned, and remain mapped
+    /// for the allocator lifetime. It must not overlap managed memory.
+    pub unsafe fn add_compact_memory(&self, start_vaddr: usize, size: usize) -> AllocResult<usize> {
+        // SAFETY: the caller owns this entire mapped region for the allocator lifetime.
+        let region = unsafe { slice::from_raw_parts_mut(start_vaddr as *mut u8, size) };
+        let _heap = self.heap_gate.lock_irqsave();
+        // SAFETY: the region is disjoint from all existing allocator regions.
+        unsafe { self.inner.add_compact_region(region) }.map_err(Into::into)
     }
 
     /// Allocate arbitrary number of bytes. Returns the left bound of the
@@ -180,10 +214,8 @@ impl GlobalAllocator {
     pub fn alloc(&self, layout: Layout) -> AllocResult<NonNull<u8>> {
         let result =
             crate::retry_after_registered_reclaim(crate::layout_reclaim_pages(layout), || {
-                self.inner
-                    .lock_irqsave()
-                    .alloc(layout)
-                    .map_err(crate::AllocError::from)
+                let _heap = self.heap_gate.lock_irqsave();
+                self.inner.alloc(layout).map_err(crate::AllocError::from)
             });
         if result.is_ok() {
             self.usages
@@ -195,9 +227,10 @@ impl GlobalAllocator {
 
     /// Gives back the allocated region to the byte allocator.
     pub fn dealloc(&self, pos: NonNull<u8>, layout: Layout) {
-        // Lock order: inner then usages (consistent with alloc/alloc_pages).
-        // Guards are temporary — locks are never held simultaneously.
-        unsafe { self.inner.lock_irqsave().dealloc(pos, layout) };
+        {
+            let _heap = self.heap_gate.lock_irqsave();
+            unsafe { self.inner.dealloc(pos, layout) };
+        }
         self.usages
             .lock_irqsave()
             .dealloc(UsageKind::RustHeap, layout.size());
@@ -211,8 +244,10 @@ impl GlobalAllocator {
         kind: UsageKind,
     ) -> AllocResult<usize> {
         let addr = crate::retry_after_registered_reclaim(num_pages, || {
+            // The backend buddy lock owns page metadata. Local context
+            // exclusion prevents IRQ re-entry without serializing slab work.
+            let _context = PreemptIrqSaveGuard::new();
             self.inner
-                .lock_irqsave()
                 .alloc_pages(num_pages, alignment)
                 .map_err(crate::AllocError::from)
         })?;
@@ -230,8 +265,8 @@ impl GlobalAllocator {
         kind: UsageKind,
     ) -> AllocResult<usize> {
         let addr = crate::retry_after_registered_reclaim(num_pages, || {
+            let _context = PreemptIrqSaveGuard::new();
             self.inner
-                .lock_irqsave()
                 .alloc_pages_lowmem(num_pages, alignment)
                 .map_err(crate::AllocError::from)
         })?;
@@ -254,9 +289,10 @@ impl GlobalAllocator {
 
     /// Gives back the allocated pages starts from `pos` to the page allocator.
     pub fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind) {
-        // Lock order: inner then usages (consistent with alloc_pages).
-        // Guards are temporary — locks are never held simultaneously.
-        self.inner.lock_irqsave().dealloc_pages(pos, num_pages);
+        {
+            let _context = PreemptIrqSaveGuard::new();
+            self.inner.dealloc_pages(pos, num_pages);
+        }
         self.usages
             .lock_irqsave()
             .dealloc(kind, num_pages * PAGE_SIZE);
@@ -264,15 +300,14 @@ impl GlobalAllocator {
 
     /// Returns the number of allocated bytes in the allocator backend.
     pub fn used_bytes(&self) -> usize {
-        self.inner.lock_irqsave().allocated_bytes()
+        let _context = PreemptIrqSaveGuard::new();
+        self.inner.allocated_bytes()
     }
 
     /// Returns the number of available bytes in the allocator backend.
     pub fn available_bytes(&self) -> usize {
-        let inner = self.inner.lock_irqsave();
-        inner
-            .managed_bytes()
-            .saturating_sub(inner.allocated_bytes())
+        let _context = PreemptIrqSaveGuard::new();
+        self.inner.available_bytes()
     }
 
     /// Returns the number of allocated pages in the allocator backend.
@@ -407,6 +442,17 @@ pub fn global_add_memory(start_vaddr: usize, size: usize) -> AllocResult {
         start_vaddr + size
     );
     GLOBAL_ALLOCATOR.add_memory(start_vaddr, size)
+}
+
+/// Adds reclaimable memory and reports allocator-visible bytes after metadata and padding.
+/// Small fragments use page alignment; regions that can hold a 2 MiB heap
+/// use 2 MiB heap alignment. Alignment padding consumes a prefix of the region.
+///
+/// # Safety
+/// The address range must be writable, uniquely owned, and remain mapped for
+/// the allocator lifetime. It must not overlap managed memory.
+pub unsafe fn global_add_memory_compact(start_vaddr: usize, size: usize) -> AllocResult<usize> {
+    unsafe { GLOBAL_ALLOCATOR.add_compact_memory(start_vaddr, size) }
 }
 
 unsafe impl GlobalAlloc for GlobalAllocator {

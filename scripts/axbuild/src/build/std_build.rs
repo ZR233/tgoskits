@@ -91,6 +91,30 @@ pub(super) fn std_build_target_for(target: &str) -> anyhow::Result<StdBuildTarge
     })
 }
 
+/// Resolves explicit kernel standard-library targets for static checking.
+pub(crate) fn std_check_target_for(target: &str) -> Option<super::bare_build::CargoBuildTarget> {
+    if !matches!(
+        target,
+        "x86_64-unknown-linux-musl"
+            | "aarch64-unknown-linux-musl"
+            | "riscv64gc-unknown-linux-musl"
+            | "loongarch64-unknown-linux-musl"
+    ) {
+        return None;
+    }
+    let mut resolved = std_build_target_for(target)
+        .expect("the four workspace standard-library targets are supported");
+    resolved
+        .cargo_args
+        .extend(["-Z".into(), "build-std=std,panic_abort".into()]);
+    Some(super::bare_build::CargoBuildTarget {
+        target: resolved.target,
+        cargo_args: resolved.cargo_args,
+        rustflags: Vec::new(),
+        env: resolved.env,
+    })
+}
+
 pub(super) fn std_c_toolchain_env(target_name: &str, tool_prefix: &str) -> HashMap<String, String> {
     let mut env = HashMap::new();
     let target_env = target_name.replace('-', "_");
@@ -294,54 +318,53 @@ pub(super) fn axstd_feature_is_available(feature: &str, axstd_features: &[String
 }
 
 pub(super) fn std_cargo_config_path(
+    axbuild_dir: &Path,
     target: &str,
     linker: &Path,
     extra_rustflags: &[String],
+    files: &mut super::BuildFiles,
 ) -> anyhow::Result<PathBuf> {
     let config = toml::to_string_pretty(&StdCargoConfig::new(target, linker, extra_rustflags))?;
     // A prepared Cargo invocation must keep its own flags even when another
     // build for the same target is prepared before it runs.
-    let path = std_build_dir()?
+    let path = std_build_dir(axbuild_dir, files)
         .join("config")
         .join(short_content_hash(&config))
         .join(format!("config-{target}-dynamic.toml"));
-    write_if_changed(&path, &config)?;
-    Ok(path)
+    Ok(files.file(path, config, false))
 }
 
-pub(super) fn std_fake_lib_dir(target: &str) -> anyhow::Result<PathBuf> {
-    let dir = axbuild_tmp_dir(&crate::context::workspace_root_path()?)
-        .join("std-libs")
-        .join(target)
-        .join("release");
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create std fake lib dir {}", dir.display()))?;
-    Ok(dir)
+pub(super) fn std_fake_lib_dir(
+    axbuild_dir: &Path,
+    target: &str,
+    files: &mut super::BuildFiles,
+) -> PathBuf {
+    files.directory(axbuild_dir.join("std-libs").join(target).join("release"))
 }
 
 pub(super) fn std_linker_wrapper_path(
+    axbuild_dir: &Path,
     target: &str,
     fake_lib_dir: &Path,
+    files: &mut super::BuildFiles,
 ) -> anyhow::Result<PathBuf> {
-    let path = std_build_dir()?.join(format!("linker-{target}-dynamic.sh"));
-    write_if_changed(&path, &std_linker_wrapper_script(target, fake_lib_dir)?)?;
-    set_executable(&path)?;
-    Ok(path)
+    let path = std_build_dir(axbuild_dir, files).join(format!("linker-{target}-dynamic.sh"));
+    Ok(files.file(path, std_linker_wrapper_script(target, fake_lib_dir)?, true))
 }
 
 pub(super) fn std_fake_lib_prebuild_script_path(
+    axbuild_dir: &Path,
     target_name: &str,
     fake_lib_dir: &Path,
     envs: &HashMap<String, String>,
-) -> anyhow::Result<PathBuf> {
+    files: &mut super::BuildFiles,
+) -> PathBuf {
     let contents = std_fake_lib_prebuild_script(target_name, fake_lib_dir, envs);
     let hash = short_content_hash(&contents);
-    let path = std_build_dir()?
+    let path = std_build_dir(axbuild_dir, files)
         .join("prebuild")
         .join(format!("prebuild-{target_name}-{hash}.sh"));
-    write_if_changed(&path, &contents)?;
-    set_executable(&path)?;
-    Ok(path)
+    files.file(path, contents, true)
 }
 
 pub(super) fn std_fake_lib_prebuild_script(
@@ -598,11 +621,8 @@ pub(super) fn set_executable(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn std_build_dir() -> anyhow::Result<PathBuf> {
-    let dir = axbuild_tmp_dir(&crate::context::workspace_root_path()?).join("std");
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create std build dir {}", dir.display()))?;
-    Ok(dir)
+fn std_build_dir(axbuild_dir: &Path, files: &mut super::BuildFiles) -> PathBuf {
+    files.directory(axbuild_dir.join("std"))
 }
 
 pub(super) fn write_if_changed(path: &Path, contents: &str) -> anyhow::Result<()> {

@@ -37,6 +37,8 @@ use crate::{
 pub enum EnqueueReason {
     /// Newly ready or awakened work joins the class tail.
     Wake,
+    /// A reserved remote delivery is making this task runnable for the first time.
+    InitialActivation,
     /// An explicit yield joins the class tail.
     Yield,
     /// Higher-class preemption preserves FIFO/RR position.
@@ -50,6 +52,10 @@ pub enum EnqueueReason {
 }
 
 impl EnqueueReason {
+    pub(crate) const fn is_activation(self) -> bool {
+        matches!(self, Self::Wake | Self::InitialActivation)
+    }
+
     /// Returns whether this enqueue is allowed to challenge `rq->curr`.
     ///
     /// Linux runs `check_preempt_curr()` for a wakeup, replenishment,
@@ -60,7 +66,11 @@ impl EnqueueReason {
     pub(crate) const fn checks_preemption_after_enqueue(self) -> bool {
         matches!(
             self,
-            Self::Wake | Self::Replenished | Self::Migrated | Self::PolicyChanged
+            Self::Wake
+                | Self::InitialActivation
+                | Self::Replenished
+                | Self::Migrated
+                | Self::PolicyChanged
         )
     }
 }
@@ -145,21 +155,24 @@ pub(crate) struct RunQueue {
 }
 
 impl RunQueue {
-    pub(crate) fn configured(deadline_max_bw_scaled: u64, thread_capacity: usize) -> Self {
-        Self {
+    pub(crate) fn configured(
+        deadline_max_bw_scaled: u64,
+        thread_capacity: usize,
+    ) -> Result<Self, crate::thread::TaskError> {
+        Ok(Self {
             current: None,
             stop: None,
-            deadline: DeadlineRunQueue::new(deadline_max_bw_scaled, thread_capacity),
+            deadline: DeadlineRunQueue::new(deadline_max_bw_scaled, thread_capacity)?,
             rt: RealtimeRunQueue::new(),
-            fair: FairRunQueue::new(),
-            membership: Vec::new(),
+            fair: FairRunQueue::new(thread_capacity)?,
+            membership: crate::thread::allocation::empty_slots(thread_capacity)?,
             fixed_placement_demand: 0,
             balance_scan_epoch: 0,
             next_sequence: 0,
             nr_running: 0,
             publication_dirty: true,
             detached_current_publication: None,
-        }
+        })
     }
 
     pub(crate) fn take_publication_dirty(&mut self) -> bool {
@@ -173,16 +186,25 @@ impl RunQueue {
         self.publication_dirty = true;
     }
 
-    fn pushable_publication_state(&self) -> (bool, bool, bool) {
-        (
-            self.rt.has_pushable(),
-            self.deadline.has_pushable(),
-            self.fair.has_migratable(),
-        )
-    }
-
     pub(crate) const fn current(&self) -> Option<&CurrentDispatch> {
         self.current.as_ref()
+    }
+
+    /// Whether the selected kernel FIFO task can run without a periodic tick.
+    ///
+    /// Fair tasks waiting behind FIFO only need periodic balancing when the
+    /// topology admits another CPU. On UP the FIFO current yields to Fair
+    /// only by blocking, leaving RT, or exiting.
+    /// A queued RR task starts consuming its slice once selected, at which
+    /// point the next runqueue commit requires ticks again.
+    pub(crate) fn can_stop_active_tick(&self, has_multiple_cpus: bool) -> bool {
+        self.current().is_some_and(|current| {
+            matches!(current.schedule_policy_ref(), SchedulePolicy::Fifo { .. })
+                && current.address_space().is_none()
+                && !current.runtime_core().requires_periodic_scheduler_tick()
+        }) && self.stop.is_none()
+            && (!has_multiple_cpus || !self.has_fair())
+            && self.deadline_members_are_empty()
     }
 
     pub(crate) fn current_mut(&mut self) -> Option<&mut CurrentDispatch> {

@@ -11,35 +11,36 @@ use tempfile::NamedTempFile;
 
 use crate::context::ResolvedAxvisorRequest;
 
-const IMAGE_PATH_FIELDS: [&str; 5] = [
-    "kernel_path",
-    "dtb_path",
-    "bios_path",
-    "uefi_firmware_path",
-    "ramdisk_path",
-];
-
 pub(super) fn resolve_vmconfigs(
     request: &ResolvedAxvisorRequest,
     configured_paths: &[PathBuf],
+    workspace: &crate::context::WorkspaceContext,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    let workspace_root = super::workspace_root_from_axvisor_dir(&request.axvisor_dir);
+    let workspace_root = workspace.root().to_path_buf();
     let scope = VariableScope::new(
         workspace_root.clone(),
         request.axvisor_dir.clone(),
         std::env::temp_dir(),
     );
-    let output_dir = workspace_root.join("tmp/axbuild/axvisor/resolved-vm-configs");
+    let output_dir = workspace
+        .axbuild_artifact_dir()
+        .join("axvisor/resolved-vm-configs");
 
     configured_paths
         .iter()
         .map(|path| {
-            let source = if path.is_absolute() {
-                path.clone()
-            } else {
-                workspace_root.join(path)
-            };
-            resolve_vmconfig(&source, &scope, &output_dir)
+            let source = crate::context::resolve_axbuild_artifact_path(
+                &workspace_root,
+                workspace.target_dir(),
+                &workspace_root.join(path),
+            );
+            resolve_vmconfig(
+                &source,
+                &scope,
+                &output_dir,
+                &workspace_root,
+                workspace.target_dir(),
+            )
         })
         .collect()
 }
@@ -48,6 +49,8 @@ fn resolve_vmconfig(
     source: &Path,
     scope: &VariableScope,
     output_dir: &Path,
+    workspace_root: &Path,
+    target_dir: &Path,
 ) -> anyhow::Result<PathBuf> {
     let content = fs::read_to_string(source)
         .with_context(|| format!("failed to read VM config {}", source.display()))?;
@@ -59,8 +62,8 @@ fn resolve_vmconfig(
     };
 
     let mut paths = Vec::new();
-    let mut expanded_any = false;
-    for field in IMAGE_PATH_FIELDS {
+
+    for field in axvmconfig::BOOT_IMAGE_PATH_FIELDS {
         let Some(value) = kernel.get(field) else {
             continue;
         };
@@ -70,33 +73,31 @@ fn resolve_vmconfig(
                 source.display()
             )
         })?;
-        let expanded = expand_path_variables(Path::new(value), scope).with_context(|| {
+        let value = expand_env_default_placeholders(value);
+        let expanded = expand_path_variables(Path::new(&value), scope).with_context(|| {
             format!(
                 "failed to expand VM config {} field kernel.{field}",
                 source.display()
             )
         })?;
-        expanded_any |= expanded != Path::new(value);
-        paths.push((field, expanded));
+        let expanded = if expanded.is_absolute() {
+            expanded
+        } else {
+            source
+                .parent()
+                .with_context(|| format!("VM config path has no parent: {}", source.display()))?
+                .join(expanded)
+        };
+        let resolved =
+            crate::context::resolve_axbuild_artifact_path(workspace_root, target_dir, &expanded);
+        paths.push((field, resolved));
     }
 
-    if !expanded_any {
-        return Ok(source.to_path_buf());
-    }
-
-    let source_dir = source
-        .parent()
-        .with_context(|| format!("VM config path has no parent: {}", source.display()))?;
     let kernel = document
         .get_mut("kernel")
         .and_then(toml::Value::as_table_mut)
         .expect("kernel table was validated above");
     for (field, path) in paths {
-        let path = if path.is_absolute() {
-            path
-        } else {
-            source_dir.join(path)
-        };
         kernel.insert(
             field.to_string(),
             toml::Value::String(path.to_string_lossy().into_owned()),
@@ -106,6 +107,41 @@ fn resolve_vmconfig(
     let resolved = toml::to_string_pretty(&document)
         .context("failed to serialize resolved Axvisor VM config")?;
     install_resolved_config(source, output_dir, &resolved)
+}
+
+/// Expands `${env:NAME:-DEFAULT}` placeholders using the process environment,
+/// falling back to `DEFAULT` when `NAME` is unset or empty. Plain `${env:NAME}`
+/// placeholders without `:-` are left untouched for `ostool` to resolve strictly.
+pub(crate) fn expand_env_default_placeholders(input: &str) -> String {
+    expand_env_default_placeholders_with(input, |name| std::env::var(name).ok())
+}
+
+fn expand_env_default_placeholders_with(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${env:") {
+        output.push_str(&rest[..start]);
+        let after_prefix = &rest[start + "${env:".len()..];
+        let Some(end) = after_prefix.find('}') else {
+            output.push_str(&rest[start..]);
+            return output;
+        };
+        let body = &after_prefix[..end];
+        if let Some((name, default)) = body.split_once(":-") {
+            match lookup(name).filter(|value| !value.is_empty()) {
+                Some(value) => output.push_str(&value),
+                None => output.push_str(default),
+            }
+        } else {
+            output.push_str(&rest[start..start + "${env:".len() + end + 1]);
+        }
+        rest = &after_prefix[end + 1..];
+    }
+    output.push_str(rest);
+    output
 }
 
 fn install_resolved_config(
@@ -146,13 +182,17 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::context::WorkspaceContext;
 
     #[test]
     fn resolves_all_image_paths_from_one_variable_scope() {
         let root = tempdir().unwrap();
         let workspace = root.path();
         let package = workspace.join("os/axvisor");
-        let source_dir = workspace.join("configs/vms");
+        fs::write(workspace.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        let custom_target = workspace.join("custom-target");
+        let context = WorkspaceContext::from_root(workspace, Some(&custom_target)).unwrap();
+        let source_dir = custom_target.join("axbuild/guests");
         fs::create_dir_all(&package).unwrap();
         fs::create_dir_all(&source_dir).unwrap();
         let source = source_dir.join("guest.toml");
@@ -168,18 +208,34 @@ ramdisk_path = "../images/initramfs.cpio"
 "#,
         )
         .unwrap();
-        let scope = VariableScope::new(
-            workspace.to_path_buf(),
-            package.clone(),
-            std::env::temp_dir(),
-        );
-
-        let output = resolve_vmconfig(
-            &source,
-            &scope,
-            &workspace.join("tmp/axbuild/axvisor/resolved-vm-configs"),
+        let request = ResolvedAxvisorRequest {
+            source: crate::build::ConfigSource::Custom,
+            package: "axvisor".into(),
+            axvisor_dir: package.clone(),
+            arch: "aarch64".into(),
+            target: "aarch64-unknown-none-softfloat".into(),
+            smp: None,
+            debug: false,
+            config: crate::axvisor::config::AxvisorConfig::default(),
+            runtime: ax_config::resolve_runtime(
+                None,
+                ax_config::RuntimeOptions::default(),
+                &ax_config::RuntimeEnv::default(),
+            )
+            .unwrap(),
+            runtime_env: ax_config::RuntimeEnv::default(),
+            environment_features: Vec::new(),
+            qemu_config: None,
+            uboot_config: None,
+            vmconfigs: vec![],
+        };
+        let outputs = resolve_vmconfigs(
+            &request,
+            &[PathBuf::from("target/axbuild/guests/guest.toml")],
+            &context,
         )
         .unwrap();
+        let output = &outputs[0];
         let resolved = fs::read_to_string(output)
             .unwrap()
             .parse::<toml::Table>()
@@ -199,5 +255,30 @@ ramdisk_path = "../images/initramfs.cpio"
                 Some(path.to_string_lossy().as_ref())
             );
         }
+    }
+
+    #[test]
+    fn env_default_placeholders_use_env_or_fallback_and_preserve_strict_env() {
+        let lookup = |name: &str| match name {
+            "SET_VAR" => Some("/custom/assets".to_string()),
+            "EMPTY_VAR" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_default_placeholders_with("${env:SET_VAR:-/default}/linux", lookup),
+            "/custom/assets/linux"
+        );
+        assert_eq!(
+            expand_env_default_placeholders_with("${env:EMPTY_VAR:-/default}/linux", lookup),
+            "/default/linux"
+        );
+        assert_eq!(
+            expand_env_default_placeholders_with("${env:MISSING_VAR:-/default}/linux", lookup),
+            "/default/linux"
+        );
+        assert_eq!(
+            expand_env_default_placeholders_with("${env:STRICT_VAR}/linux", lookup),
+            "${env:STRICT_VAR}/linux"
+        );
     }
 }

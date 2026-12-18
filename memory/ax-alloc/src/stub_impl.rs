@@ -5,13 +5,17 @@ use core::{
     ptr::NonNull,
 };
 
-use ax_sync::SpinLock;
+use ax_sync::RawSpinLock;
 
 use super::{AllocResult, AllocatorOps, UsageKind, Usages};
 
 /// The global allocator instance (stub).
 #[cfg_attr(
-    all(any(target_os = "none", feature = "global-allocator"), not(test)),
+    all(
+        any(target_os = "none", feature = "global-allocator"),
+        not(feature = "alloc-audit"),
+        not(test)
+    ),
     global_allocator
 )]
 static GLOBAL_ALLOCATOR: GlobalAllocator = GlobalAllocator::new();
@@ -21,7 +25,7 @@ pub type DefaultByteAllocator = ();
 
 /// The global allocator stub when no backend is enabled.
 pub struct GlobalAllocator {
-    usages: SpinLock<Usages>,
+    usages: RawSpinLock<Usages>,
 }
 
 impl Default for GlobalAllocator {
@@ -34,7 +38,7 @@ impl GlobalAllocator {
     /// Creates a new empty stub allocator.
     pub const fn new() -> Self {
         Self {
-            usages: SpinLock::new(Usages::new()),
+            usages: RawSpinLock::new(Usages::new()),
         }
     }
 

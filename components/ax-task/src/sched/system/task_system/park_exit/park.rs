@@ -3,6 +3,16 @@
 use super::*;
 
 impl TaskSystem {
+    pub(crate) fn enter_rt_lock_wait(&self, core: &ThreadCore) -> Result<(), TaskError> {
+        let _sched = core.sched().lock();
+        core.enter_rt_lock_wait()
+    }
+
+    pub(crate) fn restore_rt_lock_wait(&self, core: &ThreadCore) -> Result<(), TaskError> {
+        let _sched = core.sched().lock();
+        core.restore_rt_lock_wait()
+    }
+
     /// Publishes `PARKING` after consuming a wake-before-park notification.
     pub fn prepare_park(
         &self,
@@ -41,8 +51,7 @@ impl TaskSystem {
         if core.take_park_notification() {
             return Ok(ParkPrepare::Notified);
         }
-        let generation = core.next_park_generation()?;
-        core.transition_state(ThreadState::Parking)?;
+        let generation = core.enter_parking()?;
         Ok(ParkPrepare::Prepared(ParkTicket::new(
             core.id(),
             generation,

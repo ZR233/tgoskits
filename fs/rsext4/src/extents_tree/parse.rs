@@ -1,16 +1,25 @@
 use super::*;
+use crate::blockdev::MetadataBlockRead;
 
+/// Contiguous mapping of logical blocks to an initialized physical run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExtentRun {
+    /// First logical block covered by this run.
     pub logical_start: u32,
+    /// Physical block mapped to `logical_start`.
     pub physical_start: AbsoluteBN,
+    /// Number of contiguous blocks in the run.
     pub len: u32,
 }
 
+/// Result of resolving one logical block through an extent tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtentBlockMapping {
+    /// No extent maps the logical block, so it is a sparse hole.
     Hole,
+    /// The logical block maps to initialized data at this physical block.
     Initialized(AbsoluteBN),
+    /// The logical block is allocated but unwritten at this physical block.
     Unwritten(AbsoluteBN),
 }
 
@@ -18,6 +27,11 @@ impl<'a> ExtentTree<'a> {
     /// Maximum on-disk extent-tree depth accepted by Linux ext4.
     pub const MAX_DEPTH: u16 = 5;
 
+    /// Parses and validates one serialized extent-tree node.
+    ///
+    /// Returns a corrupted-metadata error if the header is truncated, has an
+    /// invalid magic value or geometry, or if its entries are truncated,
+    /// overlapping, out of order, or contain out-of-range lengths.
     pub fn parse_node(bytes: &[u8]) -> Ext4Result<ExtentNode> {
         Self::parse_node_from_bytes(bytes)
     }
@@ -124,15 +138,23 @@ impl<'a> ExtentTree<'a> {
         dev: &mut Jbd2Dev<B>,
         lblock: u32,
     ) -> Ext4Result<Option<Ext4Extent>> {
+        self.find_extent_with_reader(dev, lblock)
+    }
+
+    fn find_extent_with_reader<R: MetadataBlockRead>(
+        &mut self,
+        dev: &mut R,
+        lblock: u32,
+    ) -> Ext4Result<Option<Ext4Extent>> {
         let root = self.load_root_from_inode()?;
         self.validate_node(&root, None, None, dev.total_blocks(), true)?;
         self.find_in_node(dev, &root, lblock)
     }
 
     /// Finds the extent covering `lblock`, or the first extent after it.
-    pub(crate) fn find_extent_at_or_after<B: BlockIo>(
+    pub(crate) fn find_extent_at_or_after<R: MetadataBlockRead>(
         &mut self,
-        dev: &mut Jbd2Dev<B>,
+        dev: &mut R,
         lblock: u32,
     ) -> Ext4Result<Option<Ext4Extent>> {
         let root = self.load_root_from_inode()?;
@@ -142,9 +164,9 @@ impl<'a> ExtentTree<'a> {
 
     /// Returns the external leaf block that owns `lblock`; inline leaves have
     /// no block identity.
-    pub(crate) fn external_leaf_block<B: BlockIo>(
+    pub(crate) fn external_leaf_block<R: MetadataBlockRead>(
         &mut self,
-        dev: &mut Jbd2Dev<B>,
+        dev: &mut R,
         lblock: u32,
     ) -> Ext4Result<Option<AbsoluteBN>> {
         let root = self.load_root_from_inode()?;
@@ -158,7 +180,15 @@ impl<'a> ExtentTree<'a> {
         dev: &mut Jbd2Dev<B>,
         lblock: u32,
     ) -> Ext4Result<ExtentBlockMapping> {
-        let Some(extent) = self.find_extent(dev, lblock)? else {
+        self.map_block_with_reader(dev, lblock)
+    }
+
+    pub(crate) fn map_block_with_reader<R: MetadataBlockRead>(
+        &mut self,
+        dev: &mut R,
+        lblock: u32,
+    ) -> Ext4Result<ExtentBlockMapping> {
+        let Some(extent) = self.find_extent_with_reader(dev, lblock)? else {
             return Ok(ExtentBlockMapping::Hole);
         };
         let offset = lblock
@@ -172,9 +202,25 @@ impl<'a> ExtentTree<'a> {
         })
     }
 
+    /// Returns initialized extents intersecting the inclusive logical range
+    /// `start_lbn..=end_lbn`.
+    ///
+    /// Returned runs are clipped to the requested range and exclude holes and
+    /// unwritten extents. An empty range or `start_lbn > end_lbn` yields an
+    /// empty vector. Validation, I/O, and overflow failures are returned as
+    /// errors.
     pub fn initialized_runs_in_range<B: BlockIo>(
         &mut self,
         dev: &mut Jbd2Dev<B>,
+        start_lbn: u32,
+        end_lbn: u32,
+    ) -> Ext4Result<Vec<ExtentRun>> {
+        self.initialized_runs_with_reader(dev, start_lbn, end_lbn)
+    }
+
+    pub(crate) fn initialized_runs_with_reader<R: MetadataBlockRead>(
+        &mut self,
+        dev: &mut R,
         start_lbn: u32,
         end_lbn: u32,
     ) -> Ext4Result<Vec<ExtentRun>> {
@@ -189,16 +235,16 @@ impl<'a> ExtentTree<'a> {
     }
 
     /// Returns every initialized or unwritten extent in logical order.
-    pub(crate) fn all_extents<B: BlockIo>(
+    pub(crate) fn all_extents<R: MetadataBlockRead>(
         &mut self,
-        dev: &mut Jbd2Dev<B>,
+        dev: &mut R,
     ) -> Ext4Result<Vec<Ext4Extent>> {
         let root = self.load_root_from_inode()?;
         self.validate_node(&root, None, None, dev.total_blocks(), true)?;
 
-        fn collect<B: BlockIo>(
+        fn collect<R: MetadataBlockRead>(
             tree: &ExtentTree<'_>,
-            dev: &mut Jbd2Dev<B>,
+            dev: &mut R,
             node: &ExtentNode,
             output: &mut Vec<Ext4Extent>,
         ) -> Ext4Result<()> {
@@ -221,9 +267,9 @@ impl<'a> ExtentTree<'a> {
 
     /// Recursively searches one node for the extent covering `lblock`.
     #[allow(clippy::only_used_in_recursion)]
-    fn find_in_node<B: BlockIo>(
+    fn find_in_node<R: MetadataBlockRead>(
         &mut self,
-        dev: &mut Jbd2Dev<B>,
+        dev: &mut R,
         node: &ExtentNode,
         lblock: u32,
     ) -> Ext4Result<Option<Ext4Extent>> {
@@ -259,9 +305,9 @@ impl<'a> ExtentTree<'a> {
         }
     }
 
-    fn find_at_or_after_in_node<B: BlockIo>(
+    fn find_at_or_after_in_node<R: MetadataBlockRead>(
         &self,
-        dev: &mut Jbd2Dev<B>,
+        dev: &mut R,
         node: &ExtentNode,
         lblock: u32,
     ) -> Ext4Result<Option<Ext4Extent>> {
@@ -291,9 +337,9 @@ impl<'a> ExtentTree<'a> {
         }
     }
 
-    fn external_leaf_block_in_node<B: BlockIo>(
+    fn external_leaf_block_in_node<R: MetadataBlockRead>(
         &self,
-        dev: &mut Jbd2Dev<B>,
+        dev: &mut R,
         node: &ExtentNode,
         lblock: u32,
         physical_node: Option<AbsoluteBN>,
@@ -325,9 +371,9 @@ impl<'a> ExtentTree<'a> {
         }
     }
 
-    fn collect_runs_in_node<B: BlockIo>(
+    fn collect_runs_in_node<R: MetadataBlockRead>(
         &self,
-        dev: &mut Jbd2Dev<B>,
+        dev: &mut R,
         node: &ExtentNode,
         start_lbn: u32,
         end_lbn: u32,
@@ -1411,5 +1457,32 @@ mod tests {
         assert_eq!(inode.i_block, inode_before);
         dev.read_block(child_block).unwrap();
         assert_eq!(dev.buffer(), child_before);
+    }
+    #[test]
+    fn extent_insert_saturation_does_not_duplicate_tail_when_leaf_splits() {
+        let (mut dev, mut fs) = setup_fs(64 * 1024);
+        let mut inode = new_extent_inode();
+        let expected = [
+            (0, 100, 1),
+            (2, 200, 1),
+            (4, 300, 1),
+            (6, 1_000, 32_767),
+            (32_773, 33_767, 2),
+        ];
+        {
+            let mut tree = ExtentTree::new(&mut inode, BLOCK_SIZE);
+            for (logical, physical, len) in expected {
+                tree.insert_extent(&mut fs, Ext4Extent::new(logical, physical, len), &mut dev)
+                    .unwrap();
+            }
+            assert_eq!(tree.load_root_from_inode().unwrap().header().eh_depth, 1);
+        }
+        let mut tree = ExtentTree::new(&mut inode, BLOCK_SIZE);
+        let extents = tree.all_extents(&mut dev).unwrap();
+        let actual: Vec<_> = extents
+            .iter()
+            .map(|extent| (extent.ee_block, extent.start_block(), extent.len() as u16))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

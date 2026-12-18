@@ -6,20 +6,40 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crate::{CgroupError, CgroupResult, ProcessId, pids::PidsState, sync::CgroupMutex};
+use crate::{CgroupError, CgroupResult, ProcessId, pids::PidsState, sync::RawSpinLock};
 
 static NEXT_CGROUP_ID: AtomicU64 = AtomicU64::new(2);
 const NESTED_CHILDREN_LOCK_SUBCLASS: u32 = 1;
 const PIDS_CONTROLLER: &[&str] = &["pids"];
 const NO_CONTROLLERS: &[&str] = &[];
 
+/// The discretionary access metadata of a cgroup's `cgroup.procs` file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcsPermissions {
+    /// User ID of the `cgroup.procs` owner.
+    pub uid: u32,
+    /// Group ID of the `cgroup.procs` owner.
+    pub gid: u32,
+    /// Permission mode bits of `cgroup.procs`.
+    pub mode: u16,
+}
+
+impl ProcsPermissions {
+    const DEFAULT: Self = Self {
+        uid: 0,
+        gid: 0,
+        mode: 0o644,
+    };
+}
+
 /// A stable node in the cgroup v2 hierarchy.
 pub struct CgroupNode {
     id: u64,
     name: String,
     parent: Option<Weak<Self>>,
-    children: CgroupMutex<BTreeMap<String, Arc<Self>>>,
-    members: CgroupMutex<BTreeSet<ProcessId>>,
+    children: RawSpinLock<BTreeMap<String, Arc<Self>>>,
+    members: RawSpinLock<BTreeSet<ProcessId>>,
+    procs_permissions: RawSpinLock<ProcsPermissions>,
     pids: PidsState,
     pids_enabled_for_children: AtomicBool,
     pins: AtomicUsize,
@@ -36,8 +56,9 @@ impl CgroupNode {
             id: 1,
             name: String::new(),
             parent: None,
-            children: CgroupMutex::new(BTreeMap::new()),
-            members: CgroupMutex::new(BTreeSet::new()),
+            children: RawSpinLock::new(BTreeMap::new()),
+            members: RawSpinLock::new(BTreeSet::new()),
+            procs_permissions: RawSpinLock::new(ProcsPermissions::DEFAULT),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
             pins: AtomicUsize::new(0),
@@ -57,6 +78,23 @@ impl CgroupNode {
     /// Upgrade and return the parent node.
     pub fn parent(&self) -> Option<Arc<Self>> {
         self.parent.as_ref().and_then(Weak::upgrade)
+    }
+
+    /// Read the current permission metadata, shared by all filesystem views.
+    pub fn procs_permissions(&self) -> ProcsPermissions {
+        *self.procs_permissions.lock_irqsave()
+    }
+
+    /// Apply an already authorized metadata update from the filesystem.
+    pub fn update_procs_permissions(&self, mode: Option<u16>, owner: Option<(u32, u32)>) {
+        let mut permissions = self.procs_permissions.lock_irqsave();
+        if let Some(mode) = mode {
+            permissions.mode = mode;
+        }
+        if let Some((uid, gid)) = owner {
+            permissions.uid = uid;
+            permissions.gid = gid;
+        }
     }
 
     /// Return controllers this cgroup may enable for its direct children.
@@ -144,8 +182,9 @@ impl CgroupNode {
             id: NEXT_CGROUP_ID.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             parent: Some(Arc::downgrade(self)),
-            children: CgroupMutex::new(BTreeMap::new()),
-            members: CgroupMutex::new(BTreeSet::new()),
+            children: RawSpinLock::new(BTreeMap::new()),
+            members: RawSpinLock::new(BTreeSet::new()),
+            procs_permissions: RawSpinLock::new(ProcsPermissions::DEFAULT),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
             pins: AtomicUsize::new(0),

@@ -56,7 +56,7 @@ impl TaskSystem {
             task_runtime::fatal_invariant(0x5343_111b, thread.as_u64() as usize);
         }
         // Pairs prior task accesses with publication of a different rq->curr.
-        crate::runtime::lock::smp_mb_after_spinlock();
+        crate::runtime::lock::smp_mb_after_spinlock(self.has_multiple_cpus());
         match ownership {
             OwnerRqScheduleOut::Idle { .. } => {
                 let current = transaction.current().unwrap_or_else(|| {
@@ -122,8 +122,11 @@ impl TaskSystem {
                 let core = transaction.current_core().unwrap_or_else(|| {
                     task_runtime::fatal_invariant(0x5343_1105, thread.as_u64() as usize)
                 });
-                let queued_entity = transaction.put_prev_unlinked_current(thread, reason);
-                core.publish_effective_schedule(policy, &queued_entity);
+                // Fair/stop requeue changes no published scheduling key.
+                // Policy and PI transactions publish that key under this rq
+                // lock; only Deadline has an entity-owned absolute deadline,
+                // and prepare_owner_rq_schedule_out excludes that class.
+                transaction.put_prev_unlinked_current(thread, reason);
                 OwnerRqScheduledOut {
                     core: PreviousSwitchOwnership::retained(core),
                     endpoint,
@@ -164,7 +167,7 @@ impl TaskSystem {
 
         // Linux's smp_mb__after_spinlock() orders prior userspace accesses
         // before rq->curr can publish a different task or a kernel thread.
-        crate::runtime::lock::smp_mb_after_spinlock();
+        crate::runtime::lock::smp_mb_after_spinlock(self.has_multiple_cpus());
 
         let migration_requested =
             placement.requested_migration().is_some() || !sched.affinity.affinity.contains(owner);
@@ -192,6 +195,7 @@ impl TaskSystem {
                     self.select_priority_cpu(
                         current_policy,
                         Some(current_entity),
+                        self.domain_of_cpu(owner),
                         &sched.affinity.affinity,
                         None,
                         Some(owner),

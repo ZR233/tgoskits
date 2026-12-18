@@ -332,7 +332,7 @@ fn map_elf<'a>(
             ph.offset,
             Some(file_end),
             false,
-        );
+        )?;
         uspace.map(
             seg_start.align_down_4k(),
             seg_align_size,
@@ -744,9 +744,12 @@ impl ElfLoader {
             None
         };
 
+        // PT_INTERP is protected while loading, but is not mm->exe_file.
+        let _interpreter_access;
         let (elf, ldso) = if let Some(ldso) = ldso {
-            let loc = ax_fs_ng::vfs::current_fs_context().lock().resolve(ldso)?;
+            let loc = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?.resolve(ldso)?;
             check_executable_access(&loc, cred)?;
+            _interpreter_access = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
             if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
                 let e = ElfCacheEntry::load(loc)?.map_err(|_| StarryError::InvalidInput)?;
                 self.0.insert(e);
@@ -785,7 +788,7 @@ impl ElfLoader {
             .collect::<Vec<_>>();
         auxv.push(AuxEntry::new(
             AuxType::HWCAP,
-            ax_runtime::hal::cpu::cap::elf_hwcap(),
+            crate::cpu_capabilities::elf_hwcap(),
         ));
         auxv.push(AuxEntry::new(AuxType::UID, 0));
         auxv.push(AuxEntry::new(AuxType::EUID, 0));
@@ -828,14 +831,14 @@ pub fn clear_elf_cache() {
 /// caller resolves and opens it once (mirroring Linux's `do_open_execat`,
 /// which honors `AT_SYMLINK_NOFOLLOW` at that single lookup), and this never
 /// re-resolves the main executable from its pathname. Interpreters reached
-/// through a `.sh` redirect or a `#!` shebang are resolved here by path, which
+/// through a `#!` shebang are resolved here by path, which
 /// is Linux's `open_exec(interp)` and legitimately follows symlinks.
 ///
 /// # Arguments
 /// - `uspace`: The address space of the user app.
 /// - `loc`: The resolved executable to load.
-/// - `path`: The pathname the executable was invoked as, used for the `.sh`
-///   redirect and for the script name an interpreter receives in `argv`.
+/// - `path`: The pathname the executable was invoked as, used for the script
+///   name an interpreter receives in `argv`.
 /// - `args`: The arguments of the user app.
 /// - `envs`: The environment variables of the user app.
 ///
@@ -884,7 +887,11 @@ pub fn load_user_app(
 fn check_executable_access(loc: &Location, cred: &Cred) -> StarryResult<()> {
     let metadata = loc.metadata()?;
     if metadata.node_type != NodeType::RegularFile
-        || loc.mountpoint().mount_flags() & linux_raw_sys::general::MS_NOEXEC != 0
+        || loc
+            .mountpoint()
+            .mount_options()
+            .flags
+            .contains(axfs_ng_vfs::MountFlags::NO_EXEC)
     {
         return Err(StarryError::PermissionDenied);
     }
@@ -914,6 +921,7 @@ fn load_user_app_with_depth(
     interpreter_depth: usize,
 ) -> StarryResult<(VirtAddr, VirtAddr, Vec<AuxEntry>)> {
     check_executable_access(&loc, cred)?;
+    let executable_file = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
 
     let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, loc, cred)? } {
         Ok((entry, auxv)) => (entry, auxv),
@@ -936,9 +944,10 @@ fn load_user_app_with_depth(
                     .collect();
                 // Open the interpreter by path (Linux's `open_exec` on the
                 // shebang interpreter) and load it as the new executable.
-                let interp = ax_fs_ng::vfs::current_fs_context()
-                    .lock()
+                let interp = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?
                     .resolve(&new_args[0])?;
+                // A script stops being the executable when its interpreter takes over.
+                drop(executable_file);
                 return load_user_app_with_depth(
                     uspace,
                     interp,
@@ -952,6 +961,8 @@ fn load_user_app_with_depth(
             return Err(StarryError::InvalidExecutable);
         }
     };
+
+    uspace.set_executable_file(executable_file);
 
     let ustack_top = uspace.stack_top();
     let ustack_size = crate::config::USER_STACK_SIZE;

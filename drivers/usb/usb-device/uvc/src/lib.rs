@@ -1,3 +1,9 @@
+//! USB Video Class (UVC) host driver for USB-attached cameras.
+//!
+//! The crate builds on `crab_usb` for control and endpoint transfers and on
+//! `uvc_if` for shared UVC wire formats. It discovers streaming formats from
+//! descriptors, negotiates Probe/Commit controls, and assembles isochronous
+//! payload packets into video frames.
 #![no_std]
 
 #[macro_use]
@@ -16,122 +22,247 @@ use usb_if::{
     host::ControlSetup,
     transfer::{Direction, Recipient, Request, RequestType},
 };
+use uvc_if::stream_control::{StreamControl, stream_control_len};
 
 // 导入描述符解析模块
 pub mod descriptors;
+/// Re-exports descriptor and control constants at the crate root.
 pub use descriptors::*;
 
+/// Isochronous stream endpoint handling and frame receive operations.
 pub mod stream;
 // 帧解析模块（参考 libuvc 的包头解析与帧组装）
+/// UVC payload header decoding and frame reassembly.
 pub mod frame;
 
 use crate::stream::VideoStream;
 
+fn parse_uvc_version(config: &[u8], vc_interface: u8) -> Option<u16> {
+    let mut cursor = 0;
+    let mut in_vc_interface = false;
+    while cursor + 2 <= config.len() {
+        let length = config[cursor] as usize;
+        if length < 2 || cursor + length > config.len() {
+            return None;
+        }
+        let descriptor = &config[cursor..cursor + length];
+        match descriptor[1] {
+            0x04 if length >= 9 => {
+                in_vc_interface = descriptor[2] == vc_interface
+                    && descriptor[3] == 0
+                    && descriptor[5] == 0x0e
+                    && descriptor[6] == 1;
+            }
+            0x24 if in_vc_interface && length >= 5 && descriptor[2] == 1 => {
+                return Some(u16::from_le_bytes([descriptor[3], descriptor[4]]));
+            }
+            _ => {}
+        }
+        cursor += length;
+    }
+    None
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::parse_uvc_version;
+
+    #[test]
+    fn version_comes_from_matching_vc_interface() {
+        let config = [
+            9, 0x02, 0, 0, 2, 1, 0, 0, 0, 9, 0x04, 1, 0, 0, 0x0e, 2, 0, 0, 5, 0x24, 1, 0x00, 0x01,
+            9, 0x04, 2, 0, 0, 0x0e, 1, 0, 0, 5, 0x24, 1, 0x50, 0x01,
+        ];
+        assert_eq!(parse_uvc_version(&config, 2), Some(0x0150));
+        assert_eq!(parse_uvc_version(&config, 1), None);
+    }
+}
+
 // 保持向后兼容的常量别名
+/// Backwards-compatible names for UVC class-specific request codes.
 pub mod uvc_requests {
+    /// Re-exports raw request codes under their legacy names.
     pub use crate::descriptors::request_codes::*;
 }
 
+/// Backwards-compatible names for processing-unit control selectors.
 pub mod pu_controls {
+    /// Re-exports processing-unit control selectors under their legacy names.
     pub use crate::descriptors::processing_unit_controls::*;
     // 添加原有的常量别名
+    /// Adjusts image brightness through the processing unit (`BRIGHTNESS`).
     pub const PU_BRIGHTNESS_CONTROL: u8 = super::descriptors::processing_unit_controls::BRIGHTNESS;
+    /// Adjusts image contrast through the processing unit (`CONTRAST`).
     pub const PU_CONTRAST_CONTROL: u8 = super::descriptors::processing_unit_controls::CONTRAST;
+    /// Adjusts image hue through the processing unit (`HUE`).
     pub const PU_HUE_CONTROL: u8 = super::descriptors::processing_unit_controls::HUE;
+    /// Adjusts color saturation through the processing unit (`SATURATION`).
     pub const PU_SATURATION_CONTROL: u8 = super::descriptors::processing_unit_controls::SATURATION;
+    /// Adjusts image sharpness through the processing unit (`SHARPNESS`).
     pub const PU_SHARPNESS_CONTROL: u8 = super::descriptors::processing_unit_controls::SHARPNESS;
+    /// Applies gamma correction through the processing unit (`GAMMA`).
     pub const PU_GAMMA_CONTROL: u8 = super::descriptors::processing_unit_controls::GAMMA;
+    /// Sets white-balance color temperature in kelvin
+    /// (`WHITE_BALANCE_TEMPERATURE`).
     pub const PU_WHITE_BALANCE_TEMPERATURE_CONTROL: u8 =
         super::descriptors::processing_unit_controls::WHITE_BALANCE_TEMPERATURE;
+    /// Sets manual white-balance color components (`WHITE_BALANCE_COMPONENT`).
     pub const PU_WHITE_BALANCE_COMPONENT_CONTROL: u8 =
         super::descriptors::processing_unit_controls::WHITE_BALANCE_COMPONENT;
+    /// Compensates for backlighting (`BACKLIGHT_COMPENSATION`).
     pub const PU_BACKLIGHT_COMPENSATION_CONTROL: u8 =
         super::descriptors::processing_unit_controls::BACKLIGHT_COMPENSATION;
+    /// Adjusts analog or digital gain (`GAIN`).
     pub const PU_GAIN_CONTROL: u8 = super::descriptors::processing_unit_controls::GAIN;
+    /// Selects anti-flicker power-line frequency (`POWER_LINE_FREQUENCY`).
     pub const PU_POWER_LINE_FREQUENCY_CONTROL: u8 =
         super::descriptors::processing_unit_controls::POWER_LINE_FREQUENCY;
+    /// Enables automatic hue adjustment (`HUE_AUTO`).
     pub const PU_HUE_AUTO_CONTROL: u8 = super::descriptors::processing_unit_controls::HUE_AUTO;
+    /// Enables automatic white-balance temperature control
+    /// (`WHITE_BALANCE_TEMPERATURE_AUTO`).
     pub const PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL: u8 =
         super::descriptors::processing_unit_controls::WHITE_BALANCE_TEMPERATURE_AUTO;
+    /// Enables automatic white-balance component control
+    /// (`WHITE_BALANCE_COMPONENT_AUTO`).
     pub const PU_WHITE_BALANCE_COMPONENT_AUTO_CONTROL: u8 =
         super::descriptors::processing_unit_controls::WHITE_BALANCE_COMPONENT_AUTO;
 }
 
+/// Backwards-compatible names for video-streaming control selectors.
 pub mod vs_controls {
+    /// Re-exports video-streaming control selectors under their legacy names.
     pub use crate::descriptors::video_streaming_controls::*;
     // 添加原有的常量别名
+    /// Negotiates format, frame, and transfer parameters before streaming
+    /// (`PROBE`).
     pub const VS_PROBE_CONTROL: u8 = super::descriptors::video_streaming_controls::PROBE;
+    /// Commits the parameters returned by the last probe (`COMMIT`).
     pub const VS_COMMIT_CONTROL: u8 = super::descriptors::video_streaming_controls::COMMIT;
+    /// Negotiates still-image capture parameters (`STILL_PROBE`).
     pub const VS_STILL_PROBE_CONTROL: u8 =
         super::descriptors::video_streaming_controls::STILL_PROBE;
+    /// Commits still-image capture parameters (`STILL_COMMIT`).
     pub const VS_STILL_COMMIT_CONTROL: u8 =
         super::descriptors::video_streaming_controls::STILL_COMMIT;
 }
 
+/// Terminal type codes re-exported under the legacy module name.
 pub mod terminal_types {
+    /// Re-exports raw UVC terminal type codes.
     pub use crate::descriptors::terminal_types::*;
 }
 
+/// USB and UVC descriptor type constants under their legacy module name.
 pub mod uvc_descriptor_types {
+    /// Re-exports USB descriptor type constants.
     pub use crate::descriptors::descriptor_types::*;
 }
 
+/// Legacy-prefixed VideoControl and VideoStreaming descriptor subtype values.
 pub mod uvc_interface_subtypes {
     // 保持原有命名
+    /// Reserved or unrecognized VideoControl descriptor subtype (0x00).
     pub const VC_DESCRIPTOR_UNDEFINED: u8 = super::descriptors::vc_descriptor_subtypes::UNDEFINED;
+    /// VideoControl header descriptor subtype (0x01).
     pub const VC_HEADER: u8 = super::descriptors::vc_descriptor_subtypes::HEADER;
+    /// VideoControl input terminal descriptor subtype (0x02).
     pub const VC_INPUT_TERMINAL: u8 = super::descriptors::vc_descriptor_subtypes::INPUT_TERMINAL;
+    /// VideoControl output terminal descriptor subtype (0x03).
     pub const VC_OUTPUT_TERMINAL: u8 = super::descriptors::vc_descriptor_subtypes::OUTPUT_TERMINAL;
+    /// VideoControl selector unit descriptor subtype (0x04).
     pub const VC_SELECTOR_UNIT: u8 = super::descriptors::vc_descriptor_subtypes::SELECTOR_UNIT;
+    /// VideoControl processing unit descriptor subtype (0x05).
     pub const VC_PROCESSING_UNIT: u8 = super::descriptors::vc_descriptor_subtypes::PROCESSING_UNIT;
+    /// VideoControl extension unit descriptor subtype (0x06).
     pub const VC_EXTENSION_UNIT: u8 = super::descriptors::vc_descriptor_subtypes::EXTENSION_UNIT;
 
+    /// Reserved or unrecognized VideoStreaming descriptor subtype (0x00).
     pub const VS_UNDEFINED: u8 = super::descriptors::vs_descriptor_subtypes::UNDEFINED;
+    /// VideoStreaming input header descriptor subtype (0x01).
     pub const VS_INPUT_HEADER: u8 = super::descriptors::vs_descriptor_subtypes::INPUT_HEADER;
+    /// VideoStreaming output header descriptor subtype (0x02).
     pub const VS_OUTPUT_HEADER: u8 = super::descriptors::vs_descriptor_subtypes::OUTPUT_HEADER;
+    /// VideoStreaming still-image frame descriptor subtype (0x03).
     pub const VS_STILL_IMAGE_FRAME: u8 =
         super::descriptors::vs_descriptor_subtypes::STILL_IMAGE_FRAME;
+    /// VideoStreaming uncompressed format descriptor subtype (0x04).
     pub const VS_FORMAT_UNCOMPRESSED: u8 =
         super::descriptors::vs_descriptor_subtypes::FORMAT_UNCOMPRESSED;
+    /// VideoStreaming uncompressed frame descriptor subtype (0x05).
     pub const VS_FRAME_UNCOMPRESSED: u8 =
         super::descriptors::vs_descriptor_subtypes::FRAME_UNCOMPRESSED;
+    /// VideoStreaming Motion-JPEG format descriptor subtype (0x06).
     pub const VS_FORMAT_MJPEG: u8 = super::descriptors::vs_descriptor_subtypes::FORMAT_MJPEG;
+    /// VideoStreaming Motion-JPEG frame descriptor subtype (0x07).
     pub const VS_FRAME_MJPEG: u8 = super::descriptors::vs_descriptor_subtypes::FRAME_MJPEG;
+    /// VideoStreaming MPEG-2 transport stream format subtype (0x0A).
     pub const VS_FORMAT_MPEG2TS: u8 = super::descriptors::vs_descriptor_subtypes::FORMAT_MPEG2TS;
+    /// VideoStreaming DV format descriptor subtype (0x0C).
     pub const VS_FORMAT_DV: u8 = super::descriptors::vs_descriptor_subtypes::FORMAT_DV;
+    /// VideoStreaming color matching descriptor subtype (0x0D).
     pub const VS_COLORFORMAT: u8 = super::descriptors::vs_descriptor_subtypes::COLORFORMAT;
+    /// VideoStreaming frame-based compressed format subtype (0x10).
     pub const VS_FORMAT_FRAME_BASED: u8 =
         super::descriptors::vs_descriptor_subtypes::FORMAT_FRAME_BASED;
+    /// VideoStreaming frame descriptor for frame-based formats (0x11).
     pub const VS_FRAME_FRAME_BASED: u8 =
         super::descriptors::vs_descriptor_subtypes::FRAME_FRAME_BASED;
+    /// VideoStreaming stream-based payload format subtype (0x12).
     pub const VS_FORMAT_STREAM_BASED: u8 =
         super::descriptors::vs_descriptor_subtypes::FORMAT_STREAM_BASED;
+    /// VideoStreaming H.264 format descriptor subtype (0x13).
     pub const VS_FORMAT_H264: u8 = super::descriptors::vs_descriptor_subtypes::FORMAT_H264;
+    /// VideoStreaming H.264 frame descriptor subtype (0x14).
     pub const VS_FRAME_H264: u8 = super::descriptors::vs_descriptor_subtypes::FRAME_H264;
+    /// VideoStreaming H.264 simulcast format descriptor subtype (0x15).
     pub const VS_FORMAT_H264_SIMULCAST: u8 =
         super::descriptors::vs_descriptor_subtypes::FORMAT_H264_SIMULCAST;
 }
 
+/// Uncompressed video format GUIDs re-exported under the legacy module name.
 pub mod uvc_guids {
+    /// Re-exports uncompressed format GUID constants.
     pub use crate::descriptors::format_guids::*;
 }
 
+/// Desired or negotiated UVC video format.
+///
+/// Dimensions are in pixels, `frame_rate` is in frames per second, and
+/// `format_type` selects the pixel layout or compressed payload encoding.
 #[derive(Debug, Clone)]
 pub struct VideoFormat {
+    /// Frame width in pixels.
     pub width: u16,
+    /// Frame height in pixels.
     pub height: u16,
-    pub frame_rate: u32, // 帧率 (fps)
+    /// Frame rate in frames per second.
+    pub frame_rate: u32,
+    /// Pixel or compressed payload format.
     pub format_type: VideoFormatType,
 }
 
+/// Video payload format family.
 #[derive(Debug, Clone, Copy)]
 pub enum VideoFormatType {
-    Uncompressed(UncompressedFormat),
+    /// Uncompressed video using the specified pixel layout.
+    Uncompressed(
+        /// Underlying uncompressed pixel layout.
+        UncompressedFormat,
+    ),
+    /// Motion-JPEG compressed video.
     Mjpeg,
+    /// H.264 compressed video.
     H264,
 }
 
 impl VideoFormat {
+    /// Estimates the storage size in bytes of one frame for transfer sizing.
+    ///
+    /// Uncompressed formats return `width * height * factor`, using factors 2
+    /// for YUY2, 1 for NV12, 3 for RGB24, and 4 for RGB32. MJPEG and H.264
+    /// return rough 10:1 and 20:1 compressed-size estimates based on three
+    /// bytes per pixel; actual encoded frames may be larger or smaller.
     pub fn frame_bytes(&self) -> usize {
         match self.format_type {
             VideoFormatType::Uncompressed(t) => {
@@ -172,17 +303,35 @@ pub enum UncompressedFormat {
 #[derive(Debug, Clone)]
 pub enum VideoControlEvent {
     /// 视频格式变更
-    FormatChanged(VideoFormat),
+    FormatChanged(
+        /// Newly selected video format.
+        VideoFormat,
+    ),
     /// 亮度调整
-    BrightnessChanged(i16),
+    BrightnessChanged(
+        /// Requested brightness value as a signed 16-bit little-endian payload.
+        i16,
+    ),
     /// 对比度调整
-    ContrastChanged(i16),
+    ContrastChanged(
+        /// Requested contrast value as a 16-bit little-endian payload.
+        i16,
+    ),
     /// 色调调整
-    HueChanged(i16),
+    HueChanged(
+        /// Requested hue value as a signed 16-bit little-endian payload.
+        i16,
+    ),
     /// 饱和度调整
-    SaturationChanged(i16),
+    SaturationChanged(
+        /// Requested saturation value as a 16-bit little-endian payload.
+        i16,
+    ),
     /// 错误事件
-    Error(String),
+    Error(
+        /// Human-readable error description.
+        String,
+    ),
 }
 
 /// 视频数据帧
@@ -210,31 +359,26 @@ pub enum UvcDeviceState {
     /// 正在进行流传输
     Streaming,
     /// 错误状态
-    Error(String),
+    Error(
+        /// Human-readable error description.
+        String,
+    ),
 }
 
-/// UVC Stream Control 结构体 (参考 UVC 规范 4.3.1.1)
-#[derive(Debug, Clone)]
-struct StreamControl {
-    hint: u16,                      // bmHint
-    format_index: u8,               // bFormatIndex
-    frame_index: u8,                // bFrameIndex
-    frame_interval: u32,            // dwFrameInterval (100ns units)
-    key_frame_rate: u16,            // wKeyFrameRate
-    p_frame_rate: u16,              // wPFrameRate
-    comp_quality: u16,              // wCompQuality
-    comp_window_size: u16,          // wCompWindowSize
-    delay: u16,                     // wDelay
-    max_video_frame_size: u32,      // dwMaxVideoFrameSize
-    max_payload_transfer_size: u32, // dwMaxPayloadTransferSize
-}
-
+/// Open UVC device handle and driver state.
+///
+/// The handle owns the USB device, keeps its VideoControl interface claimed,
+/// and tracks the selected format, streaming state, and descriptor parser.
+/// The VideoStreaming interface is claimed on demand when streaming starts and
+/// retained for the lifetime of this handle.
 pub struct UvcDevice {
     device: Device,
     _video_control_session: InterfaceSession,
     video_streaming_session: Option<InterfaceSession>,
 
     video_streaming_interface_num: u8,
+    video_control_interface_num: u8,
+    stream_control_len: usize,
     processing_unit_id: Option<u8>, // 处理单元ID
     current_format: Option<VideoFormat>,
     state: UvcDeviceState,
@@ -326,6 +470,8 @@ impl UvcDevice {
             video_streaming_interface_num: video_streaming_info
                 .map(|(num, _)| num)
                 .expect("Video Streaming interface number is required"),
+            video_control_interface_num: video_control_info.0,
+            stream_control_len: 26,
             processing_unit_id: Some(1), // 通常处理单元ID为1，实际应用中应该解析描述符
             // ep_in,
             current_format: None,
@@ -403,9 +549,9 @@ impl UvcDevice {
 
         // 首先获取配置描述符头来确定总长度
         let mut header_buffer = vec![0u8; 9]; // 配置描述符头是9字节
-        self.device.control_in(setup, &mut header_buffer).await?;
+        let header_length = self.device.control_in(setup, &mut header_buffer).await?;
 
-        if header_buffer.len() < 4 {
+        if header_length < header_buffer.len() {
             Err(anyhow!("Failed to read configuration descriptor header"))?;
         }
 
@@ -427,7 +573,10 @@ impl UvcDevice {
             index: 0,           // Configuration index
         };
 
-        self.device.control_in(setup_full, &mut full_buffer).await?;
+        let actual_length = self.device.control_in(setup_full, &mut full_buffer).await?;
+        if actual_length < total_length {
+            return Err(USBError::InvalidParameter);
+        }
 
         Ok(full_buffer)
     }
@@ -781,6 +930,11 @@ impl UvcDevice {
     pub async fn set_format(&mut self, format: VideoFormat) -> Result<(), USBError> {
         debug!("Setting video format: {format:?}");
 
+        let configuration = self.get_full_configuration_descriptor().await?;
+        let version = parse_uvc_version(&configuration, self.video_control_interface_num)
+            .ok_or(USBError::InvalidParameter)?;
+        self.stream_control_len = stream_control_len(version);
+
         // 参考 libuvc 实现，需要先 probe 然后 commit
         // 1. 构建 VS stream control 结构
         let mut stream_ctrl = self.build_stream_control(&format).await?;
@@ -793,9 +947,9 @@ impl UvcDevice {
         // 3. 获取设备的 PROBE 响应
         debug!("Getting PROBE response");
         let probe_response = self
-            .get_vs_control(vs_controls::VS_PROBE_CONTROL, 26)
+            .get_vs_control(vs_controls::VS_PROBE_CONTROL, self.stream_control_len)
             .await?;
-        stream_ctrl = self.parse_stream_control(&probe_response)?;
+        stream_ctrl = StreamControl::parse(&probe_response)?;
 
         // 4. 发送 COMMIT 控制请求
         debug!("Sending COMMIT control request");
@@ -1061,6 +1215,8 @@ impl UvcDevice {
             delay: 0,            // 默认为 0
             max_video_frame_size: max_frame_size,
             max_payload_transfer_size: 0, // 让设备决定，参考 libuvc
+            extension: [0; 22],
+            wire_len: self.stream_control_len,
         })
     }
 
@@ -1143,7 +1299,7 @@ impl UvcDevice {
         let vs_interface_num = self.video_streaming_interface_num;
 
         // 序列化 StreamControl 到字节数组
-        let data = self.serialize_stream_control(stream_ctrl);
+        let data = stream_ctrl.to_bytes()?;
 
         let setup = ControlSetup {
             request_type: RequestType::Class,
@@ -1182,7 +1338,10 @@ impl UvcDevice {
         };
 
         let mut buffer = vec![0u8; length];
-        self.device.control_in(setup, &mut buffer).await?;
+        let actual = self.device.control_in(setup, &mut buffer).await?;
+        if actual != length {
+            return Err(USBError::InvalidParameter);
+        }
 
         debug!(
             "Received VS control response: selector=0x{:02x}, data_len={}",
@@ -1193,77 +1352,6 @@ impl UvcDevice {
         Ok(buffer)
     }
 
-    /// 序列化 StreamControl 结构体
-    fn serialize_stream_control(&self, ctrl: &StreamControl) -> Vec<u8> {
-        let mut data = Vec::with_capacity(26);
-
-        // bmHint (2 bytes)
-        data.extend(&ctrl.hint.to_le_bytes());
-        // bFormatIndex (1 byte)
-        data.push(ctrl.format_index);
-        // bFrameIndex (1 byte)
-        data.push(ctrl.frame_index);
-        // dwFrameInterval (4 bytes)
-        data.extend(&ctrl.frame_interval.to_le_bytes());
-        // wKeyFrameRate (2 bytes)
-        data.extend(&ctrl.key_frame_rate.to_le_bytes());
-        // wPFrameRate (2 bytes)
-        data.extend(&ctrl.p_frame_rate.to_le_bytes());
-        // wCompQuality (2 bytes)
-        data.extend(&ctrl.comp_quality.to_le_bytes());
-        // wCompWindowSize (2 bytes)
-        data.extend(&ctrl.comp_window_size.to_le_bytes());
-        // wDelay (2 bytes)
-        data.extend(&ctrl.delay.to_le_bytes());
-        // dwMaxVideoFrameSize (4 bytes)
-        data.extend(&ctrl.max_video_frame_size.to_le_bytes());
-        // dwMaxPayloadTransferSize (4 bytes)
-        data.extend(&ctrl.max_payload_transfer_size.to_le_bytes());
-
-        debug!("Serialized stream control: {} bytes", data.len());
-        data
-    }
-
-    /// 解析 StreamControl 响应
-    fn parse_stream_control(&self, data: &[u8]) -> Result<StreamControl, USBError> {
-        if data.len() < 26 {
-            Err(anyhow!("Stream control response too short"))?;
-        }
-
-        let hint = u16::from_le_bytes([data[0], data[1]]);
-        let format_index = data[2];
-        let frame_index = data[3];
-        let frame_interval = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-        let key_frame_rate = u16::from_le_bytes([data[8], data[9]]);
-        let p_frame_rate = u16::from_le_bytes([data[10], data[11]]);
-        let comp_quality = u16::from_le_bytes([data[12], data[13]]);
-        let comp_window_size = u16::from_le_bytes([data[14], data[15]]);
-        let delay = u16::from_le_bytes([data[16], data[17]]);
-        let max_video_frame_size = u32::from_le_bytes([data[18], data[19], data[20], data[21]]);
-        let max_payload_transfer_size =
-            u32::from_le_bytes([data[22], data[23], data[24], data[25]]);
-
-        debug!(
-            "Parsed stream control: format={format_index}, frame={frame_index}, \
-             interval={frame_interval}, max_frame_size={max_video_frame_size}"
-        );
-
-        Ok(StreamControl {
-            hint,
-            format_index,
-            frame_index,
-            frame_interval,
-            key_frame_rate,
-            p_frame_rate,
-            comp_quality,
-            comp_window_size,
-            delay,
-            max_video_frame_size,
-            max_payload_transfer_size,
-        })
-    }
-
-    // /// 获取当前的 Stream Control 参数
     // async fn get_current_stream_control(&mut self) -> Result<StreamControl, USBError> {
     //     // 发送 GET_CUR 请求获取当前的 commit 参数
     //     debug!("Getting current stream control parameters");

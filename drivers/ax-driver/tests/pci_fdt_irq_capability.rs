@@ -1,5 +1,7 @@
 #![cfg(feature = "pci")]
 
+pub mod common;
+
 use core::ptr::NonNull;
 
 use ax_driver::{BindingIrq, BindingIrqSource, DriverGeneric};
@@ -96,6 +98,7 @@ fn endpoint() -> PciInfo {
             root_pin: 1,
         }),
         dma_coherent: false,
+        iommu: None,
     }
 }
 

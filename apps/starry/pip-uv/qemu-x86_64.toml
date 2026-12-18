@@ -7,17 +7,14 @@ args = [
     "-device",
     "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
     "-drive",
-    "id=disk0,if=none,format=raw,file=${workspace}/tmp/axbuild/rootfs/rootfs-x86_64-pip-uv.img",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-pip-uv.img",
     "-device",
     "virtio-net-pci,netdev=net0",
     "-netdev",
     "user,id=net0",
 ]
-uefi = false
-to_bin = false
-shell_prefix = "root@starry:"
-shell_init_cmd = "/usr/bin/test_pipuv.sh"
-success_regex = ["(?m)^STARRY_PIPUV_TESTS_PASSED\\s*$"]
+uefi = true
+to_bin = true
 fail_regex = [
     "(?i)\\bpanic(?:ked)?\\b",
     "(?i)page fault",
@@ -35,3 +32,8 @@ timeout = 1800
 bind = "127.0.0.1"
 port = 18390
 dir = "apps/starry/pip-uv/online-index"
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/test_pipuv.sh"
+success_regex = ["(?m)^STARRY_PIPUV_TESTS_PASSED\\s*$"]

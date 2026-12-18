@@ -11,13 +11,10 @@ args = [
     "-device",
     "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
     "-drive",
-    "id=disk0,if=none,format=raw,file=${workspace}/tmp/axbuild/rootfs/rootfs-x86_64-alpine.img,snapshot=on",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img,snapshot=on",
 ]
 uefi = true
 to_bin = true
-shell_prefix = "root@starry:"
-shell_init_cmd = "/usr/bin/compile-sim-bench-run --smoke"
-success_regex = ["(?m)^COMPILE_SIM_BENCH_PASSED\\s*$"]
 fail_regex = [
     "(?m)^COMPILE_SIM_BENCH_FAILED status=",
     "(?i)kernel panic",
@@ -25,3 +22,8 @@ fail_regex = [
     "(?i)segmentation fault",
 ]
 timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/compile-sim-bench-run --smoke"
+success_regex = ["(?m)^COMPILE_SIM_BENCH_PASSED\\s*$"]

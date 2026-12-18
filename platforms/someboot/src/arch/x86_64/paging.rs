@@ -1,36 +1,20 @@
-use core::arch::asm;
-
-use num_align::NumAlign;
+use ax_cpu::paging::{DescriptorFlags, Pte};
 use page_table_generic::{MapConfig, TableMeta, VirtAddr};
-use x86::{
-    controlregs::{self, Cr0, Cr4},
-    msr::{rdmsr, wrmsr},
-    tlb,
-};
+use ranges_ext::RangeOp;
+use x86::msr::rdmsr;
 
 use crate::{
     arch::addrspace::{KERNEL_BASE, PERCPU_BASE, PHYS_VIRT_OFFSET},
-    console::print_mapping,
-    mem::{__kimage_va, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt, page_size},
+    mem::{
+        __kimage_va, BootMapView, BootMappingMemory, MemoryCache, MemoryDescriptor, NoMapError,
+        NoMapRegions, PageTableInfo, PteConfig, cpu_area_phys_to_virt, page_size,
+    },
 };
 
-const IA32_EFER: u32 = 0xc000_0080;
-const IA32_EFER_NXE: u64 = 1 << 11;
-
-const PTE_PRESENT: u64 = 1 << 0;
-const PTE_WRITABLE: u64 = 1 << 1;
-const PTE_USER: u64 = 1 << 2;
-const PTE_WRITE_THROUGH: u64 = 1 << 3;
-const PTE_CACHE_DISABLE: u64 = 1 << 4;
-const PTE_ACCESSED: u64 = 1 << 5;
-const PTE_DIRTY: u64 = 1 << 6;
-const PTE_HUGE: u64 = 1 << 7;
-const PTE_GLOBAL: u64 = 1 << 8;
-const PTE_NO_EXECUTE: u64 = 1 << 63;
-const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-
+/// Boot mapping policy over the CPU-owned native descriptor.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Entry(u64);
+pub struct Entry(Pte);
 
 impl page_table_generic::PageTableEntry for Entry {
     type PteConfig = PteConfig;
@@ -40,75 +24,63 @@ impl page_table_generic::PageTableEntry for Entry {
         config: Self::PteConfig,
         is_huge: bool,
     ) -> Self {
-        let mut bits = (paddr.as_usize() as u64) & PTE_ADDR_MASK;
-        bits |= PTE_PRESENT;
-        if config.writable {
-            bits |= PTE_WRITABLE;
+        let mut flags = DescriptorFlags::PRESENT | DescriptorFlags::ACCESSED;
+        flags.set(DescriptorFlags::WRITABLE, config.writable);
+        flags.set(DescriptorFlags::USER, config.lower);
+        flags.set(DescriptorFlags::DIRTY, config.dirty);
+        flags.set(DescriptorFlags::GLOBAL, config.global);
+        flags.set(DescriptorFlags::HUGE_PAGE, is_huge);
+        if matches!(config.cache, MemoryCache::Device | MemoryCache::Uncached) {
+            flags |= DescriptorFlags::NO_CACHE | DescriptorFlags::WRITE_THROUGH;
         }
-        if config.lower {
-            bits |= PTE_USER;
-        }
-        if config.dirty {
-            bits |= PTE_DIRTY;
-        }
-        if config.global {
-            bits |= PTE_GLOBAL;
-        }
-        if is_huge {
-            bits |= PTE_HUGE;
-        }
-        match config.mem_attr {
-            MemAttributes::Device | MemAttributes::Uncached => {
-                bits |= PTE_CACHE_DISABLE | PTE_WRITE_THROUGH;
-            }
-            _ => {}
-        }
-        if !config.executable {
-            bits |= PTE_NO_EXECUTE;
-        }
-        bits |= PTE_ACCESSED;
-        Self(bits)
+        flags.set(DescriptorFlags::NO_EXECUTE, !config.executable);
+        Self(Pte::from_parts(paddr, flags))
     }
 
     fn new_table(paddr: page_table_generic::PhysAddr) -> Self {
-        Self((paddr.as_usize() as u64 & PTE_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED)
+        Self(Pte::from_parts(
+            paddr,
+            DescriptorFlags::PRESENT | DescriptorFlags::WRITABLE | DescriptorFlags::ACCESSED,
+        ))
     }
 
-    fn paddr(&self, _is_dir: bool) -> page_table_generic::PhysAddr {
-        ((self.0 & PTE_ADDR_MASK) as usize).into()
+    fn paddr(&self, is_dir: bool) -> page_table_generic::PhysAddr {
+        self.0.paddr(is_dir)
     }
 
     fn config(&self, _is_dir: bool) -> Self::PteConfig {
-        let mem_attr = if (self.0 & (PTE_CACHE_DISABLE | PTE_WRITE_THROUGH)) != 0 {
-            MemAttributes::Device
+        let flags = self.0.flags();
+        let cache = if flags.intersects(DescriptorFlags::NO_CACHE | DescriptorFlags::WRITE_THROUGH)
+        {
+            MemoryCache::Device
         } else {
-            MemAttributes::Normal
+            MemoryCache::Normal
         };
         PteConfig {
-            read: (self.0 & PTE_PRESENT) != 0,
-            writable: (self.0 & PTE_WRITABLE) != 0,
-            executable: (self.0 & PTE_NO_EXECUTE) == 0,
-            lower: (self.0 & PTE_USER) != 0,
-            dirty: (self.0 & PTE_DIRTY) != 0,
-            global: (self.0 & PTE_GLOBAL) != 0,
-            mem_attr,
+            read: flags.contains(DescriptorFlags::PRESENT),
+            writable: flags.contains(DescriptorFlags::WRITABLE),
+            executable: !flags.contains(DescriptorFlags::NO_EXECUTE),
+            lower: flags.contains(DescriptorFlags::USER),
+            dirty: flags.contains(DescriptorFlags::DIRTY),
+            global: flags.contains(DescriptorFlags::GLOBAL),
+            cache,
         }
     }
 
     fn present(&self) -> bool {
-        (self.0 & PTE_PRESENT) != 0
+        self.0.present()
     }
 
     fn huge(&self, is_dir: bool) -> bool {
-        is_dir && (self.0 & PTE_HUGE) != 0
+        self.0.huge(is_dir)
     }
 
     fn unused(&self) -> bool {
-        self.0 == 0
+        self.0.unused()
     }
 
     fn clear(&mut self) {
-        self.0 = 0;
+        self.0.clear();
     }
 }
 
@@ -123,244 +95,198 @@ impl TableMeta for Generic {
     const MAX_BLOCK_LEVEL: usize = 2;
 
     fn flush(vaddr: Option<VirtAddr>) {
-        unsafe {
-            if let Some(vaddr) = vaddr {
-                tlb::flush(vaddr.as_usize());
-            } else {
-                tlb::flush_all();
-            }
-        }
+        ax_cpu::mmu::flush_tlb(vaddr);
     }
 }
 
-pub fn enable_mmu() -> ! {
-    if let Err(err) = setup_page_table() {
+pub fn enable_mmu(memory: BootMappingMemory) -> ! {
+    if let Err(err) = setup_page_table(memory) {
         panic!("failed to setup x86_64 page table: {err:?}");
     }
 
-    let v_sp = crate::smp::primary_stack_top_virtual(crate::smp::early_current_cpu_idx())
+    let v_sp = crate::smp::primary_stack_top_virtual()
         .expect("primary reserved stack must be addressable before final per-CPU initialization");
     let v_entry = __kimage_va(super::entry::mmu_entry as *const () as usize) as usize;
-    println!("x86_64 switching CR3 and resetting relocations before high-half jump");
 
     super::relocate::reset();
 
-    unsafe {
-        asm!(
-            "mov rsp, {sp}",
-            "jmp {entry}",
-            sp = in(reg) v_sp,
-            entry = in(reg) v_entry,
-            options(noreturn)
-        );
-    }
+    // SAFETY: the final high-half mapping and reserved primary stack are live.
+    unsafe { ax_cpu::boot::jump_to(v_entry, v_sp) }
 }
 
-fn setup_page_table() -> anyhow::Result<()> {
-    let mut table = crate::mem::mmu::new_boot_table();
+fn for_each_boot_alias<E: From<NoMapError>>(
+    excluded: &crate::mem::NoMapRegions,
+    range: core::ops::Range<usize>,
+    mut visit: impl FnMut(usize, usize, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    for fragment in excluded.subtract(range)? {
+        let start = fragment.start;
+        visit(start, start, fragment.len())?;
+        let alias = start
+            .checked_add(PHYS_VIRT_OFFSET)
+            .ok_or(NoMapError::InvalidRange)?;
+        visit(alias, start, fragment.len())?;
+    }
+    Ok(())
+}
 
-    for region in crate::mem::memory_map() {
-        let size = region.size_in_bytes.align_up(page_size());
+pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
+    map: BootMapView<'_>,
+    inputs: &crate::mem::mmu::MappingInputs<'_>,
+    mut visit: impl FnMut(crate::mem::mmu::MappingPurpose, MapConfig<PteConfig>) -> Result<(), E>,
+) -> Result<(), E> {
+    use crate::mem::mmu::MappingPurpose;
+    let excluded = inputs.excluded;
+    let kernel = inputs.kernel.clone();
+    let percpu = inputs.percpu.clone();
+    let mut request = |name, vaddr, paddr, size, pte, allow_huge| {
+        visit(
+            MappingPurpose::Memory(name),
+            MapConfig {
+                vaddr: VirtAddr::from_usize(vaddr),
+                paddr: page_table_generic::PhysAddr::from_usize(paddr),
+                size,
+                pte,
+                allow_huge,
+                flush: false,
+            },
+        )
+    };
+    for region in map.iter() {
+        let size = region
+            .size_in_bytes
+            .checked_next_multiple_of(page_size())
+            .ok_or(NoMapError::InvalidRange)?;
         if size == 0 {
             continue;
         }
-        let name = match region.memory_type {
-            crate::mem::MemoryType::Free => "Free",
-            crate::mem::MemoryType::Ram => "Ram",
-            crate::mem::MemoryType::Reserved => "Reserved",
-            crate::mem::MemoryType::Mmio => "Mmio",
-            crate::mem::MemoryType::KImage => "KImage",
-            crate::mem::MemoryType::PerCpuData => "PerCpu",
-        };
-
-        let pte = PteConfig {
+        let name = region.memory_type;
+        if region.mapping == crate::mem::MemoryMapping::NoMap {
+            continue;
+        }
+        let mut pte = PteConfig {
             read: true,
-            writable: true,
-            executable: region.memory_type != crate::mem::MemoryType::Mmio,
             global: true,
-            mem_attr: match region.memory_type {
-                crate::mem::MemoryType::Mmio => MemAttributes::Device,
-                _ => MemAttributes::Normal,
-            },
             ..Default::default()
         };
+        crate::mem::mmu::apply_mapping_policy(&mut pte, region.mapping)?;
 
-        print_mapping(name, region.physical_start, region.physical_start, size);
-
-        table.map(&MapConfig {
-            vaddr: region.physical_start.into(),
-            paddr: region.physical_start.into(),
-            size,
-            pte,
-            allow_huge: true,
-            flush: false,
-        })?;
-
-        let direct_vaddr = region.physical_start.wrapping_add(PHYS_VIRT_OFFSET);
-        print_mapping(name, direct_vaddr, region.physical_start, size);
-        table.map(&MapConfig {
-            vaddr: direct_vaddr.into(),
-            paddr: region.physical_start.into(),
-            size,
-            pte,
-            allow_huge: true,
-            flush: false,
-        })?;
+        let end = region
+            .physical_start
+            .checked_add(size)
+            .ok_or(crate::mem::NoMapError::InvalidRange)?;
+        for_each_boot_alias(
+            excluded,
+            region.physical_start..end,
+            |vaddr, paddr, size| request(name, vaddr, paddr, size, pte, true),
+        )?;
     }
 
-    let lapic_base = (unsafe { rdmsr(x86::msr::IA32_APIC_BASE) } as usize) & !(page_size() - 1);
-    let lapic_mapped = crate::mem::memory_map().iter().any(|region| {
-        let start = region.physical_start;
-        let end = start.saturating_add(region.size_in_bytes);
-        (start..end).contains(&lapic_base)
-    });
-    if !lapic_mapped {
-        let lapic_vaddr = lapic_base.wrapping_add(PHYS_VIRT_OFFSET);
-        print_mapping("LAPIC", lapic_base, lapic_base, page_size());
-        table.map(&MapConfig {
-            vaddr: lapic_base.into(),
-            paddr: lapic_base.into(),
-            size: page_size(),
-            pte: PteConfig {
-                read: true,
-                writable: true,
-                executable: false,
-                global: true,
-                mem_attr: MemAttributes::Device,
-                ..Default::default()
-            },
-            allow_huge: false,
-            flush: false,
-        })?;
+    let pte = PteConfig {
+        read: true,
+        writable: true,
+        executable: true,
+        global: true,
+        cache: MemoryCache::Normal,
+        ..Default::default()
+    };
+    request(
+        crate::mem::MemoryType::KImage,
+        inputs.kernel_va,
+        kernel.start,
+        kernel.len(),
+        pte,
+        true,
+    )?;
+    request(
+        crate::mem::MemoryType::PerCpuData,
+        cpu_area_phys_to_virt(percpu.start) as usize,
+        percpu.start,
+        percpu.len(),
+        pte,
+        true,
+    )
+}
 
-        print_mapping("LAPIC", lapic_vaddr, lapic_base, page_size());
-        table.map(&MapConfig {
-            vaddr: lapic_vaddr.into(),
-            paddr: lapic_base.into(),
-            size: page_size(),
-            pte: PteConfig {
-                read: true,
-                writable: true,
-                executable: false,
-                global: true,
-                mem_attr: MemAttributes::Device,
-                ..Default::default()
+pub(crate) fn lapic_address() -> usize {
+    // SAFETY: the boot CPU is in CPL0 and owns the APIC configuration.
+    (unsafe { rdmsr(x86::msr::IA32_APIC_BASE) } as usize) & !(page_size() - 1)
+}
+
+pub(crate) const LOW_RAM: core::ops::Range<usize> = 0..0x20_0000;
+
+pub(crate) fn reserve_fixed_resources(
+    map: &mut crate::mem::MemoryMap,
+    excluded: &NoMapRegions,
+    lapic: usize,
+    cpu_count: usize,
+) -> Result<(), NoMapError> {
+    use crate::mem::{MemoryCache, MemoryMapping, MemoryType, reserve_platform_region};
+
+    let page = crate::consts::PAGE_SIZE;
+    if cpu_count > 1 {
+        // Claim the SIPI page before the low-memory policy hides which RAM
+        // was free. A pre-existing reservation belongs to another owner.
+        let start = super::power::AP_TRAMPOLINE_PADDR;
+        let range = start..start + page;
+        excluded.ensure_mappable(range.clone())?;
+        if !map.iter().any(|entry| {
+            entry.memory_type == MemoryType::Free
+                && entry.physical_start <= start
+                && range.end <= entry.range().end
+                && matches!(
+                    entry.mapping,
+                    MemoryMapping::Mapped {
+                        cache: MemoryCache::Normal,
+                        writable: true,
+                        ..
+                    }
+                )
+        }) {
+            return Err(NoMapError::ReservationConflict);
+        }
+        // The BSP writes through the direct map and the AP executes the
+        // identity alias after enabling paging. Free RAM starts out NX.
+        reserve_platform_region(
+            map,
+            MemoryDescriptor {
+                mapping: super::power::AP_TRAMPOLINE_MAPPING,
+                ..MemoryDescriptor::new_with_range(range, MemoryType::BootData)
             },
-            allow_huge: false,
-            flush: false,
-        })?;
+        )?;
     }
-
-    let ap_trampoline = super::power::AP_TRAMPOLINE_PADDR;
-    let ap_trampoline_mapped = crate::mem::memory_map().iter().any(|region| {
-        let start = region.physical_start;
-        let end = start.saturating_add(region.size_in_bytes);
-        (start..end).contains(&ap_trampoline)
-    });
-    if !ap_trampoline_mapped {
-        print_mapping("APTrampoline", ap_trampoline, ap_trampoline, page_size());
-        table.map(&MapConfig {
-            vaddr: ap_trampoline.into(),
-            paddr: ap_trampoline.into(),
-            size: page_size(),
-            pte: PteConfig {
-                read: true,
-                writable: true,
-                executable: true,
-                global: true,
-                mem_attr: MemAttributes::Normal,
-                ..Default::default()
-            },
-            allow_huge: false,
-            flush: false,
-        })?;
+    reserve_platform_region(
+        map,
+        MemoryDescriptor::new_with_range(LOW_RAM, MemoryType::Reserved),
+    )?;
+    // IOAPIC and HPET use their PC windows. The local APIC comes from
+    // IA32_APIC_BASE and can be relocated by firmware.
+    for start in [0xfec0_0000, 0xfed0_0000, lapic] {
+        let end = start.checked_add(page).ok_or(NoMapError::InvalidRange)?;
+        excluded.ensure_mappable(start..end)?;
+        reserve_platform_region(
+            map,
+            MemoryDescriptor::new_with_range(start..end, MemoryType::Mmio),
+        )?;
     }
+    Ok(())
+}
 
-    let kimage = crate::mem::kimage_range();
-    let kimage_size = kimage.len().align_up(2 * 1024 * 1024);
-    let kimage_vaddr = __kimage_va(kimage.start);
-    print_mapping("KImage", kimage_vaddr as _, kimage.start, kimage_size);
-    table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(kimage_vaddr as usize),
-        paddr: kimage.start.into(),
-        size: kimage_size,
-        pte: PteConfig {
-            read: true,
-            writable: true,
-            executable: true,
-            global: true,
-            mem_attr: MemAttributes::Normal,
-            ..Default::default()
-        },
-        allow_huge: true,
-        flush: false,
-    })?;
-
-    let cpu_area_region = crate::smp::cpu_area_region();
-    print_mapping(
-        "PerCpu",
-        cpu_area_phys_to_virt(cpu_area_region.start) as _,
-        cpu_area_region.start,
-        cpu_area_region.len(),
-    );
-    table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(cpu_area_phys_to_virt(cpu_area_region.start) as usize),
-        paddr: cpu_area_region.start.into(),
-        size: cpu_area_region.len(),
-        pte: PteConfig {
-            read: true,
-            writable: true,
-            executable: true,
-            global: true,
-            mem_attr: MemAttributes::PerCpu,
-            ..Default::default()
-        },
-        allow_huge: true,
-        flush: false,
-    })?;
-
+fn setup_page_table(memory: BootMappingMemory) -> anyhow::Result<()> {
+    let table = memory.mappings.build()?;
     let root = table.root_paddr();
     crate::mem::mmu::set_boot_table(table);
     // The boot page tables contain NX leaf mappings. Enable NXE before
     // loading them, otherwise x86_64 treats the NX bit as reserved.
-    enable_no_execute();
+    // SAFETY: early CPL0 boot owns NX-capable page tables.
+    unsafe { ax_cpu::boot::enable_execute_disable() };
+    println!("x86_64 switching CR3 and resetting relocations before high-half jump");
+    // SAFETY: the boot CPU owns the console and local IRQs are masked.
+    unsafe { crate::entry::begin_mmu_switch(Ok(())) };
     super::trap::set_cr3(root);
-    enable_page_features();
+    // SAFETY: the new boot tables are installed before tasks or IRQs exist.
+    unsafe { ax_cpu::boot::configure_paging() };
     Ok(())
-}
-
-fn enable_no_execute() {
-    unsafe {
-        let efer = rdmsr(IA32_EFER) | IA32_EFER_NXE;
-        wrmsr(IA32_EFER, efer);
-    }
-}
-
-/// Verifies the control-register contract installed by the current CPU's boot
-/// path before per-CPU facilities or the kernel runtime can use it.
-pub(crate) fn assert_kernel_cr0_state() {
-    // SAFETY: someboot invokes this in ring 0 while initializing the current
-    // CPU, before enabling interrupts or scheduling tasks on it.
-    let current = unsafe { controlregs::cr0() };
-    assert_eq!(
-        current.bits(),
-        super::KERNEL_CR0_STATE,
-        "invalid x86_64 kernel CR0 state on this CPU"
-    );
-}
-
-fn enable_page_features() {
-    // Install a complete known state instead of inheriting firmware/reset
-    // bits. In particular, WP makes supervisor user-copy honor read-only COW
-    // PTEs, while clearing CD/NW keeps caches enabled on the BSP and APs.
-    unsafe {
-        let cr0 = Cr0::from_bits_truncate(super::KERNEL_CR0_STATE);
-        controlregs::cr0_write(cr0);
-
-        let cr4 = controlregs::cr4() | Cr4::CR4_ENABLE_GLOBAL_PAGES;
-        controlregs::cr4_write(cr4);
-    }
-    assert_kernel_cr0_state();
 }
 
 pub fn current_table() -> PageTableInfo {
@@ -384,5 +310,135 @@ pub fn virt_to_phys(vaddr: *const u8) -> usize {
         vaddr - PHYS_VIRT_OFFSET
     } else {
         vaddr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_resources_precede_arena_selection_and_preserve_exclusions() {
+        use crate::mem::{MemoryMap, MemoryMapping, MemoryType, ram};
+        let mut map = MemoryMap::new();
+        let mut excluded = NoMapRegions::default();
+        excluded.insert(0x10_0000..0x11_0000).unwrap();
+        for (range, kind) in [
+            (0x1000..0x10_0000, MemoryType::Free),
+            (0x11_0000..0x12_0000, MemoryType::BootReclaimable),
+            (0x12_0000..0x40_0000, MemoryType::Free),
+        ] {
+            map.push(MemoryDescriptor::new_with_range(range, kind))
+                .unwrap();
+        }
+        excluded.apply(&mut map).unwrap();
+        let lapic = 0xfee1_0000;
+        let original = map.clone();
+        let ap = super::super::power::AP_TRAMPOLINE_PADDR;
+        let mut owned = original.clone();
+        crate::mem::insert_memory_descriptor(
+            &mut owned,
+            MemoryDescriptor::new_with_range(ap..ap + 4096, MemoryType::Reserved),
+        )
+        .unwrap();
+        assert_eq!(
+            reserve_fixed_resources(&mut owned, &excluded, lapic, 2),
+            Err(NoMapError::ReservationConflict)
+        );
+        reserve_fixed_resources(&mut owned, &excluded, lapic, 1).unwrap();
+        let mut readonly = original.clone();
+        readonly[0].mapping = MemoryMapping::Mapped {
+            cache: crate::mem::MemoryCache::Normal,
+            writable: false,
+            executable: true,
+        };
+        assert_eq!(
+            reserve_fixed_resources(&mut readonly, &excluded, lapic, 2),
+            Err(NoMapError::ReservationConflict)
+        );
+        reserve_fixed_resources(&mut map, &excluded, lapic, 2).unwrap();
+        map.sort_unstable_by_key(|region| region.physical_start);
+        let arena = ram::select_boot_allocations(
+            &map,
+            &excluded,
+            None,
+            crate::smp::BootCpuLayout::test_layout(4096),
+            Ok,
+        )
+        .unwrap();
+        assert_eq!(arena.percpu.start, 0x20_0000);
+        let at = |addr| {
+            map.iter()
+                .find(|region| region.range().contains(&addr))
+                .unwrap()
+        };
+        assert_eq!(at(ap).memory_type, MemoryType::BootData);
+        assert_eq!(
+            at(ap).mapping,
+            MemoryMapping::Mapped {
+                cache: crate::mem::MemoryCache::Normal,
+                writable: true,
+                executable: true,
+            }
+        );
+        assert_eq!(at(0x10_0000).mapping, MemoryMapping::NoMap);
+        assert_eq!(at(0x11_0000).memory_type, MemoryType::BootReclaimable);
+        assert_eq!(at(lapic).memory_type, MemoryType::Mmio);
+        assert!(map.iter().all(|region| region.physical_start != 0));
+        let mut map = original;
+        excluded.insert(lapic..lapic + 4096).unwrap();
+        assert!(matches!(
+            reserve_fixed_resources(&mut map, &excluded, lapic, 2),
+            Err(NoMapError::MappingConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn ap_trampoline_requires_only_the_root_below_4g() {
+        use crate::{mem::ram, smp::BootCpuLayout};
+
+        const PAGE: usize = crate::consts::PAGE_SIZE;
+        const LIMIT: usize = 1 << 32;
+        let select = |start, count| {
+            let bank = MemoryDescriptor::new_with_range(
+                start..LIMIT + 8 * PAGE,
+                crate::mem::MemoryType::Free,
+            );
+            let mut cpus = BootCpuLayout::test_layout(count * PAGE);
+            cpus.count = count;
+            ram::select_boot_allocations([&bank], &NoMapRegions::default(), None, cpus, Ok)
+                .map(|plan| plan.tables)
+        };
+        // The CPU areas fit below 4 GiB, but the first table frame does not.
+        assert_eq!(select(LIMIT - 2 * PAGE, 2), Err(NoMapError::Capacity));
+        let tables = select(LIMIT - 3 * PAGE, 2).unwrap();
+        assert_eq!(tables.start, LIMIT - PAGE);
+        assert!(tables.end > LIMIT);
+        assert_eq!(select(LIMIT - PAGE, 1).unwrap().start, LIMIT);
+    }
+
+    #[test]
+    fn reserved_hole_is_absent_from_both_boot_aliases() {
+        let mut excluded = crate::mem::NoMapRegions::default();
+        excluded.insert(0x2000..0x3000).unwrap();
+        let mut mappings = alloc::vec::Vec::new();
+        for_each_boot_alias(
+            &excluded,
+            0x1000..0x5000,
+            |vaddr, paddr, size| -> Result<(), NoMapError> {
+                mappings.push((vaddr, paddr, size));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mappings.as_slice(),
+            &[
+                (0x1000, 0x1000, 0x1000),
+                (PHYS_VIRT_OFFSET + 0x1000, 0x1000, 0x1000),
+                (0x3000, 0x3000, 0x2000),
+                (PHYS_VIRT_OFFSET + 0x3000, 0x3000, 0x2000),
+            ]
+        );
     }
 }

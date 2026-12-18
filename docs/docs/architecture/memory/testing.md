@@ -23,7 +23,7 @@ sidebar_label: "测试"
 | fixed capacity exhausted | 返回 `RangeError::Capacity`；注意 merge_add 原地修改，此前拆分不回滚，启动路径应立即 panic |
 | range/alignment overflow | 返回 typed error，无 wrapping range |
 | 多 memory nodes/regions | 每个合法 bank 都进入最终 Free 列表 |
-| early bump 交接 | `memory_map_setup()` 把 used prefix 变 Reserved；`memories()` 超过 128 ranges 时 `.ok()` 静默截断应被测试暴露 |
+| early bump 交接 | 检查 `BootAllocations::validate()` 在接管前拒绝容量不足的清单，建表后仅将已用页登记为 `BootData`，尾部仍为 `Free` |
 | 多段 RAM 与首个大段 | early arena 是排序后第一个大于 8 MiB 的 Free 段（与架构、地址高低无关）；无候选时启动失败 |
 | 12 GiB 固件保留区 | 启动内存图只增加一个区间描述符，不按 4 KiB 展开 |
 | RAM、MMIO 与地址空洞分类 | 只有 Free RAM 进入 Buddy；设备区使用设备属性；不可访问区不误作普通 RAM |
@@ -124,7 +124,7 @@ DMA host test 使用 tracking `DmaOp` 记录 allocation、free、map、unmap和 
 | accelerator import | operation结束前 owner live，driver不释放 |
 | reset/timeout | quiesce 后 complete；无法证明时 quarantine/leak |
 
-`qemu-rga/system/rga-lifecycle` 和 dma-buf 最后引用释放用例应作为设备路径回归；物理板还要验证 JPEG/NPU/TPU 使用同一 Dma32 ownership模型。
+`qemu/system/rga-lifecycle` 和 dma-buf 最后引用释放用例应作为设备路径回归；物理板还要验证 JPEG/NPU/TPU 使用同一 Dma32 ownership模型。
 
 ### 3.3 MMIO 映射与寄存器访问
 

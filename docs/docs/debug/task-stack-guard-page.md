@@ -9,11 +9,11 @@ sidebar_label: "Task Stack Guard Page"
 
 ## 1. 分配与释放
 
-`components/ax-task` 只持有 opaque `StackHandle`，不参与 VMA 或物理页分配。`axruntime/src/task/resources.rs` 的 `RuntimeStack` 持有 heap 或 virtual backing，线程 resource reaper 负责在上下文停止使用后消费 handle。
+`components/ax-task` 只持有 opaque `StackHandle`，不参与 VMA 或物理页分配。`axruntime/src/thread/resources.rs` 的 `RuntimeStack` 持有 heap 或 virtual backing，线程 resource reaper 负责在上下文停止使用后消费 handle。
 
 ### 1.1 虚拟栈布局
 
-启用 `stack-guard-page` 时，`allocate_virtual_stack()` 预留 guard 和 usable 范围。启用 `vmap-task-stack` 也会使用虚拟 backing，但是否包含 guard 由 `StackRequest::guard_size` 决定。两者都关闭时使用原有 heap 路径。
+启用 `paging` 时，运行时 `thread::builder()` 将默认 guard 大小设为一页，`allocate_runtime_stack()` 按请求选择 backing，`allocate_virtual_stack()` 预留 guard 和 usable 范围。`vmap-task-stack` 仍是显式虚拟 backing 能力，但不再控制默认保护页；未请求 guard 且未启用该能力时使用 heap 路径。
 
 ```mermaid
 flowchart LR
@@ -46,7 +46,7 @@ token 的普通 `Drop` 只发布退休状态。显式 `release()` 或 `retry_ker
 
 ## 2. 保护范围与诊断
 
-诊断属于 runtime stack owner，调用方不需要查找第二个全局栈登记表。`diagnose_current_stack_guard_page_fault()` 从当前线程的 `RuntimeStack` 读取 reservation 和 usable 边界。
+诊断属于 runtime stack owner，调用方不需要查找第二个全局栈登记表。`diagnose_current_stack_guard_page_fault()` 屏蔽本地 IRQ 后从当前线程的 `RuntimeStack` 复制 reservation 和 usable 边界，返回拥有地址值的 `Option<StackGuardPageFault>`，恢复原 IRQ 状态后由调用方格式化。
 
 ### 2.1 覆盖边界
 
@@ -54,7 +54,7 @@ token 的普通 `Drop` 只发布退休状态。显式 `release()` 或 `retry_ker
 
 | 栈类型 | 保护页 |
 | --- | --- |
-| runtime 分配的动态栈 | 启用 guard 配置时覆盖 |
+| runtime 分配的动态栈 | 启用 `paging` 时覆盖 |
 | someboot 的 boot/main/secondary 栈 | 不覆盖 |
 | 独立 IRQ、overflow 或 double-fault 栈 | 需要独立生命周期设计 |
 | Starry 用户栈 | 由用户 VMA 权限与缺页策略管理 |
@@ -63,7 +63,7 @@ canary 继续检查没有触及 guard 的栈内破坏。guard 不替代 canary�
 
 ### 2.2 故障输出
 
-ArceOS 和 Starry fault handler 先检查当前任务 guard；命中后输出以下字段，再进入原有 fatal fault 路径。
+ArceOS 和 Starry fault handler 先检查当前任务 guard；命中后以该诊断触发 panic，使以下字段与致命错误进入同一条紧急记录。独立的 panic 前输出可能因 UART gate 忙而返回 0，不能把唯一的栈范围诊断放在该输出中。
 
 ```text
 task stack guard page hit: fault_addr=0x..., stack=[0x.....0x...), guard=[0x.....0x...)
@@ -73,7 +73,7 @@ task stack guard page hit: fault_addr=0x..., stack=[0x.....0x...), guard=[0x....
 
 ## 3. 验证入口
 
-正式 `task-stack-guard-page` 用例属于 ArceOS Rust QEMU 套件。它先迁移任务，再主动触发保护页 fault；运行器只接受用例开始标记之后包含完整地址字段的 guard 诊断。
+正式 `task-stack-guard-page` 用例属于 ArceOS Rust QEMU 套件。多核配置先在非串口所有者核创建任务栈，再把被测线程迁移到串口所有者核；调用 `ax_console_flush()` 排空之前的说明输出后，屏蔽本地 IRQ 并触发同步保护页 fault。这样保留跨核栈创建与迁移覆盖，同时排除测例自身的普通 UART 事务与有界紧急接管竞争。运行器只接受用例开始标记之后包含完整地址字段的 guard 诊断。
 
 ### 3.1 专项回归
 
@@ -83,14 +83,14 @@ task stack guard page hit: fault_addr=0x..., stack=[0x.....0x...), guard=[0x....
 cargo xtask arceos test qemu --arch x86_64 --test-group rust --test-case task-stack-guard-page
 ```
 
-运行器规则位于 `scripts/axbuild/src/arceos/test/rust_qemu.rs`。正则使用 ASCII 单词边界，与实际匹配器的 DFA 能力一致。
+运行器规则位于 `scripts/axbuild/src/test/normal/arceos/rust_suite/profile.rs`。正则使用 ASCII 单词边界，与实际匹配器的 DFA 能力一致。
 
 ### 3.2 系统配置
 
-Starry 必须启用自己的 feature，才能同时打开内核 fault 诊断与底层 runtime 的 guard 分配。
+Starry 的 `paging` 由 `starryos`、`starry-kernel` 和 axbuild 构建入口统一传递；不再设置单独的栈保护 feature。默认 Starry 构建已经包含 guard 分配、fault 诊断和编译器栈保护。
 
 ```bash
-FEATURES=starry-kernel/stack-guard-page cargo xtask starry test qemu --arch x86_64 -c qemu/system
+cargo xtask starry test qemu --arch x86_64 -c qemu/system
 ```
 
 普通系统套件与专项 fatal-fault 用例证明不同边界：前者检查启用配置后的系统行为，后者检查 guard 命中和诊断传播。四架构的验证结果应分别记录，不能由单架构通过推断全部可用。

@@ -6,22 +6,55 @@ use crate::resources::pool::{RangeOwner, ranges_overlap};
 
 pub(super) fn find_u64_range(
     pools: &[Range<u64>],
+    owner_pools: &[Range<u64>],
     occupied: &[RangeOwner<u64>],
+    owner_exclusions: &[Range<u64>],
     size: u64,
     alignment: u64,
 ) -> Option<u64> {
-    for pool in pools {
+    let mut pool_index = 0;
+    let mut owner_pool_index = 0;
+    loop {
+        let pool = match (pools.get(pool_index), owner_pools.get(owner_pool_index)) {
+            (Some(default), Some(owner)) if default.start <= owner.start => {
+                pool_index += 1;
+                default
+            }
+            (Some(_), Some(owner)) => {
+                owner_pool_index += 1;
+                owner
+            }
+            (Some(default), None) => {
+                pool_index += 1;
+                default
+            }
+            (None, Some(owner)) => {
+                owner_pool_index += 1;
+                owner
+            }
+            (None, None) => return None,
+        };
         let mut candidate = align_up(pool.start, alignment)?;
         while candidate.checked_add(size)? <= pool.end {
             let end = candidate + size;
-            let conflict = first_conflict(occupied, candidate, end);
-            match conflict {
-                Some(owner) => candidate = align_up(owner.range.end, alignment)?,
+            let occupied_end =
+                first_conflict(occupied, candidate, end).map(|owner| owner.range.end);
+            let excluded_end = owner_exclusions
+                .iter()
+                .filter(|range| ranges_overlap(candidate, end, range.start, range.end))
+                .map(|range| range.end)
+                .max();
+            let next = match (occupied_end, excluded_end) {
+                (Some(occupied), Some(excluded)) => Some(occupied.max(excluded)),
+                (Some(end), None) | (None, Some(end)) => Some(end),
+                (None, None) => None,
+            };
+            match next {
+                Some(next) => candidate = align_up(next, alignment)?,
                 None => return Some(candidate),
             }
         }
     }
-    None
 }
 
 pub(super) fn find_u16_range(

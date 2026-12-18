@@ -24,12 +24,12 @@ use core::{num::NonZeroUsize, ptr::NonNull};
 use dma_api::{
     CoherentArray, CompletedDma, CpuDmaBuffer, DeviceDma, DmaDirection, InFlightDma, PreparedDma,
 };
-use sdmmc_protocol::{
+use sdmmc_host::legacy::{
+    Command, DataDirection,
     block::{
         BlockProgress, BlockRequestId, BlockTransferDirection, BlockTransferMode,
         BlockTransferState, CommandProgress as CommandPoll, DataCommandProgress,
     },
-    cmd::{Command, DataDirection},
     error::{Error, ErrorContext, Phase},
     response::Response,
 };
@@ -137,12 +137,17 @@ const ADMA2_MAX_PER_DESC: usize = 65_528; // 64 KiB - 8B, multiple of 8
 /// the generic SDHCI ADMA2 contract. Keeping the terminator outside the data
 /// budget preserves the advertised transfer limit.
 const ADMA2_DATA_DESC_COUNT: usize = 16;
+/// Total descriptors in one table: 16 data descriptors plus a NOP terminator.
 pub const ADMA2_DESC_COUNT: usize = ADMA2_DATA_DESC_COUNT + 1;
+/// Required alignment in bytes for the ADMA2 descriptor table.
 pub const ADMA2_DESC_ALIGN: usize = 64;
 const BLOCK_SIZE: usize = 512;
+/// Maximum payload size in bytes guaranteed by one ADMA2 descriptor table.
 pub const ADMA2_MAX_TRANSFER_SIZE: usize =
     (ADMA2_DATA_DESC_COUNT * ADMA2_MAX_PER_DESC / BLOCK_SIZE) * BLOCK_SIZE;
+/// Maximum number of 512-byte blocks in one ADMA2 request.
 pub const ADMA2_MAX_BLOCKS: u32 = (ADMA2_MAX_TRANSFER_SIZE / BLOCK_SIZE) as u32;
+/// ADMA address boundary in bytes for DesignWare MSHC integrations.
 pub const DWC_MSHC_ADMA_BOUNDARY: usize = 128 * 1024 * 1024;
 
 pub(crate) type RequestId = BlockRequestId;
@@ -511,7 +516,12 @@ fn command_needs_stop(cmd: &Command, block_count: u32) -> bool {
 
 pub(crate) fn map_dma_error(err: dma_api::DmaError) -> Error {
     match err {
-        dma_api::DmaError::NoMemory | dma_api::DmaError::CoherentReleaseFailed => {
+        dma_api::DmaError::NoMemory
+        | dma_api::DmaError::NoIova
+        | dma_api::DmaError::MappingFailed
+        | dma_api::DmaError::UnmapFailed
+        | dma_api::DmaError::DomainMismatch { .. }
+        | dma_api::DmaError::CoherentReleaseFailed => {
             Error::BusError(ErrorContext::new(Phase::DataRead))
         }
         dma_api::DmaError::LayoutError(_)

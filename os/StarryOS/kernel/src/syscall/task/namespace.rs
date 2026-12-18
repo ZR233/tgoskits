@@ -1,17 +1,17 @@
 use alloc::sync::Arc;
 use core::ops::DerefMut;
 
-use ax_fs_ng::{FS_CONTEXT, FsContext};
+use ax_fs_ng::{FS_CONTEXT, FsContextScope, exclusive_fs_context};
 use linux_raw_sys::general::{
     CLONE_FILES, CLONE_FS, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
-    CLONE_NEWUSER, CLONE_NEWUTS,
+    CLONE_NEWUSER, CLONE_NEWUTS, O_PATH,
 };
 
 use crate::{
     StarryError,
     file::{FD_TABLE, FileTable, NsFd, PidFd, get_file_like},
     namespace::NsProxy,
-    sync::{FsMutex, RwLock},
+    sync::RawSpinRwLock,
     task::{ProcessNamespaceUpdate, Thread},
 };
 
@@ -27,11 +27,32 @@ const SUPPORTED_NS_FLAGS: u32 = UNSHARE_NAMESPACE_FLAGS | CLONE_FS | CLONE_FILES
 
 const SUPPORTED_SETNS_FLAGS: u32 = SUPPORTED_NS_FLAGS & !CLONE_FILES;
 
-type SharedFileTable = Arc<RwLock<FileTable>>;
+/// Capabilities are not scoped to user namespaces yet, so only CAP_SYS_ADMIN
+/// held in the initial user namespace may join a namespace.
+fn may_join(thread: &Thread) -> bool {
+    thread.cred().has_cap_sys_admin() && thread.proc_data.namespace_snapshot().in_initial_user_ns()
+}
+
+fn join_mount_namespace(
+    thread: &Thread,
+    namespace: Arc<axfs_ng_vfs::MountNamespace>,
+) -> crate::StarryResult<()> {
+    if !thread.cred().has_cap_sys_chroot() {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    exclusive_fs_context()?
+        .lock()
+        .set_mount_namespace(namespace)?;
+    thread.proc_data.set_root_path("/".into());
+    thread.proc_data.set_cwd_path("/".into());
+    Ok(())
+}
+
+type SharedFileTable = Arc<RawSpinRwLock<FileTable>>;
 
 struct PreparedUnshare {
     file_table: Option<SharedFileTable>,
-    fs_context: Option<Arc<FsMutex<FsContext>>>,
+    fs_context: Option<FsContextScope>,
     nsproxy: Option<NsProxy>,
 }
 
@@ -41,8 +62,11 @@ impl PreparedUnshare {
         thread: &Thread,
         namespace_update: Option<&ProcessNamespaceUpdate<'_>>,
     ) -> crate::StarryResult<Self> {
-        let file_table = (flags & CLONE_FILES != 0)
-            .then(|| Arc::new(RwLock::new(crate::file::current_fd_table().read().clone())));
+        let file_table = (flags & CLONE_FILES != 0).then(|| {
+            Arc::new(RawSpinRwLock::new(
+                crate::file::current_fd_table().read().clone(),
+            ))
+        });
 
         let mut nsproxy = namespace_update
             .map(ProcessNamespaceUpdate::snapshot)
@@ -61,7 +85,7 @@ impl PreparedUnshare {
                 nsproxy.unshare_ipc();
             }
             if flags & CLONE_NEWUSER != 0 {
-                nsproxy.unshare_user();
+                nsproxy.unshare_user(thread.cred().euid)?;
             }
             if flags & CLONE_NEWCGROUP != 0 {
                 nsproxy.unshare_cgroup(thread.proc_data.cgroup_node());
@@ -73,11 +97,8 @@ impl PreparedUnshare {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if want_mount_namespace {
                 fs_context.unshare_mount_namespace()?;
-                if let Some(nsproxy) = &mut nsproxy {
-                    nsproxy.unshare_mnt();
-                }
             }
-            Some(fs_context.into_shared())
+            Some(FsContextScope::new(fs_context))
         } else {
             None
         };
@@ -151,33 +172,36 @@ pub fn sys_unshare(current: &crate::task::UserTaskRef, flags: usize) -> crate::S
 ///
 /// # Errors
 ///
-/// * `EBADF` — `fd` is not a valid file descriptor or not a namespace fd
-/// * `EINVAL` — `nstype` does not match the namespace type, or multi-threaded
-///   process attempts to change PID namespace
+/// * `EBADF` — `fd` is not a valid file descriptor
+/// * `EINVAL` — `fd` refers to neither a namespace nor a process, `nstype` does
+///   not match the namespace type, or a multi-threaded process attempts to change PID namespace
 /// * `EPERM` — insufficient privileges (e.g. user namespace restrictions)
 pub fn sys_setns(
     current: &crate::task::UserTaskRef,
     fd: u32,
     nstype: u32,
 ) -> crate::StarryResult<isize> {
+    // Linux fdget() excludes path-only handles before checking the namespace
+    // type. Inspect the same open description that will be used below.
+    let file_like = get_file_like(fd as i32)?;
+    if file_like.open_flags() & O_PATH != 0 {
+        return Err(StarryError::BadFileDescriptor);
+    }
     if nstype != 0 && nstype & !SUPPORTED_SETNS_FLAGS != 0 {
         warn!("sys_setns: unsupported nstype {:#x}", nstype);
         return Err(StarryError::InvalidInput);
     }
 
-    let file_like = get_file_like(fd as i32)?;
-
-    // ── 方式一: NsFd (from /proc/<pid>/ns/<type>) ────────────────────
+    // Namespace descriptors and pidfds have distinct flag rules.
     if let Some(nsfd) = file_like.downcast_ref::<NsFd>() {
         return setns_via_nsfd(current, nsfd, nstype);
     }
 
-    // ── 方式二: PidFd (from pidfd_open) ─────────────────────────────
     if let Some(pidfd) = file_like.downcast_ref::<PidFd>() {
         return setns_via_pidfd(current, pidfd, nstype);
     }
 
-    Err(StarryError::BadFileDescriptor)
+    Err(StarryError::InvalidInput)
 }
 
 /// setns via an NsFd (from `/proc/<pid>/ns/<type>`).
@@ -202,7 +226,7 @@ fn setns_via_nsfd(
     let curr = current;
     let thread = curr.as_thread();
     let proc_data = &thread.proc_data;
-    if fd_type == CLONE_NEWCGROUP && !thread.cred().has_cap_sys_admin() {
+    if !may_join(thread) {
         return Err(StarryError::OperationNotPermitted);
     }
 
@@ -236,11 +260,9 @@ fn setns_via_nsfd(
     match nsfd {
         NsFd::Uts(ns) => nsproxy.set_ns_uts(ns.clone()),
         NsFd::Ipc(ns) => nsproxy.set_ns_ipc(ns.clone()),
-        NsFd::Mnt { ns, fs_ns } => {
-            ax_fs_ng::vfs::current_fs_context()
-                .lock()
-                .set_mount_namespace(fs_ns.clone())?;
-            nsproxy.set_ns_mnt(ns.clone());
+        NsFd::Mnt(ns) => {
+            join_mount_namespace(thread, ns.clone())?;
+            return Ok(0);
         }
         NsFd::Pid(ns) => nsproxy.set_ns_pid(ns.clone()),
         NsFd::Net(ns) => nsproxy.set_ns_net(ns.clone()),
@@ -283,7 +305,7 @@ fn setns_via_pidfd(
             .ok_or(StarryError::NoSuchProcess)?;
         let fs_context = task
             .as_thread()
-            .clone_scope_item(&FS_CONTEXT)
+            .fs_context()
             .ok_or(StarryError::NoSuchProcess)?;
         Some(fs_context.lock().mount_namespace().clone())
     } else {
@@ -294,7 +316,7 @@ fn setns_via_pidfd(
     let curr = current;
     let thread = curr.as_thread();
     let proc_data = &thread.proc_data;
-    if nstype & CLONE_NEWCGROUP != 0 && !thread.cred().has_cap_sys_admin() {
+    if !may_join(thread) {
         return Err(StarryError::OperationNotPermitted);
     }
 
@@ -324,11 +346,8 @@ fn setns_via_pidfd(
     if nstype & CLONE_NEWIPC != 0 {
         nsproxy.set_ns_ipc(target_nsproxy.ipc_ns.clone());
     }
-    if nstype & CLONE_NEWNS != 0 {
-        ax_fs_ng::vfs::current_fs_context()
-            .lock()
-            .set_mount_namespace(target_mnt_fs_ns.expect("target mount namespace captured"))?;
-        nsproxy.set_ns_mnt(target_nsproxy.mnt_ns.clone());
+    if let Some(namespace) = target_mnt_fs_ns {
+        join_mount_namespace(thread, namespace)?;
     }
     if nstype & CLONE_NEWPID != 0 {
         nsproxy.set_ns_pid(target_proc.identity().active_namespace());

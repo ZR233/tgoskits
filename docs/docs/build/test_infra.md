@@ -5,10 +5,10 @@ sidebar_label: "测试基础设施"
 
 # 测试基础设施
 
-`scripts/axbuild/src/test/` 是三套系统共享的 QEMU/板卡测试编排框架，分为两层：
+`scripts/axbuild/src/execution/` 提供测试与应用共用的执行能力，普通测试组织位于 `test/normal/`，Cargo/axtest机制位于 `test/ktest/`。共用执行分为两层：
 
-- **发现与分组层**（`test/qemu/`）：用例发现、build wrapper 分组、QEMU 启动控制、结果聚合和 `--list` 渲染。ArceOS、StarryOS、Axvisor 三者共享。
-- **资产注入层**（`test/case/`）：rootfs 副本、overlay 注入、rootfs 缓存、grouped runner 协议和六种 pipeline 类型。StarryOS 和 Axvisor 共享；ArceOS 使用自己的 feature-based runner（见 [ArceOS 测试](./arceos/test)），不经过 rootfs 注入。
+- **发现与分组层**（`execution/qemu/`）：用例发现、build wrapper 分组、QEMU 启动控制、结果聚合和 `--list` 渲染。ArceOS、StarryOS、Axvisor 三者共享。
+- **资产注入层**（`execution/case/`）：rootfs 副本、overlay 注入、rootfs 缓存、grouped runner 协议和六种 pipeline 类型。StarryOS 和 Axvisor 共享；ArceOS 使用自己的 feature-based runner（见 [ArceOS 测试](./arceos/test)），不经过 rootfs 注入。
 
 本文从源码角度描述这套共享框架的核心契约，作为 [Std 白名单测试](./test)、[内核测试](./ktest) 和各系统测试文档（[ArceOS](./arceos/test)、[StarryOS](./starry/test)、[Axvisor](./axvisor/test)）的底层参考。
 
@@ -33,26 +33,26 @@ flowchart LR
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/test/mod.rs` | 模块根，声明 `board`/`build`/`case`/`qemu`/`std`/`suite`/`timing`/`host_http` 子模块 |
-| `scripts/axbuild/src/test/suite.rs` | suite/group 根目录解析：`suite_root()`、`group_dir()`、`discover_group_names()` |
-| `scripts/axbuild/src/test/qemu/discovery.rs` | QEMU 用例发现：`discover_qemu_cases()`、`nearest_build_wrapper()`、build wrapper 解析 |
-| `scripts/axbuild/src/test/qemu/grouping.rs` | build group 分组：`group_cases_by_build_config()`、`prepare_case_build_groups()` |
-| `scripts/axbuild/src/test/qemu/config.rs` | 用例 TOML 字段加载：`test_commands`、`host_http_server`、subcase 发现 |
-| `scripts/axbuild/src/test/qemu/boot.rs` | QEMU 启动控制：`apply_smp_qemu_arg()`、`smp_from_qemu_arg()`、`apply_timeout_scale()`、`qemu_timeout_summary()` |
+| `scripts/axbuild/src/execution/mod.rs` | 共用执行模块根，声明 `board`/`build`/`case`/`qemu`/`suite`/`timing`/`host_http` |
+| `scripts/axbuild/src/execution/suite.rs` | suite/group 根目录解析：`suite_root()`、`group_dir()`、`discover_group_names()` |
+| `scripts/axbuild/src/execution/qemu/discovery.rs` | QEMU 用例发现：`discover_qemu_cases()`、`nearest_build_wrapper()`、build wrapper 解析 |
+| `scripts/axbuild/src/execution/qemu/grouping.rs` | build group 分组：`group_cases_by_build_config()`、`prepare_case_build_groups()` |
+| `scripts/axbuild/src/execution/qemu/config.rs` | 用例 TOML 字段加载：`test_commands`、`host_http_server`、subcase 发现 |
+| `scripts/axbuild/src/execution/qemu/boot.rs` | QEMU 启动控制：`apply_smp_qemu_arg()`、`smp_from_qemu_arg()`、`apply_timeout_scale()`、`qemu_timeout_summary()` |
 | `scripts/axbuild/src/rootfs/qemu/` | QEMU rootfs drive 补丁与 `RootfsWritePolicy` 写入策略 |
-| `scripts/axbuild/src/test/qemu/tree.rs` | `--list` 输出的用例树渲染 |
-| `scripts/axbuild/src/test/qemu/summary.rs` | `QemuTestSummary` 结果聚合 |
-| `scripts/axbuild/src/test/case/types.rs` | 核心数据模型：`TestQemuCase`、`CasePipeline`、`CaseAssetLayout`、`GroupedCaseRunnerConfig` |
-| `scripts/axbuild/src/test/case/assets.rs` | 资产准备入口：`prepare_case_assets()`、`resolve_case_pipeline()`、rootfs 缓存 |
-| `scripts/axbuild/src/test/case/hash.rs` | rootfs 缓存键计算：`case_asset_cache_key()` |
-| `scripts/axbuild/src/test/case/layout.rs` | 每个 case 的工作目录布局：`case_asset_layout()` |
-| `scripts/axbuild/src/test/case/grouped_runner.rs` | grouped runner 脚本生成与 marker 协议 |
-| `scripts/axbuild/src/test/case/cache.rs` | rootfs 缓存镜像读写与有效性判断 |
-| `scripts/axbuild/src/test/case/shell.rs` | Shell pipeline 资产准备 |
-| `scripts/axbuild/src/test/build/` | C/Python/Rust pipeline 的交叉编译编排（CMake、toolchain、wrappers） |
-| `scripts/axbuild/src/test/host_http.rs` | `HostHttpServerGuard`：测试期 host 侧 HTTP fixture |
-| `scripts/axbuild/src/test/timing.rs` | `AXBUILD_TIMING:` 阶段计时 |
-| `scripts/axbuild/src/test/board.rs` | 板级测试的共享发现与运行 |
+| `scripts/axbuild/src/execution/qemu/tree.rs` | `--list` 输出的用例树渲染 |
+| `scripts/axbuild/src/execution/qemu/summary.rs` | `QemuTestSummary` 结果聚合 |
+| `scripts/axbuild/src/execution/case/types.rs` | 核心数据模型：`TestQemuCase`、`CasePipeline`、`CaseAssetLayout`、`GroupedCaseRunnerConfig` |
+| `scripts/axbuild/src/execution/case/assets.rs` | 资产准备入口：`prepare_case_assets()`、`resolve_case_pipeline()`、rootfs 缓存 |
+| `scripts/axbuild/src/execution/case/hash.rs` | rootfs 缓存键计算：`case_asset_cache_key()` |
+| `scripts/axbuild/src/execution/case/layout.rs` | 每个 case 的工作目录布局：`case_asset_layout()` |
+| `scripts/axbuild/src/execution/case/grouped_runner.rs` | grouped runner 脚本生成与 marker 协议 |
+| `scripts/axbuild/src/execution/case/cache.rs` | rootfs 缓存镜像读写与有效性判断 |
+| `scripts/axbuild/src/execution/case/shell.rs` | Shell pipeline 资产准备 |
+| `scripts/axbuild/src/execution/build/` | C/Python/Rust pipeline 的交叉编译编排（CMake、toolchain、wrappers） |
+| `scripts/axbuild/src/execution/host_http.rs` | `HostHttpServerGuard`：测试期 host 侧 HTTP fixture |
+| `scripts/axbuild/src/execution/timing.rs` | `AXBUILD_TIMING:` 阶段计时 |
+| `scripts/axbuild/src/execution/board.rs` | 板级测试的共享发现与运行 |
 | `scripts/axbuild/src/test/std.rs` | host 端 std 白名单测试（独立流程，见 [Std 白名单测试](./test)） |
 
 ## 3. Suite 与 group 发现
@@ -72,8 +72,8 @@ pub(crate) fn suite_root(workspace_root: &Path, os_name: &str) -> PathBuf {
 | 系统 | group 布局 |
 |------|-----------|
 | ArceOS | `rust/`、`c/` 是预定义 group，也支持自定义 group 目录 |
-| StarryOS | `test-suit/starryos/` 根目录直接平铺 build wrapper（如 `qemu-smp1/`） |
-| Axvisor | `normal/` 作为主测试组 |
+| StarryOS | 从 `test-suit/starryos/` 根扫描，`qemu/standard/` 保存通用 QEMU 场景，`qemu/x86_64/` 保存专用场景，`board/` 保存现有实机用例 |
+| Axvisor | 默认以 `test-suit/axvisor/` 为扫描根（`.`），默认板测另扫描 `benchmarks/axvisor/`。应用分组默认使用 `normal` |
 
 ## 4. 用例发现与 build wrapper
 
@@ -118,7 +118,7 @@ loop {
 
 ## 5. Build group 分组
 
-`grouping.rs` 把发现的用例按 `build_config_path` 去重分组：
+`grouping.rs` 先按 `build_config_path` 收集用例，再按最终 `Cargo` 配置合并编译身份相同的组：
 
 ```rust
 pub(crate) fn group_cases_by_build_config<T: BuildConfigRef>(
@@ -128,11 +128,11 @@ pub(crate) fn group_cases_by_build_config<T: BuildConfigRef>(
 }
 ```
 
-`prepare_case_build_groups()` 为每个 group 调用 `prepare_context(build_config_path)`，得到该组共享的 `(ResolvedRequest, Cargo)`。随后组内每个用例复用这一次内核构建产物，只各自准备运行资产和启动 QEMU。这就是"OS 只构建一次"的实现：**分组键是 build config 路径**，而非用例名或架构。
+`prepare_case_build_groups()` 为每个路径组调用 `prepare_context(build_config_path)`，得到 `(ResolvedRequest, Cargo)`，再用 `Cargo` 的完整编译字段合并等价组。随后组内每个用例复用这一次内核构建产物，只各自准备运行资产和启动 QEMU；运行阶段仍恢复用例自己的 build config 路径，读取独立的 VM 配置和 initramfs。这样 runtime 配置差异不会被错误地当作编译差异，同时避免重复 Cargo 编译。
 
 ## 6. Pipeline 类型与解析
 
-> 本节描述的资产注入层（`test/case/`）由 **StarryOS 和 Axvisor** 共享。ArceOS 的 Rust/C 用例使用 feature-based runner（每次启动选一个 feature 运行），不经过 rootfs 注入和 pipeline 解析，详见 [ArceOS 测试](./arceos/test)。
+> 本节描述的资产注入层（`execution/case/`）由 **StarryOS 和 Axvisor** 共享。ArceOS 的 Rust/C 用例使用 feature-based runner（每次启动选一个 feature 运行），不经过 rootfs 注入和 pipeline 解析，详见 [ArceOS 测试](./arceos/test)。
 
 每个 QEMU 用例在资产准备阶段由 `resolve_case_pipeline(case)` 判定其 pipeline 类型。判定基于用例目录下的特征文件，**同一目录同时命中多个 pipeline 会直接报错**：
 
@@ -168,12 +168,31 @@ Rust pipeline（`test/build/rust.rs`）交叉编译用例 `rust/` 目录下的 C
 
 1. `rust_musl_target(arch)` 把架构名映射到 musl target triple（如 `aarch64` → `aarch64-unknown-linux-musl`）；
 2. `rustup target add <triple>` 确保目标已安装；
-3. 解压 rootfs 获取 Alpine 交叉 linker（部分架构如 loongarch64 的 ELF 格式 host linker 无法处理）；
-4. 可选执行 `prebuild.sh`（在 Alpine staging root 内通过 qemu-user 运行，用于 `apk add` 原生依赖）；
-5. 设置 `CARGO_TARGET_<TRIPLE>_LINKER` 指向 staging root 中的 `ld`，执行 `cargo build --release`；
+3. 解压 rootfs 获取目标 sysroot，由 `write_cross_bin_wrappers()` 生成交叉工具包装器；
+4. 可选执行 `prebuild.sh`（在目标 Alpine 环境中运行，用于 `apk add` 原生依赖）；
+5. 设置 `CARGO_TARGET_<TRIPLE>_LINKER` 指向 `cross-bin/ld`，执行 `cargo build --release`；
 6. 产物复制到 overlay 的 `/usr/bin/`。
 
 二进制名取自 `Cargo.toml` 的 `[[bin]]` name，缺失时回退到 package 名。
+
+### 6.2 Rootfs 解包完整性校验
+
+rootfs 解包（`debugfs rdump`）的权限决策：Linux 上按有效 uid、完整 uid/gid 映射与 `CAP_CHOWN` 决定是否进入 fakeroot，需要 fakeroot 但不可用时在启动 debugfs 前失败。非 Linux Unix 宿主（如 macOS）没有可用的 fakeroot（常见打包是 shell shim，会拆坏 `-R` 引号参数并假成功退出 0），因此直接执行 debugfs，并在解包后用 `debugfs -R "ls -p /"` 校验镜像顶层条目在暂存目录中全部存在，不得只信任退出码。`ls -p` 行格式为 `/inode/mode/uid/gid/name/`，文件条目末尾多一段 `/<size>/`，名字固定取第 5 段。
+
+### 6.3 宿主交叉工具
+
+`test/build/toolchain.rs` 的 `write_cross_bin_wrappers()` 统一为 C、分组 C 和 Rust 流水线生成普通名称及 `<gnu_tool_prefix>-<tool>` 包装器。架构信息继续来自 `CrossCompileSpec`，工具查找复用 `support::process`。
+
+| 宿主条件 | 工具执行方式 |
+| --- | --- |
+| 找到目标架构的 qemu-user | 保持现有路径，通过 qemu-user 执行 staging root 内的 binutils |
+| 没有 qemu-user | 查找宿主原生 `<gnu_tool_prefix>-<tool>`，包装器直接执行该工具；缺少工具立即失败 |
+
+两条路径均保留 staging root 作为目标 sysroot。宿主 binutils 版本必须能够处理该 sysroot 的 ELF 特性；例如旧工具不识别 `.relr.dyn` 时，链接错误会向外传播，需要升级交叉工具链。`rootfs::runtime::sync_runtime_dependencies()` 按 `readelf`、`llvm-readelf`、`<gnu_tool_prefix>-readelf` 的顺序选择宿主 ELF 检查工具，继续使用已有的递归依赖同步逻辑。
+
+原生 binutils 只能替代构建工具。`prebuild.sh` 找到 qemu-user 时沿用原路径；否则由
+目标 `qemu-system-*` 启动 `/guest/linux/linux-qemu`，通过 9P 挂载工作目录并执行同一脚本。
+失败、提前退出或超时都会使资产准备失败。
 
 ## 7. 资产准备与 rootfs 缓存
 
@@ -295,12 +314,7 @@ fi
 
 ### 8.2 自动执行
 
-`apply_grouped_qemu_config()` 把 runner 注入 QEMU 配置：
-
-- 无 `autorun_profile_script` 时，设置 `qemu.shell_init_cmd = "exec <runner_path>"`，guest shell 启动即执行；
-- 有 `autorun_profile_script` 时，写入 `etc/profile.d/<script>.sh`，在登录 profile 阶段执行（通过 `AXBUILD_GROUPED_AUTORUN_DONE` 防止重复）。
-
-同时把 `success_regex` 设为 `all_passed_marker`，并把 `fail_regex` 追加 `all_failed_marker`。
+`GroupedCaseExecution::GuestInit` 表示由客户机启动流程执行 grouped runner。StarryOS 的磁盘根通过 `os/StarryOS/starryos/rootfs/etc/init.d/starry-autorun` OpenRC 服务调用 `/usr/bin/starry-run-case-tests`；该服务显式加载 `/etc/profile.d/starry.sh`。`apply_grouped_qemu_config()` 生成不含 `shell_prefix`/`shell_cmd` 的被动步骤，匹配整组成功标记，并把 grouped 失败正则追加到 QEMU 顶层。`External` 表示共享框架不生成或启动 grouped runner；Axvisor 使用该配置，并在用例发现阶段拒绝非空 `test_commands`，其命令执行由显式 `shell_check_steps` 负责。
 
 ## 9. QEMU 启动控制
 
@@ -362,7 +376,7 @@ StarryOS 和 Axvisor 通过 `CaseAssetConfig` 注入差异，共享框架不包�
 
 ```rust
 pub(crate) struct CaseAssetConfig {
-    pub(crate) grouped_runner: GroupedCaseRunnerConfig,   // marker 前缀
+    pub(crate) grouped_execution: GroupedCaseExecution,  // 分组执行归属
     pub(crate) script_env: CaseScriptEnvConfig,           // 脚本环境变量
     pub(crate) cache_env_vars: Vec<String>,               // 纳入缓存键的环境变量
     pub(crate) prepare_staging_root: fn(&Path) -> Result<()>,  // rootfs 解压后钩子
@@ -373,6 +387,6 @@ pub(crate) struct CaseAssetConfig {
 | 子系统 | `prepare_staging_root` | `prepare_guest_package_env` | `cache_env_vars` | grouped marker 前缀 |
 |--------|------------------------|-----------------------------|------------------|---------------------|
 | StarryOS | DNS 注入 | APK 区域配置 | `STARRY_APK_REGION` | `STARRY` |
-| Axvisor | 空操作 `\|_| Ok(())` | 无 | — | `AXVISOR` |
+| Axvisor | 空操作 `\|_| Ok(())` | 无 | — | 不支持 `test_commands` |
 
 StarryOS 的 `prepare_staging_root` 读取宿主 DNS 写入 staging `/etc/resolv.conf`，过滤 loopback 和 slirp 地址；`prepare_guest_package_env` 根据 `STARRY_APK_REGION` 重写 `/etc/apk/repositories`。`STARRY_APK_REGION` 同时出现在 `cache_env_vars` 中，因此切换区域会使 rootfs 缓存失效。

@@ -24,16 +24,6 @@ SECTIONS
     }
 ${ld_text}
 
-    /* Exception vector table - must be 64KB aligned */
-    /* VECSIZE = 0x200 (512 bytes), 128 vectors = 64KB total */
-    . = ALIGN(0x10000);
-    __exception_vectors = .;
-    .exception.vectors : {
-        KEEP(*(.exception.vectors))
-    } :text
-    . = __exception_vectors + 0x10000;
-    __exception_vectors_end = .;
-
     . = ALIGN(PAGE_SIZE);
     .vectors : {
         KEEP(*(.vectors))
@@ -64,6 +54,12 @@ ${ld_debug}
     _kernel_fsize = ABSOLUTE(_edata - _head);
     _kernel_vsize = ABSOLUTE(_end   - _etext);
     _kernel_rsize = ABSOLUTE(_edata - _etext);
+    ASSERT(((_etext - _head) & (PECOFF_FILE_ALIGN - 1)) == 0,
+           "PE section raw offset must follow FileAlignment")
+    ASSERT((_kernel_rsize & (PECOFF_FILE_ALIGN - 1)) == 0,
+           "PE .data SizeOfRawData must follow FileAlignment")
+    ASSERT((__bss_start & 7) == 0, "LoongArch PE BSS start must be 8-byte aligned")
+    ASSERT((__bss_stop & 7) == 0, "LoongArch PE BSS end must be 8-byte aligned")
     .gptab.sdata : {
         *(.gptab.data)
         *(.gptab.sdata)

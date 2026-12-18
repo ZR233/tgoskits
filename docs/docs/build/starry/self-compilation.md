@@ -14,7 +14,7 @@ cargo xtask starry app qemu -t selfhost/selfhost-full-kernel --arch x86_64
 ```
 
 该命令使用项目的 Starry app runner：构建种子内核、创建或复用 app 专用 rootfs、执行
-`prebuild.sh`、注入 overlay，并通过 `shell_init_cmd` 启动来宾 runner。它不依赖
+`prebuild.sh`、注入 overlay，并通过有序 shell-check 步骤启动来宾 runner。它不依赖
 `scripts/self-compile.sh`、`expect`、loop mount 或 host sudo。
 
 ### 1.1 来宾流程
@@ -28,9 +28,9 @@ cargo xtask starry app qemu -t selfhost/selfhost-full-kernel --arch x86_64
 QEMU 通过 user-mode networking 联网。来宾 runner 会：
 
 1. 用 `apk` 安装构建依赖、`libudev-zero-dev`、git 和 curl；
-2. 将预处理的 `nightly-2026-09-04-x86_64-unknown-linux-musl` Rust toolchain 解包到 rootfs，
+2. 将预处理的 `nightly-2026-11-13-x86_64-unknown-linux-musl` Rust toolchain 解包到 rootfs，
    并在 MemoryFs 中安装 rustup；
-3. 在线安装固定版本的 `cargo-binutils 0.4.0` 和 `ksym 0.6.0`；
+3. 使用构建器生成最终 ELF 旁的 AXBT map，不再安装内核符号注入工具；
 4. 将源码解包到 `/tmp`，但把 canonical `target/` 链接到持久化的
    `/opt/starry-selfhost-target`，使用两个 Cargo jobs 编译 musl-host `tg-xtask`，然后执行
    `tg-xtask starry build -c apps/starry/selfhost/build-x86_64-unknown-none.toml --arch x86_64`；
@@ -56,7 +56,7 @@ app runner 检测到成功标记后可安全结束 QEMU。来宾还会把当前�
 app 成功后，先确认 rootfs 中的产物非空：
 
 ```bash
-ROOTFS="${TGOS_IMAGE_EXTRACT_DIR:-$PWD/tmp/axbuild/rootfs}/rootfs-x86_64-selfhost.img"
+ROOTFS="${TGOS_IMAGE_EXTRACT_DIR:-$PWD/target/axbuild/rootfs}/rootfs-x86_64-selfhost.img"
 debugfs -R 'stat /opt/starryos-selfbuilt' "$ROOTFS"
 ```
 
@@ -70,7 +70,18 @@ scripts/run-selfbuilt-kernel.sh --arch x86_64
 脚本会重新从 rootfs 提取 ELF，转换为 EFI payload，通过 `cargo xtask ovmf --arch x86_64`
 取得与其他 QEMU 流程相同的 CODE/VARS 后启动。
 
-## 2. riscv64 旧流程
+## 2. 旧离线自举脚本状态
 
-riscv64 的离线 Debian selfhost 流程和 `scripts/self-compile.sh` 保持不变。它是与 x86_64
-app runner 独立的兼容路径；不要用该脚本准备或运行 x86_64 自编译。
+早期的 riscv64 Debian selfhost 流程依赖 `scripts/prepare-selfhost-rootfs.sh`、
+`scripts/self-compile.sh` 和 `scripts/filter-workspace.sh`。这三个脚本已经删除：它们仍使用
+已移除的 StarryOS `qemu` feature、旧 nightly 和旧的 bare-target 产物契约，无法按当前
+workspace 完成依赖准备、内核构建或产物定位。
+
+本文当前维护的入口是上文的 x86_64 Starry app runner，不提供可用的 riscv64 自编译命令。
+`selfhost-full-kernel` 仍保留 `qemu-riscv64.toml`、RISC-V build config 和 app 内的
+`sh/self-compile.sh`，但同一 case 的 `prebuild.sh` 会在 staging 前拒绝非 x86_64，因此这些
+资产不构成完整、已验证的 RISC-V 自编译路径；文件存在也不能证明该路径可运行。未来恢复或
+验证 RISC-V 能力时，需要基于现役 `cargo xtask starry` 和 app runner 重新适配工具链、构建
+特性、workspace 依赖和产物路径，不能复用已删除 host 脚本中的旧命令。
+`scripts/run-selfbuilt-kernel.sh` 仍保留，用于检查或启动 app runner 生成的 x86_64 selfhost
+产物。

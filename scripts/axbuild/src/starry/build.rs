@@ -1,118 +1,67 @@
 use std::{
-    env, fs,
-    io::Write as _,
+    fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::Instant,
 };
 
 use anyhow::{Context as _, anyhow, bail};
+pub use ax_config::CommonConfig;
 use cargo_metadata::Metadata;
-use object::{Object as _, ObjectSection as _};
+use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use ostool::build::config::Cargo;
 
-use super::{Starry, board};
-pub type StarryBuildInfo = crate::build::BuildInfo;
+use super::Starry;
+pub use super::config::StarryConfig;
 pub use crate::build::LogLevel;
 use crate::{
     build::BareKernelLinkMode,
-    context::{ResolvedStarryRequest, STARRY_PACKAGE, starry_arch_for_target_checked},
-    support::process::ProcessExt,
+    context::{ResolvedStarryRequest, WorkspaceContext},
+    support::process::{ProcessExt, find_optional_host_binary},
 };
 
-pub(crate) fn default_starry_build_info() -> StarryBuildInfo {
-    // The package and board configuration own feature selection; a generated
-    // default must remain an empty capability set.
-    StarryBuildInfo {
-        features: Vec::new(),
-        ..StarryBuildInfo::default()
+const STARRY_MMU_FEATURE: &str = "ax-std/paging";
+const STARRY_SYMBOLIZATION_RUSTFLAGS: &[&str] = &[
+    "-Cdebuginfo=2",
+    "-Cstrip=none",
+    "-Cforce-frame-pointers=yes",
+];
+
+pub(crate) fn load_build_info(request: &ResolvedStarryRequest) -> anyhow::Result<CommonConfig> {
+    request.config.validate()?;
+    let mut common = request.config.common.clone();
+    for feature in &mut common.features {
+        if feature == "paging" {
+            *feature = STARRY_MMU_FEATURE.to_string();
+        }
     }
+    Ok(common)
 }
 
-pub(crate) fn resolve_build_info_path(
-    workspace_root: &Path,
-    target: &str,
-    explicit_path: Option<PathBuf>,
-) -> anyhow::Result<PathBuf> {
-    if let Some(path) = explicit_path {
-        return Ok(path);
-    }
-
-    let _ = starry_arch_for_target_checked(target)?;
-    Ok(crate::build::default_build_info_path_in_workspace(
-        workspace_root,
-        STARRY_PACKAGE,
-        target,
-    ))
-}
-
-pub(crate) fn load_target_from_build_config(path: &Path) -> anyhow::Result<Option<String>> {
-    let content = crate::build::read_toml_with_rejector(
-        path,
-        "Starry build config",
-        reject_unsupported_starry_fields,
-    )?;
-
-    if let Ok(board_file) = toml::from_str::<board::StarryBoardFile>(&content) {
-        return Ok(Some(board_file.target));
-    }
-    if toml::from_str::<StarryBuildInfo>(&content).is_ok() {
-        return Ok(None);
-    }
-
-    Err(anyhow!("invalid Starry build config {}", path.display()))
-}
-
-fn reject_unsupported_starry_fields(path: &Path, content: &str) -> anyhow::Result<()> {
-    crate::build::reject_removed_std_field(path, content)?;
-    crate::build::reject_arceos_app_c_field(path, content)?;
-    Ok(())
-}
-
-pub(crate) fn load_build_info(request: &ResolvedStarryRequest) -> anyhow::Result<StarryBuildInfo> {
-    let makefile_features = crate::build::makefile_features_from_env();
-    let mut build_info = if let Some(build_info) = &request.build_info_override {
-        build_info.clone()
-    } else {
-        crate::build::ensure_build_info(&request.build_info_path, default_starry_build_info)?;
-        crate::build::load_toml_with_rejector(
-            &request.build_info_path,
-            "build info",
-            crate::build::reject_arceos_app_c_field,
-        )?
-    };
-
-    crate::build::apply_makefile_features(&mut build_info, &makefile_features)?;
-
-    if let Some(smp) = request.smp {
-        build_info.max_cpu_num = Some(smp);
-    }
-
-    Ok(build_info)
-}
-
-pub(crate) fn load_cargo_config(request: &ResolvedStarryRequest) -> anyhow::Result<Cargo> {
-    let metadata =
-        crate::build::cached_workspace_metadata().context("failed to load workspace metadata")?;
+pub(crate) fn load_cargo_config(
+    request: &ResolvedStarryRequest,
+    workspace: &WorkspaceContext,
+) -> anyhow::Result<Cargo> {
+    request.config.validate_resources(workspace.root())?;
+    let metadata = workspace.metadata();
     let mut build_info = load_build_info(request)?;
-    enable_starry_smp_capability(&mut build_info.features);
     build_info.features.sort();
     build_info.features.dedup();
-    let mut cargo = build_info.into_prepared_no_std_cargo_config_with_metadata(
+    let mut cargo = crate::build::into_prepared_no_std_cargo_config_with_metadata(
+        build_info,
         &request.package,
         &request.target,
         metadata,
         BareKernelLinkMode::Pie,
+        request.runtime,
     )?;
     patch_starry_cargo_config(&mut cargo, request, metadata)?;
+    // Starry always ships target-side symbol maps. Keep the ELF information
+    // needed by the build-time AXBT generator and the frame-pointer walk
+    // independent of per-test environment variables.
+    crate::build::append_cargo_rustflags(&mut cargo, STARRY_SYMBOLIZATION_RUSTFLAGS);
     crate::build::append_cargo_rustflags(&mut cargo, &["-D", "warnings"]);
     Ok(cargo)
-}
-
-fn enable_starry_smp_capability(features: &mut Vec<String>) {
-    // Starry always compiles the SMP kernel paths. `SMP` limits the CPUs exposed
-    // at runtime; board configurations may intentionally leave that limit unset.
-    features.push("smp".to_string());
 }
 
 fn patch_starry_cargo_config(
@@ -143,17 +92,15 @@ pub(crate) async fn build_starry_artifact(
         cargo.package, request.target, request.arch
     ));
     let report_session = if request.arch == "aarch64" {
-        let target_dir =
-            crate::build::cargo_target_dir_for(starry.app.workspace_root(), &cargo.args)?;
         Some(crate::build::start_future_incompat_report_session(
-            &target_dir,
+            starry.app.target_dir(),
         )?)
     } else {
         None
     };
     let build_result = starry
         .app
-        .build(cargo.clone(), request.build_info_path.clone())
+        .build(cargo.clone(), request.config_path().map(Path::to_path_buf))
         .await;
     let output = crate::build::finish_future_incompat_report_session(report_session, build_result)?;
     stage.done();
@@ -169,126 +116,16 @@ pub(crate) fn postprocess_starry_artifact(
 ) -> anyhow::Result<()> {
     let elf = build_output.elf_path();
     println!("[axbuild] starry artifact elf={}", elf.display());
-    generate_kallsyms(elf)?;
     refresh_bin_if_present(elf)?;
 
-    if let Some(plan) = uimage_generation_plan(
-        &request.build_info_path,
-        &request.arch,
-        &request.target,
-        elf,
-    ) {
+    if let Some(plan) = uimage_generation_plan(&request.config, workspace_root, elf)? {
         generate_uimage_from_its(workspace_root, &plan, &request.arch, &request.target, elf)?;
     }
 
     validate_riscv_image_artifact(&request.arch, elf)?;
+    validate_aarch64_image_artifact(&request.arch, elf)?;
 
     Ok(())
-}
-
-fn generate_kallsyms(kernel_elf: &Path) -> anyhow::Result<()> {
-    let stage = StageLog::start(format!("starry kallsyms elf={}", kernel_elf.display()));
-    ensure_kallsyms_tools()?;
-    let symbols = rust_nm_symbols(kernel_elf)?;
-    println!("[axbuild] starry kallsyms symbols={}", symbols.len());
-    let mut child = Command::new("gen_ksym")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("failed to spawn gen_ksym")?;
-    {
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("failed to open gen_ksym stdin")?;
-        for symbol in symbols {
-            writeln!(stdin, "{symbol}").context("failed to write symbols to gen_ksym")?;
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .context("failed to wait for gen_ksym")?;
-    if !output.status.success() {
-        bail!("gen_ksym exited with status {}", output.status);
-    }
-
-    let section_size = kallsyms_section_size(kernel_elf)?;
-    let mut kallsyms = output.stdout;
-    if kallsyms.len() > section_size {
-        bail!(
-            "generated kallsyms ({} bytes) exceed .kallsyms section ({section_size} bytes); \
-             remove the stale kernel ELF or rebuild it so the linker script reserve is restored",
-            kallsyms.len()
-        );
-    }
-    kallsyms.resize(section_size, 0);
-
-    let temp = temp_file_path(kernel_elf, "kallsyms")?;
-    fs::write(&temp, &kallsyms).with_context(|| format!("failed to write {}", temp.display()))?;
-    let result = update_kallsyms_section(kernel_elf, &temp);
-    let cleanup =
-        fs::remove_file(&temp).with_context(|| format!("failed to remove {}", temp.display()));
-    result?;
-    cleanup?;
-    stage.done();
-    Ok(())
-}
-
-fn rust_nm_symbols(kernel_elf: &Path) -> anyhow::Result<Vec<String>> {
-    let output = Command::new("rust-nm")
-        .arg("-n")
-        .arg(kernel_elf)
-        .output()
-        .with_context(|| format!("failed to run rust-nm on {}", kernel_elf.display()))?;
-    if !output.status.success() {
-        bail!("rust-nm exited with status {}", output.status);
-    }
-
-    let mut symbols = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut fields = line.split_whitespace();
-        let Some(address) = fields.next() else {
-            continue;
-        };
-        let Some(kind) = fields.next() else {
-            continue;
-        };
-        let Some(name) = fields.next() else {
-            continue;
-        };
-        if matches!(kind, "T" | "t" | "D" | "B" | "R") && !name.starts_with(".L") && name != "$x" {
-            symbols.push(format!("{address} {kind} {name}"));
-        }
-    }
-    Ok(symbols)
-}
-
-fn kallsyms_section_size(kernel_elf: &Path) -> anyhow::Result<usize> {
-    let data =
-        fs::read(kernel_elf).with_context(|| format!("failed to read {}", kernel_elf.display()))?;
-    let file = object::File::parse(&*data)
-        .with_context(|| format!("failed to parse {}", kernel_elf.display()))?;
-    let section = file.section_by_name(".kallsyms").ok_or_else(|| {
-        anyhow!(
-            "failed to find .kallsyms section in {}",
-            kernel_elf.display()
-        )
-    })?;
-    usize::try_from(section.size()).with_context(|| {
-        format!(
-            ".kallsyms section in {} is too large for this host",
-            kernel_elf.display()
-        )
-    })
-}
-
-fn update_kallsyms_section(kernel_elf: &Path, kallsyms: &Path) -> anyhow::Result<()> {
-    Command::new("rust-objcopy")
-        .arg("--update-section")
-        .arg(format!(".kallsyms={}", kallsyms.display()))
-        .arg(kernel_elf)
-        .exec()
-        .with_context(|| format!("failed to update .kallsyms in {}", kernel_elf.display()))
 }
 
 fn refresh_bin_if_present(kernel_elf: &Path) -> anyhow::Result<()> {
@@ -374,6 +211,117 @@ fn validate_riscv_image_header(image: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_aarch64_image_artifact(arch: &str, kernel_elf: &Path) -> anyhow::Result<()> {
+    if arch != "aarch64" {
+        return Ok(());
+    }
+    let elf_bytes = fs::read(kernel_elf)
+        .with_context(|| format!("failed to read AArch64 ELF {}", kernel_elf.display()))?;
+    let elf = object::File::parse(&*elf_bytes)
+        .with_context(|| format!("failed to parse AArch64 ELF {}", kernel_elf.display()))?;
+
+    let head_section = elf
+        .section_by_name(".head.text")
+        .context("AArch64 ELF is missing `.head.text` section")?;
+    let head_data = head_section
+        .data()
+        .context("failed to read AArch64 `.head.text` section data")?;
+
+    let symbol_addr = |name: &str| -> anyhow::Result<u64> {
+        elf.symbols()
+            .find(|sym| sym.name() == Ok(name))
+            .map(|sym| sym.address())
+            .with_context(|| {
+                format!(
+                    "AArch64 ELF {} is missing required symbol `{name}`",
+                    kernel_elf.display()
+                )
+            })
+    };
+
+    let head_addr = symbol_addr("_head")?;
+    let load_end_addr = symbol_addr("__kernel_load_end")?;
+    let code_end_addr = symbol_addr("__kernel_code_end")?;
+
+    let bin = kernel_elf.with_extension("bin");
+    let bin_len = if bin.exists() {
+        let bin_bytes = fs::read(&bin)
+            .with_context(|| format!("failed to read AArch64 Image {}", bin.display()))?;
+        if bin_bytes.len() < 0x40
+            || head_data.len() < 0x40
+            || bin_bytes[..0x40] != head_data[..0x40]
+        {
+            bail!(
+                "AArch64 Image {} header does not match `.head.text` in {}",
+                bin.display(),
+                kernel_elf.display()
+            );
+        }
+        Some(bin_bytes.len() as u64)
+    } else {
+        None
+    };
+
+    validate_aarch64_image_header(head_data, head_addr, load_end_addr, code_end_addr, bin_len)
+        .with_context(|| format!("invalid AArch64 Image header in {}", kernel_elf.display()))?;
+    println!(
+        "[axbuild] validated AArch64 Image header: {}",
+        kernel_elf.display()
+    );
+    Ok(())
+}
+
+fn validate_aarch64_image_header(
+    head: &[u8],
+    head_addr: u64,
+    load_end_addr: u64,
+    code_end_addr: u64,
+    bin_len: Option<u64>,
+) -> anyhow::Result<()> {
+    const HEADER_SIZE: usize = 0x40;
+
+    if head.len() < HEADER_SIZE {
+        bail!(
+            "AArch64 header is only {} bytes, need at least {HEADER_SIZE}",
+            head.len()
+        );
+    }
+    if &head[0x38..0x3c] != b"ARM\x64" {
+        bail!("AArch64 Linux Image magic `ARM\\x64` at 0x38 is missing");
+    }
+    if load_end_addr <= head_addr {
+        bail!(
+            "invalid AArch64 layout: __kernel_load_end ({load_end_addr:#x}) <= _head \
+             ({head_addr:#x})"
+        );
+    }
+    if code_end_addr <= load_end_addr {
+        bail!(
+            "invalid AArch64 layout: __kernel_code_end ({code_end_addr:#x}) <= __kernel_load_end \
+             ({load_end_addr:#x})"
+        );
+    }
+
+    let expected_image_size = code_end_addr - head_addr;
+    let load_only_size = load_end_addr - head_addr;
+    let image_size = u64::from_le_bytes(head[0x10..0x18].try_into().unwrap());
+    if image_size != expected_image_size {
+        bail!(
+            "AArch64 image_size at 0x10 is {image_size:#x}, expected __kernel_code_end - _head \
+             ({expected_image_size:#x}; load-only size is {load_only_size:#x})"
+        );
+    }
+    if let Some(len) = bin_len
+        && image_size <= len
+    {
+        bail!(
+            "AArch64 image_size ({image_size:#x}) must exceed Image artifact size ({len:#x}) to \
+             cover .bss and boot stack"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UimageGenerationPlan {
     source_its: PathBuf,
@@ -382,29 +330,24 @@ struct UimageGenerationPlan {
     output_uimg: PathBuf,
 }
 
-pub(crate) fn uimage_its_path_for_config(config_path: &Path) -> PathBuf {
-    config_path.with_extension("its")
-}
-
 fn uimage_generation_plan(
-    config_path: &Path,
-    _arch: &str,
-    _target: &str,
+    config: &StarryConfig,
+    workspace_root: &Path,
     kernel_elf: &Path,
-) -> Option<UimageGenerationPlan> {
-    let source_its = uimage_its_path_for_config(config_path);
-    source_its.exists().then(|| {
-        let rendered_its = temp_file_path(kernel_elf, "uimage.its")
-            .expect("kernel ELF path should have a valid parent and filename");
-        let kernel_bin = kernel_elf.with_extension("bin");
-        let output_uimg = kernel_bin.with_extension("uimg");
-        UimageGenerationPlan {
-            source_its,
-            rendered_its,
-            kernel_bin,
-            output_uimg,
-        }
-    })
+) -> anyhow::Result<Option<UimageGenerationPlan>> {
+    let Some(source_its) = &config.fit_its else {
+        return Ok(None);
+    };
+    config.validate_resources(workspace_root)?;
+    let rendered_its = temp_file_path(kernel_elf, "uimage.its")?;
+    let kernel_bin = kernel_elf.with_extension("bin");
+    let output_uimg = kernel_bin.with_extension("uimg");
+    Ok(Some(UimageGenerationPlan {
+        source_its: workspace_root.join(source_its),
+        rendered_its,
+        kernel_bin,
+        output_uimg,
+    }))
 }
 
 fn generate_uimage_from_its(
@@ -429,6 +372,14 @@ fn generate_uimage_from_its(
         plan.source_its.display(),
         plan.output_uimg.display()
     ));
+    if !command_available("mkimage") {
+        bail!(
+            "mkimage is required to generate {} from {}; install u-boot-tools (Debian/Ubuntu) or \
+             run the build on a host that provides it",
+            plan.output_uimg.display(),
+            plan.source_its.display()
+        );
+    }
     let result = Command::new("mkimage")
         .current_dir(workspace_root)
         .args(mkimage_args_for_its(&plan.rendered_its, &plan.output_uimg))
@@ -440,6 +391,10 @@ fn generate_uimage_from_its(
     cleanup?;
     stage.done();
     Ok(())
+}
+
+fn command_available(name: &str) -> bool {
+    find_optional_host_binary(name).is_some()
 }
 
 fn refresh_bin(kernel_elf: &Path, bin: &Path) -> anyhow::Result<()> {
@@ -481,114 +436,6 @@ fn mkimage_args_for_its(rendered_its: &Path, output_uimg: &Path) -> Vec<String> 
         rendered_its.display().to_string(),
         output_uimg.display().to_string(),
     ]
-}
-
-fn ensure_kallsyms_tools() -> anyhow::Result<()> {
-    ensure_llvm_tools()?;
-    if !command_available("rust-nm") || !command_available("rust-objcopy") {
-        install_rust_binutils()?;
-    }
-    if !command_available("gen_ksym") {
-        install_ksym()?;
-    }
-    require_command("rust-nm")?;
-    require_command("rust-objcopy")?;
-    require_command("gen_ksym")
-}
-
-fn ensure_llvm_tools() -> anyhow::Result<()> {
-    if command_available("rust-nm") && command_available("rust-objcopy") {
-        return Ok(());
-    }
-    if !command_available("rustup") {
-        return Ok(());
-    }
-    let output = Command::new("rustup")
-        .args(["component", "list", "--installed"])
-        .output()
-        .context("failed to list installed rustup components")?;
-    if String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.starts_with("llvm-tools"))
-    {
-        return Ok(());
-    }
-    if !kallsyms_auto_install_enabled() {
-        bail!(
-            "llvm-tools-preview is required; install it with: rustup component add \
-             llvm-tools-preview"
-        );
-    }
-    Command::new("rustup")
-        .args(["component", "add", "llvm-tools-preview"])
-        .exec()
-        .context("failed to install llvm-tools-preview")
-}
-
-fn install_rust_binutils() -> anyhow::Result<()> {
-    if !kallsyms_auto_install_enabled() {
-        bail!(
-            "rust-nm and rust-objcopy are required; install them with: rustup component add \
-             llvm-tools-preview && cargo install cargo-binutils"
-        );
-    }
-    if command_available("rustup") {
-        Command::new("rustup")
-            .args(["component", "add", "llvm-tools-preview"])
-            .exec()
-            .context("failed to install llvm-tools-preview")?;
-    }
-    Command::new("cargo")
-        .args(["install", "cargo-binutils"])
-        .exec()
-        .context("failed to install cargo-binutils")
-}
-
-fn install_ksym() -> anyhow::Result<()> {
-    if !kallsyms_auto_install_enabled() {
-        bail!("gen_ksym is required; install it with: cargo install ksym");
-    }
-    Command::new("cargo")
-        .args(["install", "ksym"])
-        .exec()
-        .context("failed to install ksym")
-}
-
-fn kallsyms_auto_install_enabled() -> bool {
-    !matches!(
-        env::var("AXBUILD_STARRY_KALLSYMS_AUTO_INSTALL")
-            .unwrap_or_else(|_| "1".to_string())
-            .as_str(),
-        "0" | "n" | "no" | "false" | "off"
-    )
-}
-
-fn command_available(name: &str) -> bool {
-    let path = Path::new(name);
-    if path.components().count() > 1 {
-        return path.is_file();
-    }
-
-    env::var_os("PATH").is_some_and(|paths| {
-        env::split_paths(&paths).any(|dir| {
-            let candidate = dir.join(name);
-            candidate.is_file()
-                || cfg!(windows)
-                    && env::var_os("PATHEXT").is_some_and(|exts| {
-                        exts.to_string_lossy()
-                            .split(';')
-                            .any(|ext| dir.join(format!("{name}{ext}")).is_file())
-                    })
-        })
-    })
-}
-
-fn require_command(name: &str) -> anyhow::Result<()> {
-    if command_available(name) {
-        Ok(())
-    } else {
-        bail!("required command `{name}` is not available")
-    }
 }
 
 fn temp_file_path(path: &Path, suffix: &str) -> anyhow::Result<PathBuf> {

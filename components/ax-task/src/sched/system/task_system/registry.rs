@@ -51,7 +51,7 @@ impl TaskSystemState {
         if let Some(slot) = self.free_slots.pop() {
             let reusable = &self.slots[slot as usize];
             assert!(reusable.record.is_none());
-            assert_eq!(reusable.pending_deadline_reservation, 0);
+            assert!(reusable.pending_deadline_reservation.is_none());
             Ok((slot, reusable.generation))
         } else {
             if self.slots.len() == thread_capacity {
@@ -59,12 +59,11 @@ impl TaskSystemState {
             }
             let slot =
                 u32::try_from(self.slots.len()).map_err(|_| TaskError::InvalidConfiguration)?;
-            let required_capacity = self.slots.len().saturating_add(1);
-            self.exited_work.reserve_slot_capacity(required_capacity);
+            assert!(self.slots.len() < self.slots.capacity());
             self.slots.push(ThreadSlot {
                 generation: 1,
                 record: None,
-                pending_deadline_reservation: 0,
+                pending_deadline_reservation: None,
             });
             Ok((slot, 1))
         }
@@ -73,6 +72,7 @@ impl TaskSystemState {
     pub(super) fn deadline_bandwidth_rebuild(
         &self,
         online_cpus: usize,
+        mut owns_cpu: impl FnMut(CpuId) -> bool,
     ) -> Result<DeadlineBandwidthRebuild, TaskError> {
         let online_cpus =
             u32::try_from(online_cpus).map_err(|_| TaskError::InvalidConfiguration)?;
@@ -80,11 +80,12 @@ impl TaskSystemState {
         let mut reserved_scaled = 0_u64;
         let mut distributed_scaled = 0_u64;
         for slot in &self.slots {
-            let held = if let Some(record) = &slot.record {
-                let sched = record.sched.lock();
-                sched.held_deadline_reservation()
-            } else {
-                slot.pending_deadline_reservation
+            let held = match (&slot.record, slot.pending_deadline_reservation) {
+                (Some(record), None) if owns_cpu(record.sched.creation_cpu()) => {
+                    record.sched.lock().held_deadline_reservation()
+                }
+                (None, Some((cpu, held))) if owns_cpu(cpu) => held,
+                _ => continue,
             };
             reserved_scaled = reserved_scaled
                 .checked_add(held)
@@ -304,9 +305,52 @@ impl TaskSystemState {
         Ok(None)
     }
 
+    /// Detaches execution resources after switch tail, independently of task leases.
+    pub(super) fn take_exited_execution(&mut self) -> Result<Option<ExitedExecution>, TaskError> {
+        let candidates = self.exited_work.candidate_count();
+        for _ in 0..candidates {
+            let thread = self
+                .exited_work
+                .next_candidate()
+                .expect("exit candidate count");
+            let record = match self.thread_record_mut(thread) {
+                Ok(record) => record,
+                Err(TaskError::StaleThreadId) => {
+                    self.exited_work.remove(thread);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let mut sched = record.sched.lock();
+            if sched.lifecycle.state() != ThreadState::Exited
+                || sched.placement.on_cpu().is_some()
+                || sched.placement.has_pending_migration()
+                || sched.deadline.bandwidth.reservation_owner().is_some()
+                || sched.deadline.overrun_events != 0
+                || record.callbacks.blocks_reap()
+                || record.core.scheduler_inbox_delivery_count() != 0
+                || record.core.sleep_timer_cpu().is_some()
+                || record
+                    .core
+                    .execution_reclaimed
+                    .load(core::sync::atomic::Ordering::Acquire)
+            {
+                continue;
+            }
+            // The consumer is unique. Retain an external lease until destruction
+            // finishes so concurrent join cannot drop the OS extension first.
+            let handle = ThreadHandle::from_core(Arc::clone(&record.core));
+            let resources = core::mem::replace(&mut record.resources, ThreadResources::NONE);
+            sched.runtime.context = crate::runtime::resource::ExecutionContextHandle::NONE;
+            sched.runtime.address_space = crate::runtime::resource::AddressSpaceHandle::NONE;
+            return Ok(Some(ExitedExecution { resources, handle }));
+        }
+        Ok(None)
+    }
+
     pub(super) fn claim_pending_exit_callback(
         &mut self,
-    ) -> Result<Option<(ThreadExtensionView, ThreadId)>, TaskError> {
+    ) -> Result<Option<ExitCallbackClaim>, TaskError> {
         let candidate_count = self.exited_work.candidate_count();
         for _ in 0..candidate_count {
             let thread = self
@@ -324,13 +368,12 @@ impl TaskSystemState {
                     {
                         None
                     } else {
-                        let extension = record
-                            .extension
-                            .as_ref()
-                            .ok_or(TaskError::InvalidConfiguration)?
-                            .as_view();
+                        let extension = record.extension.as_ref().map(ThreadExtension::as_view);
                         record.callbacks.claim_exit()?;
-                        Some(extension)
+                        Some(ExitCallbackClaim {
+                            extension,
+                            core: Arc::clone(&record.core),
+                        })
                     }
                 }
                 Err(TaskError::StaleThreadId) => {
@@ -340,7 +383,7 @@ impl TaskSystemState {
                 Err(error) => return Err(error),
             };
             if let Some(extension) = extension {
-                return Ok(Some((extension, thread)));
+                return Ok(Some(extension));
             }
         }
         Ok(None)
@@ -367,22 +410,24 @@ impl TaskSystemState {
         affinity: &CpuSet,
         preferred: Option<CpuId>,
     ) -> Option<CpuId> {
-        self.cpus
-            .iter()
-            .enumerate()
-            .filter_map(|(index, registration)| {
-                let cpu = CpuId::new(index as u32);
-                if !registration.remote.accepts_placement() || !affinity.contains(cpu) {
-                    return None;
-                }
-                Some((
-                    registration.remote.placement_demand(),
-                    Some(cpu) != preferred,
-                    cpu,
-                ))
-            })
-            .min_by_key(|(load, not_preferred, cpu)| (*load, *not_preferred, cpu.as_u32()))
-            .map(|(_, _, cpu)| cpu)
+        ax_sched::select_initial_cpu(
+            self.cpus
+                .iter()
+                .enumerate()
+                .filter_map(|(index, registration)| {
+                    let cpu = CpuId::new(index as u32);
+                    let remote = &registration.remote;
+                    (remote.accepts_placement() && affinity.contains(cpu)).then(|| {
+                        (
+                            cpu.as_usize(),
+                            remote.placement_demand(),
+                            remote.cpu_capacity,
+                        )
+                    })
+                }),
+            preferred.map(CpuId::as_usize),
+        )
+        .map(|cpu| CpuId::new(cpu as u32))
     }
 
     pub(super) fn publish_affinity_update(
@@ -437,7 +482,7 @@ pub(super) struct CpuRegistration {
 pub(super) struct ThreadSlot {
     pub(super) generation: u32,
     pub(super) record: Option<ThreadRecord>,
-    pub(super) pending_deadline_reservation: u64,
+    pub(super) pending_deadline_reservation: Option<(CpuId, u64)>,
 }
 
 #[derive(Debug)]
@@ -448,6 +493,8 @@ pub(super) struct ThreadRecord {
     pub(super) resources: ThreadResources,
     pub(super) extension: Option<ThreadExtension>,
     pub(super) callbacks: ThreadCallbackState,
+    pub(super) activation: Option<PreparedMigrationDelivery>,
+    pub(super) exclusive_permit: Option<ExclusiveThreadPermit>,
 }
 
 #[derive(Debug)]
@@ -479,4 +526,16 @@ impl ThreadRecord {
         let sched = self.sched.lock();
         sched.pi.blocked_on.is_some() || !sched.pi.donors.is_empty()
     }
+}
+
+/// Pins the common completion and optional OS hook through task-context dispatch.
+pub(super) struct ExitCallbackClaim {
+    pub(super) extension: Option<ThreadExtensionView>,
+    pub(super) core: Arc<ThreadCore>,
+}
+
+/// Owns detached physical resources and pins their OS metadata through destruction.
+pub(super) struct ExitedExecution {
+    pub(super) resources: ThreadResources,
+    pub(super) handle: ThreadHandle,
 }

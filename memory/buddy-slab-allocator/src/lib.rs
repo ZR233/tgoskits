@@ -18,10 +18,12 @@ pub use buddy::{BuddyAllocator, ManagedSection};
 
 pub mod slab;
 pub use slab::{
-    PerCpuSlab, SizeClass, SlabAllocResult, SlabAllocator, SlabDeallocResult,
+    PerCpuSlab, RemoteFreeHint, SizeClass, SlabAllocResult, SlabAllocator, SlabDeallocResult,
     SlabPoolDeallocResult, SlabPoolTrait, SlabTrait, StaticSlabPool,
 };
 
+/// Global allocator composing the buddy page allocator with per-CPU slab
+/// caches and implementing [`core::alloc::GlobalAlloc`].
 pub mod global;
 #[doc(hidden)]
 pub use global::__reset_global_allocator_singleton_for_tests;

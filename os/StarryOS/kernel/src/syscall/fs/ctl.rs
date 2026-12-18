@@ -1,20 +1,15 @@
-use alloc::{
-    ffi::CString,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{ffi::CString, string::ToString, vec, vec::Vec};
 use core::{
     ffi::{c_char, c_int},
     mem::{offset_of, size_of},
     time::Duration,
 };
 
-use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
+use ax_fs_ng::vfs::{current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
-    RenameOptions, VfsError, path::Path,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
+    NodePermission, NodeType, PinnedLocation, RemoveEffect, RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -23,7 +18,10 @@ use linux_raw_sys::{
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{Directory, FileLike, current_fd_table, fd_is_path, get_file_like, resolve_at, with_fs},
+    file::{
+        Directory, FileLike, current_fd_table, fd_is_path, fs_snapshot, get_file_like, resolve_at,
+        with_fs_snapshot,
+    },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
     task::UserTaskRef,
     time::TimeValueLike,
@@ -75,14 +73,6 @@ const _: () = {
     assert!(size_of::<FiemapExtent>() == 56);
     assert!(offset_of!(FiemapExtent, flags) == 40);
 };
-
-fn path_info_at(dirfd: i32, path: &str) -> StarryResult<(String, bool)> {
-    with_fs(dirfd, |fs| {
-        let loc = fs.resolve_no_follow(path)?;
-        let is_dir = loc.metadata()?.node_type == NodeType::Directory;
-        Ok((loc.absolute_path()?.to_string(), is_dir))
-    })
-}
 
 /// The ioctl() system call manipulates the underlying device parameters
 /// of special files.
@@ -238,19 +228,27 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
     let path = vm_load_path_string(current, path)?;
     debug_fn!("sys_chdir <= path: {path}");
 
-    let fs_context = current_fs_context();
-    let mut fs = fs_context.lock();
-    let entry = fs.resolve(path)?;
-    fs.set_current_dir(entry)?;
-    let cwd = fs.current_dir().absolute_path()?.to_string();
+    let context = current_fs_context();
+    let snapshot = fs_snapshot(AT_FDCWD)?;
+    let cred = current.as_thread().cred();
+    let search = |dir: &axfs_ng_vfs::Location| cred.check_search(dir);
+    let entry = snapshot.resolve_checked(path, search)?;
+    entry.check_is_dir()?;
+    search(&entry)?;
+    let cwd = entry.absolute_path()?.to_string();
+    let target = PinnedLocation::new(entry)?;
+    let mut fs = context.lock();
+    let previous = fs.commit_current_dir(&snapshot, &target)?;
     current.as_thread().proc_data.set_cwd_path(cwd);
+    drop(fs);
+    drop(previous);
     Ok(0)
 }
 
 pub fn sys_fchdir(dirfd: i32) -> StarryResult<isize> {
     debug!("sys_fchdir <= dirfd: {dirfd}");
 
-    let entry = with_fs(dirfd, |fs| Ok(fs.current_dir().clone()))?;
+    let entry = with_fs_snapshot(dirfd, |fs| Ok(fs.current_dir().clone()))?;
     current_fs_context().lock().set_current_dir(entry)?;
     Ok(0)
 }
@@ -274,18 +272,24 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let path = vm_load_path_string(current, path)?;
     debug!("sys_chroot <= path: {path}");
 
-    let fs_context = current_fs_context();
-    let mut fs = fs_context.lock();
-    let loc = fs.resolve(path)?;
-    if loc.node_type() != NodeType::Directory {
-        return Err(StarryError::NotADirectory);
+    let thread = current.as_thread();
+    let credentials = thread.cred();
+    let context = current_fs_context();
+    let snapshot = fs_snapshot(AT_FDCWD)?;
+    let check_search = |dir: &axfs_ng_vfs::Location| credentials.check_search(dir);
+    let loc = snapshot.resolve_checked(path, check_search)?;
+    loc.check_is_dir()?;
+    check_search(&loc)?;
+    if !credentials.has_cap_sys_chroot() {
+        return Err(StarryError::OperationNotPermitted);
     }
-    *fs = FsContext::new(loc);
-    let root = fs.root_dir().absolute_path()?.to_string();
-    let cwd = fs.current_dir().absolute_path()?.to_string();
-    let proc_data = current.as_thread().proc_data.clone();
-    proc_data.set_root_path(root);
-    proc_data.set_cwd_path(cwd);
+    let root = loc.absolute_path()?.to_string();
+    let target = PinnedLocation::new(loc)?;
+    let mut fs = context.lock();
+    let previous = fs.commit_root_dir(&snapshot, &target)?;
+    thread.proc_data.set_root_path(root);
+    drop(fs);
+    drop(previous);
     Ok(0)
 }
 
@@ -345,22 +349,16 @@ pub fn sys_mkdirat(
     // call tp:trace_sys_mkdirat
     trace_sys_mkdirat(&path, mode.bits());
 
-    let result = with_fs(dirfd, |fs| match fs.create_dir(&path, mode, uid, gid) {
-        Ok(_) => Ok(0),
-        // mkdir on an existing path should report EEXIST.
-        // Use no-follow lookup so dangling symlinks are treated as existing
-        // entries, and avoid converting empty-path invalid input.
-        Err(VfsError::InvalidInput) if !path.is_empty() && fs.resolve_no_follow(&path).is_ok() => {
-            Err(StarryError::AlreadyExists)
-        }
-        Err(err) => Err(err.into()),
-    });
-    if result.is_ok()
-        && let Ok((path, _)) = path_info_at(dirfd, &path)
-    {
-        crate::file::inotify::notify_create_path(&path, true);
+    let resolve_dirfd = if path.starts_with('/') {
+        AT_FDCWD
+    } else {
+        dirfd
+    };
+    let created = fs_snapshot(resolve_dirfd)?.create_dir(&path, mode, uid, gid, cred.as_ref())?;
+    if let Ok(path) = created.absolute_path() {
+        crate::file::inotify::notify_create_path(path.as_str(), true);
     }
-    result
+    Ok(0)
 }
 
 pub fn sys_mknodat(
@@ -383,41 +381,36 @@ pub fn sys_mknodat(
     // apply umask like mkdir
     perm &= !thread.proc_data.umask();
 
-    // Linux mknod semantics: S_IFDIR → EPERM, unknown type bits → EINVAL.
-    let node_type = match ftype {
-        0 | S_IFREG => NodeType::RegularFile,
-        S_IFCHR => NodeType::CharacterDevice,
-        S_IFBLK => NodeType::BlockDevice,
-        S_IFIFO => NodeType::Fifo,
-        S_IFSOCK => NodeType::Socket,
+    let device = DeviceId(u64::from(dev as u32));
+    let spec = match ftype {
+        0 | S_IFREG => CreateSpec::Regular,
+        S_IFCHR => CreateSpec::CharacterDevice(device),
+        S_IFBLK => CreateSpec::BlockDevice(device),
+        S_IFIFO => CreateSpec::Fifo,
+        S_IFSOCK => CreateSpec::Socket,
         S_IFDIR => return Err(StarryError::OperationNotPermitted),
         _ => return Err(StarryError::InvalidInput),
     };
 
     let cred = thread.cred();
-    let uid = cred.fsuid;
-    let gid = cred.fsgid;
-    let res = with_fs(dirfd, |fs| {
-        let (dir, name) = fs.resolve_nonexistent(Path::new(&path))?;
-        let loc = dir.create(
-            name,
-            node_type,
-            NodePermission::from_bits_truncate(perm as u16),
-            uid,
-            gid,
-        )?;
-
-        // If device node, set rdev via update_metadata
-        if matches!(node_type, NodeType::CharacterDevice | NodeType::BlockDevice) {
-            loc.update_metadata(MetadataUpdate {
-                rdev: Some(DeviceId(dev)),
-                ..Default::default()
-            })?;
-        }
-
+    let is_whiteout = spec == CreateSpec::CharacterDevice(DeviceId::default());
+    if spec.device().is_some() && !is_whiteout && !cred.has_cap_mknod() {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    let attr = CreateAttr::new(
+        NodePermission::from_bits_truncate(perm as u16),
+        cred.fsuid,
+        cred.fsgid,
+    );
+    let resolve_dirfd = if path.starts_with('/') {
+        AT_FDCWD
+    } else {
+        dirfd
+    };
+    with_fs_snapshot(resolve_dirfd, |fs| {
+        fs.create_node(Path::new(&path), spec, attr, cred.as_ref())?;
         Ok(0)
-    })?;
-    Ok(res)
+    })
 }
 
 // Directory buffer for getdents64 syscall.
@@ -551,25 +544,41 @@ pub fn sys_linkat(
          new_path: {new_path}, flags: {flags}"
     );
 
-    // Unlike most *at syscalls, linkat() does not follow old_path when flags
-    // is 0. It follows the final symlink only with AT_SYMLINK_FOLLOW.
-    let resolve_flags = if flags & AT_SYMLINK_FOLLOW != 0 {
-        flags & AT_EMPTY_PATH
+    let cred = current.as_thread().cred();
+    let old = old_path.as_deref().filter(|path| !path.is_empty());
+    let new_dirfd = if new_path.starts_with('/') {
+        AT_FDCWD
     } else {
-        (flags & AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW
+        new_dirfd
     };
-
-    let old = resolve_at(old_dirfd, old_path.as_deref(), resolve_flags)?
-        .into_file()
-        .ok_or(StarryError::BadFileDescriptor)?;
-    if old.is_dir() {
-        return Err(StarryError::OperationNotPermitted);
+    let destination_path = Path::new(&new_path);
+    if let Some(old) = old {
+        let old_dirfd = if old.starts_with('/') {
+            AT_FDCWD
+        } else {
+            old_dirfd
+        };
+        let source = fs_snapshot(old_dirfd)?;
+        fs_snapshot(new_dirfd)?.link_from_path(
+            &source,
+            Path::new(old),
+            flags & AT_SYMLINK_FOLLOW != 0,
+            destination_path,
+            cred.as_ref(),
+        )?;
+    } else {
+        // AT_EMPTY_PATH uses the actual fd only when the pathname is empty.
+        if flags & AT_EMPTY_PATH == 0 || !cred.has_cap_dac_read_search() {
+            return Err(StarryError::NotFound);
+        }
+        let source = resolve_at(old_dirfd, None, AT_EMPTY_PATH, &cred)?
+            .into_file()
+            .ok_or(StarryError::BadFileDescriptor)?;
+        if source.is_dir() {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        fs_snapshot(new_dirfd)?.link_from_location(&source, destination_path, cred.as_ref())?;
     }
-    let (new_dir, new_name) = with_fs(new_dirfd, |fs| {
-        Ok(fs.resolve_nonexistent(Path::new(&new_path))?)
-    })?;
-
-    new_dir.link(new_name, &old)?;
     Ok(0)
 }
 
@@ -594,6 +603,7 @@ pub fn sys_unlinkat(
     flags: i32,
 ) -> StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
+    let cred = current.as_thread().cred();
 
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
@@ -604,22 +614,24 @@ pub fn sys_unlinkat(
         return Err(StarryError::InvalidInput);
     }
 
-    let deleted = path_info_at(dirfd, &path).ok();
-    let result = with_fs(dirfd, |fs| {
-        if flags & AT_REMOVEDIR as i32 != 0 {
-            fs.remove_dir(&path)?;
-        } else {
-            fs.remove_file(&path)?;
-        }
-        Ok(0)
-    });
-    if result.is_ok()
-        && let Some((path, is_dir)) = deleted
+    let resolve_dirfd = if path.starts_with('/') {
+        AT_FDCWD
+    } else {
+        dirfd
+    };
+    let is_dir = flags & AT_REMOVEDIR as i32 != 0;
+    let (outcome, spelling) = fs_snapshot(resolve_dirfd)?.remove_path_with_effect(
+        Path::new(&path),
+        is_dir,
+        cred.as_ref(),
+    )?;
+    if matches!(outcome.effect, RemoveEffect::Removed)
+        && let Some(path) = spelling
     {
-        // Notify watchers only after the filesystem deletion has succeeded.
-        crate::file::inotify::notify_delete_path(&path, is_dir);
+        crate::file::inotify::notify_delete_path(path.as_str(), is_dir);
     }
-    result
+    outcome.status?;
+    Ok(0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -633,7 +645,18 @@ pub fn sys_unlink(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
 }
 
 pub fn sys_getcwd(current: &UserTaskRef, buf: *mut u8, size: usize) -> StarryResult<isize> {
-    let cwd = current_fs_context().lock().current_dir().absolute_path()?;
+    let cwd = {
+        let fs = fs_snapshot(AT_FDCWD)?;
+        let display = fs.current_dir().display_path(Some(fs.root_dir()))?;
+        if display.deleted {
+            return Err(VfsError::NotFound.into());
+        }
+        if display.unreachable {
+            alloc::format!("(unreachable){}", display.path).into()
+        } else {
+            display.path
+        }
+    };
     debug!("sys_getcwd => cwd: {cwd}");
 
     let cwd = CString::new(cwd.as_str()).map_err(|_| StarryError::InvalidInput)?;
@@ -669,30 +692,13 @@ pub fn sys_symlinkat(
     let cred = current.as_thread().cred();
     let uid = cred.fsuid;
     let gid = cred.fsgid;
-    with_fs(new_dirfd, |fs| {
-        let (parent, name) = fs.resolve_parent(Path::new(&linkpath))?;
-        match parent.lookup_no_follow(&name) {
-            Ok(_) => return Err(StarryError::AlreadyExists),
-            Err(VfsError::NotFound) => {}
-            Err(err) => return Err(err.into()),
-        }
-        let meta = parent.metadata()?;
-        if !cred.has_cap_dac_override() {
-            let can_create = if cred.fsuid == meta.uid {
-                meta.mode
-                    .contains(NodePermission::OWNER_WRITE | NodePermission::OWNER_EXEC)
-            } else if cred.in_group(meta.gid) {
-                meta.mode
-                    .contains(NodePermission::GROUP_WRITE | NodePermission::GROUP_EXEC)
-            } else {
-                meta.mode
-                    .contains(NodePermission::OTHER_WRITE | NodePermission::OTHER_EXEC)
-            };
-            if !can_create {
-                return Err(StarryError::PermissionDenied);
-            }
-        }
-        fs.symlink(target, linkpath, uid, gid)?;
+    let resolve_dirfd = if linkpath.starts_with('/') {
+        AT_FDCWD
+    } else {
+        new_dirfd
+    };
+    with_fs_snapshot(resolve_dirfd, |fs| {
+        fs.symlink(target, linkpath, uid, gid, cred.as_ref())?;
         Ok(0)
     })
 }
@@ -722,10 +728,27 @@ pub fn sys_readlinkat(
 
     debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
 
-    let link = with_fs(dirfd, |fs| {
-        let entry = fs.resolve_no_follow(path)?;
-        Ok(entry.read_link()?)
-    })?;
+    let entry = if path.is_empty() {
+        if dirfd == AT_FDCWD {
+            return Err(StarryError::NotFound);
+        }
+        let entry = crate::file::resolve_fd(dirfd)?
+            .into_file()
+            .ok_or(StarryError::NotFound)?;
+        if entry.node_type() != NodeType::Symlink {
+            return Err(StarryError::NotFound);
+        }
+        entry
+    } else {
+        let dirfd = if path.starts_with('/') {
+            AT_FDCWD
+        } else {
+            dirfd
+        };
+        let cred = current.as_thread().cred();
+        fs_snapshot(dirfd)?.resolve_no_follow_checked(path, |dir| cred.check_search(dir))?
+    };
+    let link = entry.read_link()?;
     let read = size.min(link.len());
     vm_write_slice(current, buf, &link.as_bytes()[..read])?;
     Ok(read as isize)
@@ -776,12 +799,11 @@ pub fn sys_fchownat(
         .nullable()
         .map(|path| vm_load_path_string(current, path))
         .transpose()?;
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
+    let cred = current.as_thread().cred();
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
     let meta = loc.metadata()?;
-
-    let cred = current.as_thread().cred();
 
     // Permission checks following Linux semantics:
     // - Changing the file owner (uid) requires CAP_CHOWN.
@@ -887,12 +909,12 @@ pub fn sys_fchmodat(
         return Err(StarryError::BadFileDescriptor); // (2) and (3)
     }
 
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
+    let cred = current.as_thread().cred();
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
     // Only the file owner or a process with CAP_FOWNER may change mode bits.
-    let cred = current.as_thread().cred();
     if !cred.has_cap_fowner() {
         let meta = loc.metadata()?;
         if cred.fsuid != meta.uid {
@@ -920,7 +942,7 @@ fn update_times(
         .nullable()
         .map(|path| vm_load_string(current, path))
         .transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags)?
+    resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?
         .update_metadata(MetadataUpdate {
@@ -989,9 +1011,6 @@ pub fn sys_utimensat(
     mut flags: u32,
 ) -> StarryResult<isize> {
     const UTIMENSAT_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
-    if flags & !UTIMENSAT_VALID_FLAGS != 0 {
-        return Err(StarryError::InvalidInput);
-    }
     if path.is_null() && dirfd != AT_FDCWD {
         flags |= AT_EMPTY_PATH;
     }
@@ -1019,7 +1038,11 @@ pub fn sys_utimensat(
         (Some(time), Some(time), true)
     };
     if atime.is_none() && mtime.is_none() {
+        // Linux returns this no-op before validating flags.
         return Ok(0);
+    }
+    if flags & !UTIMENSAT_VALID_FLAGS != 0 {
+        return Err(StarryError::InvalidInput);
     }
 
     // Resolve file and check permissions.
@@ -1030,11 +1053,11 @@ pub fn sys_utimensat(
         .nullable()
         .map(|path| vm_load_path_string(current, path))
         .transpose()?;
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
+    let cred = current.as_thread().cred();
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
-    let cred = current.as_thread().cred();
     if !cred.has_cap_fowner() {
         let meta = loc.metadata()?;
         if cred.fsuid != meta.uid {
@@ -1112,24 +1135,32 @@ pub fn sys_renameat2(
          new_path: {new_path}, flags: {flags}"
     );
 
-    let (old_dir, old_name) =
-        with_fs(old_dirfd, |fs| Ok(fs.resolve_parent(Path::new(&old_path))?))?;
-    let (new_dir, new_name) =
-        with_fs(new_dirfd, |fs| Ok(fs.resolve_parent(Path::new(&new_path))?))?;
-
-    if flags & RENAME_NOREPLACE != 0 {
-        // Linux reports a missing source leaf before checking whether the
-        // no-replace destination already exists.
-        old_dir.lookup_no_follow(&old_name)?;
-        match new_dir.lookup_no_follow(&new_name) {
-            Ok(_) => return Err(StarryError::AlreadyExists),
-            Err(VfsError::NotFound) => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    // Propagate the filesystem errno directly to match renameat2 callers.
-    old_dir.rename_with_options(&old_name, &new_dir, &new_name, options)?;
+    let old_dirfd = if old_path.starts_with('/') {
+        AT_FDCWD
+    } else {
+        old_dirfd
+    };
+    let new_dirfd = if new_path.starts_with('/') {
+        AT_FDCWD
+    } else {
+        new_dirfd
+    };
+    let cred = current.as_thread().cred();
+    let source = fs_snapshot(old_dirfd)?;
+    // Two names relative to the same directory must see one cwd/root snapshot.
+    let destination = if old_dirfd == new_dirfd {
+        source.clone()
+    } else {
+        fs_snapshot(new_dirfd)?
+    };
+    source
+        .rename_paths_with_effect(
+            Path::new(&old_path),
+            (&destination, Path::new(&new_path)),
+            options,
+            cred.as_ref(),
+        )?
+        .status?;
     Ok(0)
 }
 
@@ -1174,7 +1205,7 @@ pub fn sys_sync() -> StarryResult<isize> {
             // write back block-cache dirt of every device (other partitions) and
             // issue their flush barriers.
             #[cfg(any(feature = "ext4", feature = "fat"))]
-            ax_fs_ng::sync_all_block_caches()?;
+            ax_block::block::sync_all_block_caches()?;
             Ok(())
         },
     )

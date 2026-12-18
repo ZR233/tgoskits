@@ -1,3 +1,6 @@
+mod round_robin;
+mod tick_accounting;
+
 use std::{
     hint,
     sync::{
@@ -15,7 +18,7 @@ use ax_std::os::arceos::{
     },
     modules::ax_hal::percpu::this_cpu_id,
     task::{
-        sched::{CpuSet, FairMode, Nice, RtPriority, SchedulePolicy},
+        sched::{CpuId, CpuSet, FairMode, Nice, RtPriority, SchedulePolicy},
         thread::{
             ThreadId,
             current::{current_thread_id, set_current_thread_affinity},
@@ -48,6 +51,12 @@ fn wait_until(mut condition: impl FnMut() -> bool, message: &'static str) {
         assert!(started.elapsed() < PROGRESS_TIMEOUT, "{message}");
         thread::yield_now();
     }
+}
+
+fn single_cpu(cpu_count: usize, cpu: usize) -> CpuSet {
+    let mut affinity = CpuSet::empty(cpu_count);
+    assert!(affinity.insert(CpuId::new(cpu as u32)));
+    affinity
 }
 
 fn wait_for_preemption(mut condition: impl FnMut() -> bool) -> bool {
@@ -308,11 +317,13 @@ fn promoted_fifo_keeps_running_after_one_period() -> crate::TestResult {
 }
 
 pub fn run() -> crate::TestResult {
+    round_robin::run()?;
     let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
     assert!(
         cpu_count >= 3,
         "task-rt-policy requires at least three CPUs"
     );
+    tick_accounting::run(cpu_count);
     higher_priority_wake_preempts_current();
     preempted_rt_donor_is_pushed_to_a_lower_priority_cpu(cpu_count);
     promoted_fifo_keeps_running_after_one_period()?;

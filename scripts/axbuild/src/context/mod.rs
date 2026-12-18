@@ -1,18 +1,16 @@
 use std::{
-    collections::HashMap,
     env,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::Instant,
 };
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use log::info;
 use ostool::{
     board::{self as ostool_board, BoardRunRequest, RunBoardOptions, config::BoardRunConfig},
     build::{
-        self as ostool_build, CargoQemuRunnerArgs, CargoRunnerKind, CargoUbootRunnerArgs,
-        RuntimeArtifactInput,
+        self as ostool_build, CargoQemuRunnerArgs, CargoRunnerKind, RuntimeArtifactInput,
         config::{BuildConfig, BuildSystem, Cargo},
     },
     invocation::{Invocation, InvocationOptions},
@@ -23,21 +21,27 @@ use ostool::{
 };
 
 mod arch;
+mod board_elf;
 mod resolve;
 mod snapshot;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod types;
 mod workspace;
 
 pub(crate) use arch::{
-    CrossCompileSpec, arch_for_target, arch_for_target_checked, arch_spec_for_target,
+    CrossCompileSpec, LinuxQemuSpec, arch_for_target_checked, arch_spec_for_target,
     cross_compile_spec_for_arch_checked, default_rootfs_image_for_arch,
-    resolve_arceos_arch_and_target, resolve_axvisor_arch_and_target,
-    resolve_starry_arch_and_target, starry_arch_for_target_checked, starry_target_for_arch_checked,
-    supported_arches, supported_targets, validate_supported_target,
+    linux_qemu_spec_for_arch_checked, resolve_arceos_arch_and_target,
+    resolve_axvisor_arch_and_target, resolve_starry_arch_and_target,
+    starry_arch_for_target_checked, starry_target_for_arch_checked, supported_arches,
+    supported_targets, validate_supported_target,
 };
-pub(crate) use resolve::{AxvisorRequestPaths, snapshot_path_value};
+pub(crate) use resolve::snapshot_path_value;
+pub(crate) use snapshot::export_config_with_snapshot;
+pub(crate) use types::RequestEnvironment;
 pub use types::{
     ARCEOS_SNAPSHOT_FILE, AXVISOR_SNAPSHOT_FILE, ArceosCommandSnapshot, ArceosQemuSnapshot,
     ArceosUbootSnapshot, AxvisorCliArgs, AxvisorCommandSnapshot, AxvisorQemuSnapshot,
@@ -48,9 +52,9 @@ pub use types::{
     StarryUbootSnapshot,
 };
 pub(crate) use workspace::{
-    axbuild_tmp_dir, find_workspace_root, workspace_manifest_path,
-    workspace_member_dir as resolve_workspace_member_dir, workspace_metadata_root_manifest,
-    workspace_metadata_root_manifest_with_deps, workspace_root_path,
+    WorkspaceContext, axbuild_tmp_dir, resolve_axbuild_artifact_path, workspace_manifest_path,
+    workspace_metadata_root_manifest, workspace_metadata_root_manifest_with_deps,
+    workspace_root_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,58 +80,72 @@ fn snapshot_store_disabled() -> bool {
 pub struct AppContext {
     invocation: Invocation,
     build_config_path: Option<PathBuf>,
-    root: PathBuf,
-    member_dirs: HashMap<String, PathBuf>,
+    workspace: WorkspaceContext,
     original_path: OsString,
     debug: bool,
 }
 
 impl AppContext {
     pub(crate) fn new() -> anyhow::Result<Self> {
-        let workspace_root = find_workspace_root();
-        crate::support::logging::init_logging(&workspace_root)?;
+        Self::new_with_target_dir(None)
+    }
 
-        info!("Workspace root: {}", workspace_root.display());
+    pub(crate) fn new_with_target_dir(target_dir: Option<&Path>) -> anyhow::Result<Self> {
+        let workspace = WorkspaceContext::discover(target_dir)?;
+        Self::from_workspace_context(workspace)
+    }
 
-        let invocation = Self::new_invocation(&workspace_root, false)
+    pub(crate) fn from_workspace_root(
+        workspace_root: &Path,
+        target_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let workspace = WorkspaceContext::from_root(workspace_root, target_dir)?;
+        Self::from_workspace_context(workspace)
+    }
+
+    fn from_workspace_context(workspace: WorkspaceContext) -> anyhow::Result<Self> {
+        crate::support::logging::init_logging(workspace.root())?;
+
+        info!("Workspace root: {}", workspace.root().display());
+        info!(
+            "Cargo target directory: {}",
+            workspace.target_dir().display()
+        );
+
+        let invocation = Self::new_invocation(&workspace, false)
             .context("failed to initialize ostool invocation")?;
         Ok(Self {
             invocation,
             build_config_path: None,
-            root: workspace_root,
-            member_dirs: HashMap::new(),
+            workspace,
             original_path: env::var_os("PATH").unwrap_or_default(),
             debug: false,
         })
     }
 
     pub(crate) fn workspace_root(&self) -> &Path {
-        &self.root
+        self.workspace.root()
     }
 
-    pub(crate) fn workspace_member_dir(&mut self, package: &str) -> anyhow::Result<&Path> {
-        if !self.member_dirs.contains_key(package) {
-            let member_dir = resolve_workspace_member_dir(package)?;
-            info!(
-                "Workspace member dir for {package}: {}",
-                member_dir.display()
-            );
-            self.member_dirs.insert(package.to_string(), member_dir);
-        }
+    pub(crate) fn workspace_metadata(&self) -> &cargo_metadata::Metadata {
+        self.workspace.metadata()
+    }
 
-        self.member_dirs
-            .get(package)
-            .map(PathBuf::as_path)
-            .context("workspace member dir should be initialized")
+    pub(crate) fn target_dir(&self) -> &Path {
+        self.workspace.target_dir()
+    }
+
+    pub(crate) fn workspace_context(&self) -> &WorkspaceContext {
+        &self.workspace
     }
 
     pub(crate) async fn build(
         &mut self,
         cargo: Cargo,
-        build_config_path: PathBuf,
+        build_config_path: impl Into<Option<PathBuf>>,
     ) -> anyhow::Result<ostool_build::CargoBuildOutput> {
+        reject_raw_target_dir_args(&cargo)?;
         self.set_build_config_path(build_config_path);
-        let _env_guard = EnvRestoreGuard::set(&cargo.env);
         let build_config_path = self.build_config_path.clone();
         let stage = StageLog::start(format!(
             "cargo build package={} target={} config={}",
@@ -139,7 +157,15 @@ impl AppContext {
             ostool_build::cargo_build(&mut self.invocation, &cargo, build_config_path.as_deref())
                 .await?;
         stage.done();
+        let map_path = output.elf_path().with_extension("axbt");
+        crate::build::symbol_map::generate_axbt_map(output.elf_path(), &map_path)?;
         println!("[axbuild] cargo build elf={}", output.elf_path().display());
+        if cargo.to_bin {
+            println!(
+                "[axbuild] cargo build bin={}",
+                cargo_bin_path_for_elf(output.elf_path()).display()
+            );
+        }
         println!(
             "[axbuild] cargo build artifact_dir={}",
             output.cargo_artifact_dir().display()
@@ -158,53 +184,130 @@ impl AppContext {
     pub(crate) async fn qemu(
         &mut self,
         cargo: Cargo,
-        build_config_path: PathBuf,
+        build_config_path: impl Into<Option<PathBuf>>,
         qemu: Option<QemuConfig>,
     ) -> anyhow::Result<()> {
-        let _env_guard = EnvRestoreGuard::set(&cargo.env);
+        reject_raw_target_dir_args(&cargo)?;
         let _path_guard = self.scoped_qemu_path(&cargo)?;
         self.set_build_config_path(build_config_path);
         let build_config_path = self.build_config_path.clone();
+        let Some(mut qemu) = qemu else {
+            return ostool_build::cargo_run(
+                &mut self.invocation,
+                &cargo,
+                build_config_path.as_deref(),
+                &CargoRunnerKind::Qemu(Box::new(CargoQemuRunnerArgs {
+                    qemu: None,
+                    debug: self.debug,
+                    dtb_dump: false,
+                })),
+            )
+            .await;
+        };
         let stage = StageLog::start(format!(
             "qemu build+run package={} target={} config={}",
             cargo.package,
             cargo.target,
             display_optional_path(build_config_path.as_deref())
         ));
-        let result = ostool_build::cargo_run(
-            &mut self.invocation,
-            &cargo,
-            build_config_path.as_deref(),
-            &CargoRunnerKind::Qemu(Box::new(CargoQemuRunnerArgs {
-                qemu,
-                debug: self.debug,
-                dtb_dump: false,
-            })),
-        )
-        .await;
+        let output = self.build(cargo.clone(), build_config_path).await?;
+        self.prepare_elf_artifact(output.elf_path().to_path_buf(), qemu.to_bin)
+            .await?;
+        let symbol_initramfs = crate::execution::qemu::prepare_qemu_initramfs_with_symbols(
+            &qemu,
+            &output.elf_path().with_extension("axbt"),
+            &cargo.target,
+        )?;
+        if let Some(archive) = &symbol_initramfs {
+            qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
+        let result = self.run_qemu(&cargo, qemu).await;
         if result.is_ok() {
             stage.done();
         }
         result
     }
 
-    pub(crate) async fn run_qemu(
-        &mut self,
-        cargo: &Cargo,
-        qemu: QemuConfig,
-        capture_backtrace: Option<crate::backtrace::BacktraceQemuCapture>,
-    ) -> anyhow::Result<()> {
-        let success_regex = qemu.success_regex.clone();
-        let (capture_backtrace, success_output) =
-            crate::support::qemu_success::capture_required_success_output(
-                &success_regex,
-                capture_backtrace,
-            );
+    pub(crate) async fn run_qemu(&mut self, cargo: &Cargo, qemu: QemuConfig) -> anyhow::Result<()> {
+        let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
+        let success_output =
+            crate::support::qemu_success::capture_required_success_output(&success_regex);
         let stage = StageLog::start(format!(
             "qemu run package={} target={}",
             cargo.package, cargo.target
         ));
-        let result = self.run_qemu_captured(cargo, qemu, capture_backtrace).await;
+        let result = self
+            .run_qemu_captured(cargo, qemu, success_output.clone())
+            .await;
+        let result = crate::support::qemu_success::verify_qemu_success_contract(
+            result,
+            success_output.as_ref(),
+        );
+        if result.is_ok() {
+            stage.done();
+        }
+        result
+    }
+
+    /// Runs a QEMU configuration that supplies its own `-kernel` argument
+    /// (for example a Linux image that kexecs into a built guest) while still
+    /// applying `ostool`'s arch detection, timeout, and serial check contract.
+    pub(crate) async fn run_qemu_external_kernel(
+        &mut self,
+        cargo: &Cargo,
+        qemu: QemuConfig,
+    ) -> anyhow::Result<()> {
+        let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
+        let success_output =
+            crate::support::qemu_success::capture_required_success_output(&success_regex);
+        let stage = StageLog::start(format!(
+            "qemu run external-kernel package={} target={}",
+            cargo.package, cargo.target
+        ));
+        let _path_guard = self.scoped_qemu_path(cargo)?;
+        let output_capture = success_output
+            .as_ref()
+            .map(|output| {
+                crate::support::qemu_output_capture::QemuOutputCaptureGuard::install(Some(
+                    output.clone(),
+                ))
+            })
+            .transpose()
+            .context("failed to install QEMU output capture")?;
+        let mut invocation = Self::new_invocation(&self.workspace, self.debug)
+            .context("failed to initialize ostool invocation for external kernel")?;
+        reject_raw_target_dir_args(cargo)?;
+        let mut runtime_cargo = cargo.clone();
+        runtime_cargo.target = if cargo.target.contains("riscv64") {
+            "riscv64gc-unknown-none-elf".into()
+        } else if cargo.target.contains("aarch64") {
+            "aarch64-unknown-none-softfloat".into()
+        } else {
+            cargo.target.clone()
+        };
+        ostool_build::activate_build_config(
+            &mut invocation,
+            &BuildConfig {
+                system: BuildSystem::Cargo(Box::new(runtime_cargo)),
+                ..Default::default()
+            },
+            None,
+        )?;
+        let runtime_arch = if cargo.target.contains("riscv64") {
+            "riscv64"
+        } else if cargo.target.contains("aarch64") {
+            "aarch64"
+        } else {
+            anyhow::bail!(
+                "unsupported external QEMU target architecture: {}",
+                cargo.target
+            );
+        };
+        invocation.set_runtime_arch(runtime_arch)?;
+
+        let result =
+            ostool_qemu::run_qemu(&mut invocation, &qemu, RunQemuOptions { dtb_dump: false }).await;
+        drop(output_capture);
         let result = crate::support::qemu_success::verify_qemu_success_contract(
             result,
             success_output.as_ref(),
@@ -219,12 +322,16 @@ impl AppContext {
         &mut self,
         cargo: &Cargo,
         qemu: QemuConfig,
-        capture_backtrace: Option<crate::backtrace::BacktraceQemuCapture>,
+        success_output: Option<crate::support::qemu_success::QemuSuccessOutput>,
     ) -> anyhow::Result<()> {
         let _path_guard = self.scoped_qemu_path(cargo)?;
-        let output_capture = capture_backtrace
+        let output_capture = success_output
             .as_ref()
-            .map(crate::support::backtrace_output_capture::BacktraceOutputCaptureGuard::install)
+            .map(|output| {
+                crate::support::qemu_output_capture::QemuOutputCaptureGuard::install(Some(
+                    output.clone(),
+                ))
+            })
             .transpose()
             .context("failed to install QEMU output capture")?;
         self.activate_cargo_build_context(cargo)?;
@@ -242,10 +349,9 @@ impl AppContext {
         &mut self,
         cargo: &Cargo,
         mut qemu: QemuConfig,
-        capture_backtrace: Option<crate::backtrace::BacktraceQemuCapture>,
     ) -> anyhow::Result<()> {
         if !crate::support::axtest_coverage::enabled(cargo) {
-            return self.run_qemu(cargo, qemu, capture_backtrace).await;
+            return self.run_qemu(cargo, qemu).await;
         }
 
         let paths = crate::support::axtest_coverage::AxtestCoveragePaths::new(
@@ -254,17 +360,15 @@ impl AppContext {
             cargo
                 .test
                 .as_deref()
-                .context("axtest coverage requires a Cargo test target")?,
+                .or(cargo.bin.as_deref())
+                .unwrap_or(&cargo.package),
             &cargo.target,
         )?;
         crate::support::axtest_coverage::apply_qemu_monitor(&mut qemu, &paths)?;
         crate::support::axtest_coverage::update_success_regex(&mut qemu);
-        let success_regex = qemu.success_regex.clone();
-        let (capture_backtrace, success_output) =
-            crate::support::qemu_success::capture_required_success_output(
-                &success_regex,
-                capture_backtrace,
-            );
+        let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
+        let success_output =
+            crate::support::qemu_success::capture_required_success_output(&success_regex);
         let success_output = success_output
             .context("axtest coverage requires a host completion success contract")?;
         let capture = crate::support::axtest_coverage::AxtestCoverageCaptureGuard::install(
@@ -276,11 +380,19 @@ impl AppContext {
             "qemu run package={} target={}",
             cargo.package, cargo.target
         ));
-        let result = self.run_qemu_captured(cargo, qemu, capture_backtrace).await;
-        capture.finish()?;
-        let result = crate::support::qemu_success::verify_qemu_success_contract(
+        let host_completion_step = qemu.shell_check_steps.len().checked_sub(1);
+        let result = self
+            .run_qemu_captured(cargo, qemu, Some(success_output.clone()))
+            .await;
+        let coverage_result = capture.finish();
+        let qemu_result = crate::support::qemu_success::verify_qemu_host_completion_contract(
             result,
             Some(&success_output),
+            coverage_result.as_ref().ok().and(host_completion_step),
+        );
+        let result = crate::support::qemu_success::combine_qemu_and_coverage_results(
+            qemu_result,
+            coverage_result,
         );
         if result.is_ok() {
             stage.done();
@@ -288,20 +400,17 @@ impl AppContext {
         result
     }
 
-    pub(crate) async fn run_prepared_qemu(
-        &mut self,
-        qemu: QemuConfig,
-        capture_backtrace: Option<crate::backtrace::BacktraceQemuCapture>,
-    ) -> anyhow::Result<()> {
-        let success_regex = qemu.success_regex.clone();
-        let (capture_backtrace, success_output) =
-            crate::support::qemu_success::capture_required_success_output(
-                &success_regex,
-                capture_backtrace,
-            );
-        let output_capture = capture_backtrace
+    pub(crate) async fn run_prepared_qemu(&mut self, qemu: QemuConfig) -> anyhow::Result<()> {
+        let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
+        let success_output =
+            crate::support::qemu_success::capture_required_success_output(&success_regex);
+        let output_capture = success_output
             .as_ref()
-            .map(crate::support::backtrace_output_capture::BacktraceOutputCaptureGuard::install)
+            .map(|output| {
+                crate::support::qemu_output_capture::QemuOutputCaptureGuard::install(Some(
+                    output.clone(),
+                ))
+            })
             .transpose()
             .context("failed to install QEMU output capture")?;
         let stage = StageLog::start("qemu run prepared artifact");
@@ -334,25 +443,31 @@ impl AppContext {
     pub(crate) async fn uboot(
         &mut self,
         cargo: Cargo,
-        build_config_path: PathBuf,
-        uboot: Option<UbootConfig>,
+        build_config_path: impl Into<Option<PathBuf>>,
+        mut uboot: Option<UbootConfig>,
     ) -> anyhow::Result<()> {
-        let _env_guard = EnvRestoreGuard::set(&cargo.env);
+        reject_raw_target_dir_args(&cargo)?;
         self.set_build_config_path(build_config_path);
         let build_config_path = self.build_config_path.clone();
+        let to_bin = cargo.to_bin;
         let stage = StageLog::start(format!(
             "uboot build+run package={} target={} config={}",
             cargo.package,
             cargo.target,
             display_optional_path(build_config_path.as_deref())
         ));
-        let result = ostool_build::cargo_run(
-            &mut self.invocation,
-            &cargo,
-            build_config_path.as_deref(),
-            &CargoRunnerKind::Uboot(Box::new(CargoUbootRunnerArgs { uboot })),
-        )
-        .await;
+        let mut uboot = uboot.take().unwrap_or_default();
+        let output = self.build(cargo.clone(), build_config_path).await?;
+        let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
+            uboot.boot.initramfs.as_deref().map(Path::new),
+            &output.elf_path().with_extension("axbt"),
+        )?;
+        if let Some(archive) = &symbol_initramfs {
+            uboot.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
+        self.prepare_elf_artifact(output.elf_path().to_path_buf(), to_bin)
+            .await?;
+        let result = self.run_prepared_uboot(uboot).await;
         if result.is_ok() {
             stage.done();
         }
@@ -362,11 +477,11 @@ impl AppContext {
     pub(crate) async fn board(
         &mut self,
         cargo: Cargo,
-        build_config_path: PathBuf,
-        board_config: BoardRunConfig,
+        build_config_path: impl Into<Option<PathBuf>>,
+        mut board_config: BoardRunConfig,
         options: RunBoardOptions,
     ) -> anyhow::Result<()> {
-        let _env_guard = EnvRestoreGuard::set(&cargo.env);
+        reject_raw_target_dir_args(&cargo)?;
         self.set_build_config_path(build_config_path);
         let build_config_path = self.build_config_path.clone();
         let stage = StageLog::start(format!(
@@ -375,14 +490,22 @@ impl AppContext {
             cargo.target,
             display_optional_path(build_config_path.as_deref())
         ));
-        let result = ostool_board::cargo_run_board(
-            &mut self.invocation,
-            &cargo,
-            build_config_path.as_deref(),
-            &board_config,
-            options,
-        )
-        .await;
+        let output = self.build(cargo.clone(), build_config_path).await?;
+        let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
+            board_config.boot.initramfs.as_deref().map(Path::new),
+            &output.elf_path().with_extension("axbt"),
+        )?;
+        if let Some(archive) = &symbol_initramfs {
+            board_config.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
+        let result = self
+            .board_prepared_elf(
+                output.elf_path().to_path_buf(),
+                self.build_config_path.clone(),
+                board_config,
+                options,
+            )
+            .await;
         if result.is_ok() {
             stage.done();
         }
@@ -392,26 +515,27 @@ impl AppContext {
     pub(crate) async fn board_prepared_elf(
         &mut self,
         elf_path: PathBuf,
-        to_bin: bool,
-        build_config_path: PathBuf,
+        build_config_path: impl Into<Option<PathBuf>>,
         board_config: BoardRunConfig,
         options: RunBoardOptions,
     ) -> anyhow::Result<()> {
         self.set_build_config_path(build_config_path);
         let prepare_stage = StageLog::start(format!(
-            "prepare runtime artifact elf={} to_bin={}",
-            elf_path.display(),
-            to_bin
+            "prepare runtime artifact elf={}",
+            elf_path.display()
         ));
+        let runtime_elf =
+            board_elf::BoardElf::prepare(&elf_path, &self.workspace.axbuild_artifact_dir())?;
         ostool_build::prepare_runtime_artifact(
             &mut self.invocation,
-            RuntimeArtifactInput::new(elf_path, to_bin),
+            RuntimeArtifactInput::new(runtime_elf.path(), false),
         )?;
         prepare_stage.done();
 
         let run_stage = StageLog::start("board run prepared artifact");
         let result =
             ostool_board::run_prepared_board(&mut self.invocation, &board_config, options).await;
+        drop(runtime_elf);
         if result.is_ok() {
             run_stage.done();
         }
@@ -421,19 +545,19 @@ impl AppContext {
     pub(crate) async fn board_prepared_elf_with_request(
         &mut self,
         elf_path: PathBuf,
-        to_bin: bool,
-        build_config_path: PathBuf,
+        build_config_path: impl Into<Option<PathBuf>>,
         board_request: BoardRunRequest,
     ) -> anyhow::Result<()> {
         self.set_build_config_path(build_config_path);
         let prepare_stage = StageLog::start(format!(
-            "prepare runtime artifact elf={} to_bin={}",
-            elf_path.display(),
-            to_bin
+            "prepare runtime artifact elf={}",
+            elf_path.display()
         ));
+        let runtime_elf =
+            board_elf::BoardElf::prepare(&elf_path, &self.workspace.axbuild_artifact_dir())?;
         ostool_build::prepare_runtime_artifact(
             &mut self.invocation,
-            RuntimeArtifactInput::new(elf_path, to_bin),
+            RuntimeArtifactInput::new(runtime_elf.path(), false),
         )?;
         prepare_stage.done();
 
@@ -441,6 +565,7 @@ impl AppContext {
         let result =
             ostool_board::run_prepared_board_with_request(&mut self.invocation, board_request)
                 .await;
+        drop(runtime_elf);
         if result.is_ok() {
             run_stage.done();
         }
@@ -452,7 +577,7 @@ impl AppContext {
             return Ok(());
         }
 
-        self.invocation = Self::new_invocation(&self.root, debug)
+        self.invocation = Self::new_invocation(&self.workspace, debug)
             .context("failed to reinitialize ostool invocation")?;
         self.debug = debug;
 
@@ -464,6 +589,7 @@ impl AppContext {
         cargo: &Cargo,
         path: &Path,
     ) -> anyhow::Result<QemuConfig> {
+        reject_raw_target_dir_args(cargo)?;
         ostool_qemu::read_config_from_path_for_cargo(&self.invocation, cargo, path).await
     }
 
@@ -472,6 +598,7 @@ impl AppContext {
         cargo: &Cargo,
         path: &Path,
     ) -> anyhow::Result<UbootConfig> {
+        reject_raw_target_dir_args(cargo)?;
         ostool_uboot::read_config_from_path_for_cargo(&self.invocation, cargo, path).await
     }
 
@@ -479,6 +606,7 @@ impl AppContext {
         &self,
         cargo: &Cargo,
     ) -> anyhow::Result<UbootConfig> {
+        reject_raw_target_dir_args(cargo)?;
         ostool_uboot::ensure_config_for_cargo(&self.invocation, cargo).await
     }
 
@@ -487,6 +615,7 @@ impl AppContext {
         cargo: &Cargo,
         path: &Path,
     ) -> anyhow::Result<BoardRunConfig> {
+        reject_raw_target_dir_args(cargo)?;
         ostool_board::read_run_config_from_path_for_cargo(&self.invocation, cargo, path).await
     }
 
@@ -495,28 +624,31 @@ impl AppContext {
         cargo: &Cargo,
         dir: &Path,
     ) -> anyhow::Result<BoardRunConfig> {
+        reject_raw_target_dir_args(cargo)?;
         ostool_board::ensure_run_config_in_dir_for_cargo(&self.invocation, cargo, dir).await
     }
 
-    fn set_build_config_path(&mut self, path: PathBuf) {
-        self.build_config_path = Some(path);
+    fn set_build_config_path(&mut self, path: impl Into<Option<PathBuf>>) {
+        self.build_config_path = path.into();
     }
 
     fn activate_cargo_build_context(&mut self, cargo: &Cargo) -> anyhow::Result<()> {
+        reject_raw_target_dir_args(cargo)?;
         let build_config_path = self.build_config_path.clone();
         ostool_build::activate_build_config(
             &mut self.invocation,
             &BuildConfig {
                 system: BuildSystem::Cargo(Box::new(cargo.clone())),
+                ..Default::default()
             },
             build_config_path.as_deref(),
         )
     }
 
-    fn new_invocation(workspace_root: &Path, debug: bool) -> anyhow::Result<Invocation> {
+    fn new_invocation(workspace: &WorkspaceContext, debug: bool) -> anyhow::Result<Invocation> {
         Invocation::new(InvocationOptions::new(
-            Some(workspace_root.join("Cargo.toml")),
-            None,
+            Some(workspace.root().join("Cargo.toml")),
+            Some(workspace.target_dir().to_path_buf()),
             None,
             debug,
         ))
@@ -530,6 +662,22 @@ impl AppContext {
         }
         Ok(guard)
     }
+}
+
+pub(crate) fn reject_raw_target_dir_args(cargo: &Cargo) -> anyhow::Result<()> {
+    if cargo
+        .args
+        .iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .any(|argument| argument == "--target-dir" || argument.starts_with("--target-dir="))
+    {
+        bail!(
+            "Cargo arguments for package `{}` contain a raw `--target-dir`; use the typed command \
+             option when available or configure Cargo's target directory instead",
+            cargo.package
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn board_run_request(
@@ -576,41 +724,8 @@ fn display_optional_path(path: Option<&Path>) -> String {
         .unwrap_or_else(|| "<default>".to_string())
 }
 
-struct EnvRestoreGuard {
-    vars: Vec<(OsString, Option<OsString>)>,
-}
-
-impl EnvRestoreGuard {
-    fn set(vars: &HashMap<String, String>) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for (key, value) in vars {
-            let key = OsString::from(key);
-            let previous = env::var_os(&key);
-            // SAFETY: axbuild runs each cargo build/run flow serially in this CLI process.
-            // These variables must be visible to ostool's short-lived child cargo probes
-            // (for example `cargo tree`) before the final cargo command is constructed.
-            unsafe {
-                env::set_var(&key, value);
-            }
-            saved.push((key, previous));
-        }
-        Self { vars: saved }
-    }
-}
-
-impl Drop for EnvRestoreGuard {
-    fn drop(&mut self) {
-        for (key, previous) in self.vars.iter().rev() {
-            // SAFETY: see `EnvRestoreGuard::set`; this restores the process environment
-            // immediately after the scoped ostool cargo operation completes.
-            unsafe {
-                match previous {
-                    Some(value) => env::set_var(key, value),
-                    None => env::remove_var(key),
-                }
-            }
-        }
-    }
+pub(crate) fn cargo_bin_path_for_elf(elf_path: &Path) -> PathBuf {
+    elf_path.with_extension("bin")
 }
 
 struct PathRestoreGuard {

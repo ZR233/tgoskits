@@ -17,7 +17,7 @@ pub use error::{ApiError, ApiResult};
 /// Platform-specific constants and parameters.
 pub mod config {
     /// Stack size used when callers do not provide an explicit task stack.
-    pub const TASK_STACK_SIZE: usize = 0x40000;
+    pub const TASK_STACK_SIZE: usize = ax_runtime::thread::default_task_stack_size();
 }
 
 /// System operations.
@@ -94,13 +94,14 @@ pub mod task {
         pub type AxTaskHandle;
         pub type AxWaitQueueHandle;
         pub type AxCpuMask;
-        pub type AxRawMutex;
+        pub type MutexBackend;
     }
 
     define_api! {
-        /// Current task is going to sleep, it will be woken up at the given monotonic deadline.
+        /// Sleeps to a finite monotonic deadline. Returns whether the first
+        /// sample was strictly earlier. Out-of-range values return InvalidInput.
         #[track_caller]
-        pub fn ax_sleep_until(deadline: crate::time::AxTimeValue);
+        pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) -> crate::ApiResult<bool>;
 
         /// Current task gives up the CPU time voluntarily, and switches to another
         /// ready task.
@@ -215,6 +216,8 @@ pub mod fs {
         /// Sets the cursor of the file to the specified offset. Returns the new
         /// position after the seek.
         pub fn ax_seek_file(file: &mut AxFileHandle, pos: AxSeekFrom) -> ApiResult<u64>;
+        /// Returns attributes of a file or directory, following symbolic links.
+        pub fn ax_metadata(path: &str) -> ApiResult<AxFileAttr>;
         /// Returns attributes of the file.
         pub fn ax_file_attr(file: &AxFileHandle) -> ApiResult<AxFileAttr>;
 
@@ -340,14 +343,25 @@ pub mod display {
     define_api_type! {
         @cfg "display";
         pub type AxDisplayInfo;
+        pub type AxDisplayError;
     }
 
     define_api! {
         @cfg "display";
         /// Gets the framebuffer information.
-        pub fn ax_framebuffer_info() -> AxDisplayInfo;
+        pub fn ax_framebuffer_info() -> Result<AxDisplayInfo, AxDisplayError>;
         /// Flushes the framebuffer, i.e. show on the screen.
-        pub fn ax_framebuffer_flush() -> bool;
+        pub fn ax_framebuffer_flush() -> Result<(), AxDisplayError>;
+    }
+
+    define_api! {
+        @cfg "display";
+        /// Accesses framebuffer bytes during the callback only.
+        ///
+        /// # Safety
+        ///
+        /// Exclude concurrent CPU and userspace mmap access and wait for GPU writes.
+        pub unsafe fn ax_with_framebuffer(access: &mut dyn FnMut(&mut [u8], AxDisplayInfo)) -> Result<(), AxDisplayError>;
     }
 }
 

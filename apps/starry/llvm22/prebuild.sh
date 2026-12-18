@@ -56,6 +56,11 @@ ensure_host_tools() {
     command -v tar       >/dev/null 2>&1 || missing+=(tar)
     command -v "$qemu_runner" >/dev/null 2>&1 || missing+=(qemu-user-static)
     if [[ ${#missing[@]} -gt 0 ]]; then
+        if [[ "${TGOSKITS_PREBUILT_CONTAINER:-}" = 1 ]]; then
+            echo "error: missing host dependencies in prepared container: ${missing[*]}" >&2
+            exit 1
+        fi
+
         if command -v apt-get >/dev/null 2>&1; then
             echo "prebuild: installing host tools: ${missing[*]}"
             apt-get update && apt-get install -y --no-install-recommends "${missing[@]}"
@@ -137,7 +142,17 @@ install_llvm() {
         *)  echo "prebuild: need LLVM major 22 but llvm-config reported '$major'" >&2; exit 3 ;;
     esac
     [[ -x "$staging_root/usr/lib/llvm22/bin/lli" ]] || { echo "prebuild: lli missing after install" >&2; exit 3; }
-    [[ -e "$staging_root/usr/bin/clang"          ]] || { echo "prebuild: clang missing after install" >&2; exit 3; }
+    # clang22 owns only the versioned entry points under /usr/lib/llvm22/bin: the unversioned
+    # /usr/bin/clang symlink belongs to whichever LLVM major Alpine defaults to (clang23 in
+    # edge), so gating on it fails as soon as the default major moves. Assert the versioned
+    # paths this app actually runs, and pin the major through clang itself.
+    [[ -x "$staging_root/usr/lib/llvm22/bin/clang"   ]] || { echo "prebuild: llvm22 clang missing after install" >&2; exit 3; }
+    [[ -x "$staging_root/usr/lib/llvm22/bin/clang++" ]] || { echo "prebuild: llvm22 clang++ missing after install" >&2; exit 3; }
+    local clang_major
+    clang_major=$(QEMU_LD_PREFIX="$staging_root" LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
+        "$qemu_runner" -L "$staging_root" "$staging_root/usr/lib/llvm22/bin/clang" --version 2>/dev/null \
+        | sed -n '1s/.*[Vv]ersion \([0-9][0-9]*\).*/\1/p')
+    [[ "$clang_major" = 22 ]] || { echo "prebuild: need clang major 22 but got '$clang_major'" >&2; exit 3; }
 }
 
 populate_overlay() {

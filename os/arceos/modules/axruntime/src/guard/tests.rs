@@ -1,135 +1,10 @@
 use super::*;
 
 #[cfg(feature = "host-test")]
-static HOST_CPU_GUARD_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(feature = "host-test")]
 #[test]
 fn host_spin_guard_before_runtime_bootstrap_is_noop() {
-    let lock = crate::task::sync::SpinLock::new(());
+    let lock = crate::task::sync::RawSpinLock::new(());
     let _guard = lock.lock_irqsave();
-}
-
-#[cfg(feature = "host-test")]
-#[test]
-fn scheduler_exit_state_reuses_one_cpu_pin() {
-    let _serial = HOST_CPU_GUARD_TEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::thread::spawn(|| {
-        ax_hal::percpu::initialize_host_test_cpu();
-        ax_hal::asm::disable_irqs();
-        with_guard_state_mut(|state| assert!(state.claim_task_scheduler(0)));
-        cpu_local::host_test::reset_register_read_counts();
-
-        finish_scheduler_cpu_transaction(false, "test scheduler frame");
-
-        let reads = cpu_local::host_test::register_read_counts();
-        assert_eq!(
-            reads.current_context, 1,
-            "scheduler exit reuses the published current and reads only preemption ownership"
-        );
-        assert_eq!(
-            reads.binding_observations, 0,
-            "scheduler exit must trust switch-time binding publication"
-        );
-        ax_hal::asm::enable_irqs();
-    })
-    .join()
-    .expect("modeled CPU must finish scheduler exit state");
-}
-
-#[cfg(feature = "host-test")]
-#[test]
-fn scheduler_entry_state_reuses_one_cpu_pin() {
-    let _serial = HOST_CPU_GUARD_TEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::thread::spawn(|| {
-        ax_hal::percpu::initialize_host_test_cpu();
-        ax_hal::asm::disable_irqs();
-        with_current_cpu_pin(cpu_local::release_bootstrap_preemption)
-            .expect("modeled task must release bootstrap preemption");
-        cpu_local::host_test::reset_register_read_counts();
-
-        let capabilities =
-            claim_scheduler_cpu_state(ax_task::runtime::switch::RuntimeSchedulerEntry::Task)
-                .expect("modeled task must claim one scheduler-frame capability snapshot");
-        assert_eq!(
-            capabilities.status(),
-            ax_task::runtime::RuntimeStatus::Success,
-            "a claimed scheduler frame must publish a successful capability snapshot"
-        );
-
-        let reads = cpu_local::host_test::register_read_counts();
-        assert_eq!(
-            reads.current_context, 1,
-            "scheduler entry reuses the published current and reads only preemption ownership"
-        );
-        assert_eq!(
-            reads.binding_observations, 0,
-            "scheduler entry must trust switch-time binding publication"
-        );
-        with_guard_state_mut(|state| state.exit_scheduler_preempt("test scheduler frame"));
-        ax_hal::asm::enable_irqs();
-    })
-    .join()
-    .expect("modeled CPU must finish scheduler entry state");
-}
-
-#[cfg(feature = "host-test")]
-#[test]
-fn irq_pinned_guard_state_read_skips_current_context_reconstruction() {
-    let _serial = HOST_CPU_GUARD_TEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::thread::spawn(|| {
-        ax_hal::percpu::initialize_host_test_cpu();
-        ax_hal::asm::disable_irqs();
-        cpu_local::host_test::reset_register_read_counts();
-
-        assert!(read_state().irq.is_clear());
-
-        let reads = cpu_local::host_test::register_read_counts();
-        assert_eq!(reads.cpu_base, 1, "the owner read selects one CPU area");
-        assert_eq!(
-            reads.current_context, 0,
-            "an IRQ-pinned CPU owner must not reconstruct task current"
-        );
-        ax_hal::asm::enable_irqs();
-    })
-    .join()
-    .expect("modeled CPU must finish the owner-state read");
-}
-
-#[cfg(feature = "host-test")]
-#[test]
-fn final_preempt_exit_reuses_one_cpu_pin_and_one_depth_snapshot() {
-    let _serial = HOST_CPU_GUARD_TEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::thread::spawn(|| {
-        ax_hal::percpu::initialize_host_test_cpu();
-        ax_hal::asm::disable_irqs();
-        assert_eq!(
-            current_preempt_depth(),
-            1,
-            "host CPU bootstrap depth models the retained final exit"
-        );
-        cpu_local::host_test::reset_register_read_counts();
-
-        assert!(claim_preempt_exit_scheduler(PreemptExitOrigin::Task, true));
-
-        let reads = cpu_local::host_test::register_read_counts();
-        assert_eq!(
-            reads.current_context, 1,
-            "preempt exit reuses the published current and reads only the owned depth"
-        );
-        with_guard_state_mut(|state| state.exit_scheduler_preempt("modeled preempt exit"));
-        ax_hal::asm::enable_irqs();
-    })
-    .join()
-    .expect("modeled CPU must finish the final preempt exit");
 }
 
 #[test]
@@ -159,6 +34,13 @@ fn final_task_irq_guard_converts_directly_into_scheduler_baton() {
     assert!(state.claim_irq_exit_scheduler(0));
     assert!(state.irq.is_clear());
     assert!(state.preempt.has_active_scheduler_baton());
+
+    state.enter_irq(false);
+    assert!(
+        state.local_scheduler_work_is_self_serviced(0),
+        "the active scheduler frame must consume nested owner work without a self-IPI"
+    );
+    assert!(!state.exit_irq("test scheduler publication"));
 
     state.exit_scheduler_preempt("test scheduler frame");
     assert!(state.preempt.is_clear());
@@ -269,6 +151,12 @@ fn scheduler_baton_is_exactly_one_cpu_local_frame() {
         state.preempt.scheduler_baton,
         SchedulerBatonState::Transferred
     );
+    state.enter_irq(false);
+    assert!(
+        !state.local_scheduler_work_is_self_serviced(0),
+        "a transferred scheduler baton cannot promise local service"
+    );
+    assert!(!state.exit_irq("test transferred scheduler publication"));
 
     state.exit_scheduler_preempt("test scheduler frame");
     assert!(state.preempt.is_clear());

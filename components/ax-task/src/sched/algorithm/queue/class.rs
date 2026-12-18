@@ -23,7 +23,6 @@ pub(crate) enum SchedulerClass {
 
 pub(super) struct ClassEnqueue {
     pub(super) membership: QueueMembershipClass,
-    pub(super) entity: SchedulingEntity,
     pub(super) reason: EnqueueReason,
 }
 
@@ -87,7 +86,7 @@ impl SchedulerClass {
         if let SchedulingEntity::Fair(fair) = thread.active.entity_mut() {
             let virtual_time = run_queue.virtual_time();
             match reason {
-                EnqueueReason::Wake => {
+                EnqueueReason::Wake | EnqueueReason::InitialActivation => {
                     let (queue_weight, current_weight) =
                         run_queue.fair_placement_weights(current_fair);
                     fair.place_after_activation(
@@ -107,13 +106,11 @@ impl SchedulerClass {
                 }
                 EnqueueReason::Replenished => fair.place_at_least(virtual_time),
             }
-            if !matches!(reason, EnqueueReason::Wake | EnqueueReason::Yield)
-                && fair.request_exhausted()
+            if !reason.is_activation() && reason != EnqueueReason::Yield && fair.request_exhausted()
             {
                 fair.renew_request();
             }
         }
-        let entity = thread.active.entity().clone();
         let membership = match self {
             Self::Stop => {
                 thread.migration_capable = false;
@@ -131,17 +128,20 @@ impl SchedulerClass {
                 }
                 QueueMembershipClass::Deadline(run_queue.deadline.insert(thread))
             }
-            Self::Realtime => QueueMembershipClass::Realtime(run_queue.rt.enqueue(thread, reason)),
+            Self::Realtime => {
+                // RT insertion is infallible after the common duplicate check.
+                // Policy changes, migration and requeue do not reset runtime.
+                if reason.is_activation() {
+                    thread.core.reset_realtime_ticks();
+                }
+                QueueMembershipClass::Realtime(run_queue.rt.enqueue(thread, reason))
+            }
             Self::Fair => {
                 run_queue.fair.insert(thread);
                 QueueMembershipClass::Fair
             }
         };
-        Ok(ClassEnqueue {
-            membership,
-            entity,
-            reason,
-        })
+        Ok(ClassEnqueue { membership, reason })
     }
 
     /// Linux `dequeue_task()` class hook. The caller owns `nr_running`,

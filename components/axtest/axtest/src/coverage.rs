@@ -1,11 +1,15 @@
+#[cfg(all(feature = "coverage", any(axtest_coverage, test)))]
+#[path = "coverage_profraw.rs"]
+mod profraw;
+
 #[cfg(all(axtest_coverage, feature = "coverage"))]
 mod imp {
-    use alloc::vec::Vec;
     use core::{
         mem::ManuallyDrop,
         sync::atomic::{AtomicPtr, Ordering},
     };
 
+    use super::profraw;
     use crate::axtest_println;
 
     static WAIT_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
@@ -18,10 +22,10 @@ mod imp {
         WAIT_FN.store(wait as *mut (), Ordering::Relaxed);
     }
 
+    /// Captures and reports the coverage profile, then invokes any wait hook.
     pub fn dump_coverage() {
-        let mut coverage = Vec::new();
-        match xcover::write_profraw(&mut coverage) {
-            Ok(()) => {
+        match profraw::capture() {
+            Ok(coverage) => {
                 let coverage = ManuallyDrop::new(coverage);
                 axtest_println!(
                     "AXTEST_COVERAGE status=ready addr={:p} size={}",
@@ -45,7 +49,9 @@ mod imp {
 
 #[cfg(not(all(axtest_coverage, feature = "coverage")))]
 mod imp {
+    /// No-op when coverage capture is disabled; no wait callback is stored.
     pub fn set_coverage_wait_fn(_wait: fn()) {}
+    /// No-op when coverage capture is disabled; no profile is emitted.
     pub fn dump_coverage() {}
 }
 

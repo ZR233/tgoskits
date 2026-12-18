@@ -1,20 +1,22 @@
 //! Special devices
 
-mod axivc;
-mod card0;
+#[cfg(feature = "audio")]
+mod audio;
+#[cfg(feature = "ivshmem")]
+mod ivshmem;
+#[cfg(feature = "ivshmem")]
+mod ivshmem_session;
+pub(crate) mod card0;
 #[cfg(feature = "rknpu")]
-mod card1;
-// The real contiguous coherent dma-heap is shared by every accelerator that
-// exchanges buffers (JPU / NPU / RGA).
-#[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
+pub(crate) mod card1;
+// The coherent dma-heap is shared by GPUs and other DMA devices.
 mod dmaheap;
 mod drm;
-#[cfg(feature = "input")]
+mod drm_kapi;
 pub mod event;
 mod fb;
 #[cfg(feature = "sg2002")]
 pub mod ion;
-#[cfg(any(feature = "input", feature = "k230-kpu"))]
 mod irq_service;
 mod kmsg;
 #[cfg(feature = "k230-kpu")]
@@ -26,9 +28,9 @@ pub(crate) mod r#loop;
 mod memtrack;
 #[cfg(feature = "jpeg")]
 mod mpp_service;
+mod net;
 #[cfg(feature = "sg2002")]
 mod pinmux;
-#[cfg(any(feature = "sg2002", feature = "rk3588-pwm"))]
 pub(super) mod pwm;
 #[cfg(feature = "rga")]
 pub(crate) mod rga;
@@ -45,17 +47,27 @@ mod cvi_usb_camera;
 
 #[cfg(feature = "sg2002-cvi-usb-camera")]
 mod cvi_vdec;
+#[cfg(feature = "uvc")]
+mod uvc_camera;
+#[cfg(feature = "uvc")]
+pub(crate) mod video;
+#[cfg(feature = "uvc")]
+mod video_allocator;
+#[cfg(feature = "uvc")]
+mod video_dir;
 
-use alloc::{format, sync::Arc};
-use core::{
-    any::Any,
-    sync::atomic::{AtomicU64, Ordering},
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use ax_lazyinit::OnceLock;
-use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 
-use crate::sync::Mutex;
+use crate::{device::BlockDeviceDriver, sync::Mutex};
 
 #[cfg(feature = "sg2002")]
 pub static ION_DEVICE: OnceLock<Arc<ion::IonDevice>> = OnceLock::new();
@@ -63,13 +75,14 @@ pub static ION_DEVICE: OnceLock<Arc<ion::IonDevice>> = OnceLock::new();
 pub use log::bind_dev_log;
 use rand::{Rng, SeedableRng, rngs::ChaCha20Rng};
 
-use crate::pseudofs::{Device, DeviceOps, DirMaker, DirMapping, SimpleDir, SimpleFile, SimpleFs};
+use crate::{
+    device::{DeviceDriver, DeviceNode},
+    pseudofs::{DirMaker, DirSchema, SimpleDir, SimpleFs, SimpleSymlink},
+};
 
 const RANDOM_SEED_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
 
 static RANDOM_SEED_COUNTER: AtomicU64 = AtomicU64::new(0xa076_1d64_78bd_642f);
-
-static INITIAL_PTS_INSTANCE: OnceLock<Arc<tty::PtsInstance>> = OnceLock::new();
 
 #[cfg(any(feature = "sg2002", feature = "k230-kpu"))]
 pub(super) struct IrqRegistration {
@@ -108,45 +121,86 @@ pub(super) fn request_shared_disabled(
     ax_runtime::hal::irq::request_irq(irq, request).map(IrqRegistration::new)
 }
 
-pub(crate) fn new_devfs() -> Filesystem {
-    SimpleFs::new_with("devfs".into(), 0x01021994, builder)
+type MemoryDevice = (&'static str, DeviceId, Arc<dyn DeviceDriver>);
+type BlockNode = (String, DeviceId, Arc<dyn BlockDeviceDriver>);
+
+pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
+    let memory_devices: [MemoryDevice; 5] = [
+        ("null", DeviceId::new(1, 3), Arc::new(Null)),
+        ("zero", DeviceId::new(1, 5), Arc::new(Zero)),
+        ("full", DeviceId::new(1, 7), Arc::new(Full)),
+        ("random", DeviceId::new(1, 8), random_device().clone()),
+        ("urandom", DeviceId::new(1, 9), random_device().clone()),
+    ];
+    for (_, id, driver) in &memory_devices {
+        crate::device::register_char(*id, driver.clone())?;
+    }
+    let block_nodes = registered_block_nodes()?;
+    Ok(SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "devtmpfs".into(),
+        0x01021994,
+        move |fs| builder(fs, root_mount_device, memory_devices, block_nodes),
+    ))
 }
 
-pub(crate) fn new_devptsfs(mount: tty::DevPtsMount) -> Filesystem {
-    SimpleFs::new_with("devpts".into(), 0x00001cd1, move |fs| {
-        devpts_builder(fs, mount)
-    })
+fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
+    let mut nodes = Vec::new();
+    for volume in ax_fs_ng::root::block_device_nodes()? {
+        let name = volume
+            .path
+            .strip_prefix("/dev/")
+            .ok_or(VfsError::InvalidData)?
+            .to_string();
+        let id = volume.device;
+        nodes.push((
+            name,
+            id,
+            Arc::new(PhysicalBlock(volume)) as Arc<dyn BlockDeviceDriver>,
+        ));
+    }
+    for minor in 0..16 {
+        let id = DeviceId::new(7, minor);
+        nodes.push((
+            format!("loop{minor}"),
+            id,
+            Arc::new(r#loop::LoopDevice::new(minor, id)),
+        ));
+    }
+    for (_, id, driver) in &nodes {
+        crate::device::register_block(*id, driver.clone())?;
+    }
+    Ok(nodes)
 }
 
-fn devpts_builder(fs: Arc<SimpleFs>, mount: tty::DevPtsMount) -> DirMaker {
-    let instance = match mount {
-        tty::DevPtsMount::Legacy(options) => initial_pts_instance(options),
-        tty::DevPtsMount::NewInstance(options) => tty::PtsInstance::new(options),
-    };
-    SimpleDir::new_maker(fs.clone(), Arc::new(tty::PtsDir::new(fs, instance)))
+pub(crate) fn init_drm_kapi() {
+    drm_kapi::init();
+    if let Err(error) = ax_drm::init() {
+        warn!("failed to initialize RDIF DRM device: {error}");
+    }
 }
 
-fn initial_pts_instance(options: tty::DevPtsOptions) -> Arc<tty::PtsInstance> {
-    let instance = INITIAL_PTS_INSTANCE
-        .call_once(|| tty::PtsInstance::new(options))
-        .clone();
-    instance.update_options(options);
-    instance
+pub(crate) fn new_devptsfs(options: tty::DevPtsOptions) -> Filesystem {
+    SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "devpts".into(),
+        0x00001cd1,
+        move |fs| {
+            let instance = tty::PtsInstance::new(options);
+            SimpleDir::new_maker(fs.clone(), Arc::new(tty::PtsDir::new(fs, instance)))
+        },
+    )
 }
 
 struct Null;
 
-impl DeviceOps for Null {
+impl DeviceDriver for Null {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {
@@ -162,7 +216,34 @@ impl DeviceOps for Null {
 /// masquerades as a working disk for `dd`/`blkid`/`fsck`.
 struct RootBlk;
 
-impl DeviceOps for RootBlk {
+/// Mountable physical block device. Raw device I/O is not implemented here.
+pub(crate) struct PhysicalBlock(pub ax_fs_ng::root::BlockDeviceNode);
+
+impl BlockDeviceDriver for PhysicalBlock {
+    #[cfg(any(feature = "ext4", feature = "fat"))]
+    fn mount(
+        self: Arc<Self>,
+        _source: axfs_ng_vfs::Location,
+        kind: ax_fs_ng::BlockFilesystemType,
+        readonly: bool,
+    ) -> VfsResult<Filesystem> {
+        if !readonly && self.0.handle.device_info().read_only {
+            return Err(VfsError::PermissionDenied);
+        }
+        ax_fs_ng::vfs::new_filesystem_from_handle(
+            self.0.handle.clone(),
+            &self.0.descriptor,
+            kind,
+            readonly,
+        )
+    }
+}
+
+impl DeviceDriver for PhysicalBlock {
+    fn len(&self) -> VfsResult<u64> {
+        Ok(self.0.region.num_blocks() * self.0.handle.device_info().logical_block_size as u64)
+    }
+
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::Io)
     }
@@ -171,8 +252,18 @@ impl DeviceOps for RootBlk {
         Err(VfsError::Io)
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE
+    }
+}
+
+impl DeviceDriver for RootBlk {
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::Io)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::Io)
     }
 
     fn flags(&self) -> NodeFlags {
@@ -182,7 +273,7 @@ impl DeviceOps for RootBlk {
 
 struct Zero;
 
-impl DeviceOps for Zero {
+impl DeviceDriver for Zero {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         buf.fill(0);
         Ok(buf.len())
@@ -192,13 +283,19 @@ impl DeviceOps for Zero {
         Ok(buf.len())
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
+}
+
+fn random_device() -> &'static Arc<Random> {
+    static SOURCE: OnceLock<Arc<Random>> = OnceLock::new();
+    SOURCE.call_once(|| Arc::new(Random::new()))
+}
+
+/// Supplies the kernel's random stream independently of the caller's mounts.
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) {
+    random_device().fill(buf);
 }
 
 struct Random {
@@ -210,6 +307,10 @@ impl Random {
         Self {
             state: Mutex::new(RandomState::new(random_seed())),
         }
+    }
+
+    fn fill(&self, buf: &mut [u8]) {
+        self.state.lock().fill_bytes(buf);
     }
 
     #[cfg(all(test, axtest))]
@@ -259,19 +360,15 @@ impl RandomState {
     }
 }
 
-impl DeviceOps for Random {
+impl DeviceDriver for Random {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-        self.state.lock().fill_bytes(buf);
+        self.fill(buf);
         Ok(buf.len())
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         self.state.lock().mix_entropy(buf);
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {
@@ -383,7 +480,7 @@ fn fold_seed_word_xors_into_byte_indices() -> bool {
 
 struct Full;
 
-impl DeviceOps for Full {
+impl DeviceDriver for Full {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         buf.fill(0);
         Ok(buf.len())
@@ -393,10 +490,6 @@ impl DeviceOps for Full {
         Err(VfsError::StorageFull)
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
@@ -404,7 +497,7 @@ impl DeviceOps for Full {
 
 struct CpuDmaLatency;
 
-impl DeviceOps for CpuDmaLatency {
+impl DeviceDriver for CpuDmaLatency {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::InvalidInput)
     }
@@ -413,18 +506,23 @@ impl DeviceOps for CpuDmaLatency {
         Ok(buf.len())
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
     }
 }
 
-fn builder(fs: Arc<SimpleFs>) -> DirMaker {
-    let mut root = DirMapping::new();
-    let pts_instance = initial_pts_instance(tty::DevPtsOptions::root());
+fn builder(
+    fs: Arc<SimpleFs>,
+    root_mount_device: u64,
+    memory_devices: impl IntoIterator<Item = MemoryDevice>,
+    block_nodes: Vec<BlockNode>,
+) -> DirMaker {
+    let mut root = DirSchema::new();
+    let pts_instance = tty::PtsInstance::new(tty::DevPtsOptions::root());
+    #[cfg(feature = "audio")]
+    if let Some(snd) = audio::devices(fs.clone()) {
+        root.add("snd", SimpleDir::new_maker(fs.clone(), Arc::new(snd)));
+    }
 
     // Linux environments conventionally expose descriptor paths through
     // these links into procfs (proc_pid_fd(5)). Bash process substitution and
@@ -434,129 +532,111 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     root.add("stdin", descriptor_symlink(fs.clone(), "/proc/self/fd/0"));
     root.add("stdout", descriptor_symlink(fs.clone(), "/proc/self/fd/1"));
     root.add("stderr", descriptor_symlink(fs.clone(), "/proc/self/fd/2"));
-    root.add(
-        "null",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 3),
-            Arc::new(Null),
-        ),
-    );
-    root.add(
-        "zero",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 5),
-            Arc::new(Zero),
-        ),
-    );
-    root.add(
-        "full",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 7),
-            Arc::new(Full),
-        ),
-    );
-    root.add(
-        "random",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 8),
-            Arc::new(Random::new()),
-        ),
-    );
-    root.add(
-        "urandom",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 9),
-            Arc::new(Random::new()),
-        ),
-    );
+    for (name, id, driver) in memory_devices {
+        root.add(
+            name,
+            DeviceNode::new(fs.clone(), SpecialNodeKind::CharacterDevice, id, driver).into_ops(),
+        );
+    }
     // Root block device node. Its rdev must equal the root filesystem's st_dev
     // so that tools resolving the root device by scanning /dev (e.g. busybox
     // `rdev`, which stats "/" then looks for a block node with a matching
-    // st_rdev) can find it. The root mount is the first mount, so its
-    // `DEVICE_COUNTER` id is 1 (== `DeviceId::new(0, 1).0`).
-    root.add(
-        ax_fs_ng::root::root_block_identity().name,
-        Device::new(
-            fs.clone(),
-            NodeType::BlockDevice,
-            DeviceId::new(0, 1),
-            Arc::new(RootBlk),
-        ),
-    );
+    // `st_rdev`) can find it. Disk roots use their Linux device number; a
+    // memory root keeps the synthetic mount device assigned by the VFS.
+    let root_name = ax_fs_ng::root::root_block_identity()
+        .map_or(alloc::borrow::Cow::Borrowed("blk0"), |identity| {
+            identity.name
+        });
+    if !block_nodes
+        .iter()
+        .any(|(name, ..)| name.as_str() == root_name.as_ref())
+    {
+        root.add(
+            root_name.as_ref(),
+            DeviceNode::new(
+                fs.clone(),
+                SpecialNodeKind::BlockDevice,
+                DeviceId(root_mount_device),
+                Arc::new(RootBlk),
+            )
+            .into_ops(),
+        );
+    }
+    for (name, id, driver) in block_nodes {
+        root.add(
+            name,
+            DeviceNode::new(fs.clone(), SpecialNodeKind::BlockDevice, id, driver).into_ops(),
+        );
+    }
     if ax_display::has_display() {
         root.add(
             "fb0",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(29, 0),
                 Arc::new(fb::FrameBuffer::new()),
-            ),
+            )
+            .into_ops(),
         );
     }
 
     root.add(
         "tty",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(5, 0),
             Arc::new(tty::CurrentTty),
-        ),
+        )
+        .into_ops(),
     );
     for entry in tty::serial_tty_entries() {
         let number = entry.number();
         let minor = u32::try_from(64 + number).unwrap_or(u32::MAX);
         root.add(
             format!("ttyS{number}"),
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(4, minor),
                 entry.tty(),
-            ),
+            )
+            .into_ops(),
         );
     }
     root.add(
         "console",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(5, 1),
             tty::console_device(),
-        ),
+        )
+        .into_ops(),
     );
     root.add_dynamic("ttyUSB0", {
         let fs = fs.clone();
         move || {
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(188, 0),
                 tty::usb_serial_tty(0).expect("ttyUSB0 slot must exist"),
             )
-            .into()
+            .into_ops()
         }
     });
 
     root.add(
         "ptmx",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(5, 2),
-            Arc::new(tty::Ptmx::new(fs.clone(), pts_instance.clone())),
-        ),
+            Arc::new(tty::Ptmx::Devfs),
+        )
+        .into_ops(),
     );
     root.add(
         "pts",
@@ -568,72 +648,86 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     #[cfg(feature = "dev-log")]
     root.add(
         "log",
-        crate::pseudofs::SimpleFile::new(fs.clone(), NodeType::Socket, || Ok("")),
+        crate::pseudofs::NodeOpsMux::Special(
+            Arc::new(crate::pseudofs::SimpleFsNode::new(
+                fs.clone(),
+                axfs_ng_vfs::NodeType::Socket,
+                axfs_ng_vfs::NodePermission::default(),
+            )),
+            SpecialNodeKind::Socket,
+        ),
     );
 
     #[cfg(feature = "memtrack")]
     root.add(
         "memtrack",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(114, 514),
             Arc::new(memtrack::MemTrack),
-        ),
+        )
+        .into_ops(),
     );
 
     root.add(
         "cpu_dma_latency",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(10, 1024),
             Arc::new(CpuDmaLatency),
-        ),
+        )
+        .into_ops(),
     );
     // /dev/kmsg — standard char major 1, minor 11 (LANANA memory-device major,
     // same group as null/zero/random above).
     root.add(
         "kmsg",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(1, 11),
             Arc::new(kmsg::Kmsg),
-        ),
+        )
+        .into_ops(),
     );
     root.add(
         "rtc0",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             rtc::RTC0_DEVICE_ID,
             Arc::new(rtc::Rtc),
-        ),
+        )
+        .into_ops(),
     );
 
-    axivc::register_devices(&mut root, fs.clone());
+    #[cfg(feature = "ivshmem")]
+    ivshmem::register_devices(&mut root, fs.clone());
 
     #[cfg(feature = "k230-kpu")]
     {
         if let Some(kpu_device) = kpu::KpuDevice::probe().map(Arc::new) {
             root.add(
                 "kpu",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     kpu::KPU_DEVICE_ID,
                     kpu_device.clone(),
-                ),
+                )
+                .into_ops(),
             );
             root.add(
                 "kpu0",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     kpu::KPU_DEVICE_ID,
                     kpu_device,
-                ),
+                )
+                .into_ops(),
             );
         }
     }
@@ -645,31 +739,31 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     {
         root.add(
             "mpp_service",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 mpp_service::MPP_SERVICE_DEVICE_ID,
                 Arc::new(mpp_service::MppService::new()),
-            ),
+            )
+            .into_ops(),
         );
     }
 
     // /dev/dma_heap — the real contiguous, DMA-coherent allocator that the
-    // accelerators share buffers from (zero-copy across JPU / NPU / RGA). Every
-    // heap name maps to the same allocator. Available under any accelerator
-    // feature, not just `jpeg`.
-    #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
-    {
-        let mut dma_heap_dir = DirMapping::new();
+    // accelerators and GPUs share buffers from. Every heap name maps to the
+    // same allocator. GPU PRIME import also accepts these direct-domain pages.
+    if ax_gpu::has_gpu() || cfg!(any(feature = "jpeg", feature = "rknpu", feature = "rga")) {
+        let mut dma_heap_dir = DirSchema::new();
         for name in dmaheap::HEAP_NAMES {
             dma_heap_dir.add(
                 *name,
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     dmaheap::DMA_HEAP_DEVICE_ID,
                     Arc::new(dmaheap::DmaHeap),
-                ),
+                )
+                .into_ops(),
             );
         }
         root.add(
@@ -681,55 +775,81 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     // This is mounted to a tmpfs in `new_procfs`
     root.add(
         "shm",
-        SimpleDir::new_maker(fs.clone(), Arc::new(DirMapping::new())),
+        SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new())),
     );
     // Mount point for mqueuefs; `mount_all` mounts it at `/dev/mqueue`.
     root.add(
         "mqueue",
-        SimpleDir::new_maker(fs.clone(), Arc::new(DirMapping::new())),
+        SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new())),
     );
-    {
-        let mut bus_dir = DirMapping::new();
-        bus_dir.add(
-            "usb",
-            SimpleDir::new_maker(fs.clone(), Arc::new(DirMapping::new())),
-        );
+    root.add(
+        "net",
+        SimpleDir::new_maker(fs.clone(), Arc::new(net::net_dir(fs.clone()))),
+    );
+    if let Some(usb) = super::usbfs::devtmpfs_directory(fs.clone()) {
+        let mut bus_dir = DirSchema::new();
+        bus_dir.add("usb", usb);
         root.add("bus", SimpleDir::new_maker(fs.clone(), Arc::new(bus_dir)));
     }
 
-    // /dev/dri/card0 — simpledrm-class DRM character device. Advertised
-    // unconditionally so libdrm/libudev see the DRM node even before
-    // there's a display device behind it.
-    let dri_card0 = card0::Card0::new();
-    let mut dri_dir = DirMapping::new();
-    dri_dir.add(
-        "card0",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(226, 0),
-            dri_card0.clone(),
-        ),
-    );
-    dri_dir.add(
-        "renderD128",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(226, 128),
-            dri_card0,
-        ),
-    );
+    let mut dri_dir = DirSchema::new();
+    if let Some(drm) = ax_drm::device() {
+        let dri_card0 = Arc::new(card0::Card0::new(drm.clone()));
+        if let Some(index) = drm.primary_minor_index() {
+            // The RKNPU companion retains its pre-existing /dev/dri/card1
+            // identity (226:1); never shadow it if a future core allocation
+            // happens to choose that same minor.
+            #[cfg(feature = "rknpu")]
+            let conflicts_with_rknpu = index == card1::CARD1_SYSTEM_DEVICE_ID.minor();
+            #[cfg(not(feature = "rknpu"))]
+            let conflicts_with_rknpu = false;
+            if conflicts_with_rknpu {
+                warn!("shared DRM primary minor {index} conflicts with RKNPU card1; node omitted");
+            } else {
+                dri_dir.add(
+                    format!("card{index}"),
+                    DeviceNode::new(
+                        fs.clone(),
+                        SpecialNodeKind::CharacterDevice,
+                        DeviceId::new(226, index),
+                        dri_card0.clone(),
+                    )
+                    .into_ops(),
+                );
+            }
+        }
+        if let Some(index) = drm.render_minor_index() {
+            #[cfg(feature = "rknpu")]
+            let conflicts_with_rknpu = index == card1::CARD1_SYSTEM_DEVICE_ID.minor();
+            #[cfg(not(feature = "rknpu"))]
+            let conflicts_with_rknpu = false;
+            if conflicts_with_rknpu {
+                warn!("shared DRM render minor {index} conflicts with RKNPU card1; node omitted");
+            } else {
+                dri_dir.add(
+                    format!("renderD{index}"),
+                    DeviceNode::new(
+                        fs.clone(),
+                        SpecialNodeKind::CharacterDevice,
+                        DeviceId::new(226, index),
+                        dri_card0,
+                    )
+                    .into_ops(),
+                );
+            }
+        }
+    }
 
     #[cfg(feature = "rga")]
     root.add(
         "rga",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(252, 16), // CONFIRM ON BOARD: real /dev/rga major/minor
             Arc::new(rga::RgaDevice::new()),
-        ),
+        )
+        .into_ops(),
     );
 
     #[cfg(feature = "rknpu")]
@@ -739,32 +859,18 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         // accelerator gate.
         dri_dir.add(
             "card1",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 card1::CARD1_SYSTEM_DEVICE_ID,
                 Arc::new(card1::Card1::new()),
-            ),
+            )
+            .into_ops(),
         );
     }
     root.add("dri", SimpleDir::new_maker(fs.clone(), Arc::new(dri_dir)));
 
-    // Loop devices (major 7, minor = device index)
-    for i in 0..16 {
-        let dev_id = DeviceId::new(7, i);
-        root.add(
-            format!("loop{i}"),
-            Device::new(
-                fs.clone(),
-                NodeType::BlockDevice,
-                dev_id,
-                Arc::new(r#loop::LoopDevice::new(i, dev_id)),
-            ),
-        );
-    }
-
     // Input devices
-    #[cfg(feature = "input")]
     root.add(
         "input",
         SimpleDir::new_maker(fs.clone(), Arc::new(event::input_devices(fs.clone()))),
@@ -775,62 +881,75 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         if let Some(tpu) = tpu::TpuDevice::probe() {
             root.add(
                 "cvi-tpu0",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     DeviceId::new(240, 0),
                     Arc::new(tpu),
-                ),
+                )
+                .into_ops(),
             );
         }
         let ion_device = Arc::new(ion::IonDevice::new());
         ION_DEVICE.call_once(|| ion_device.clone());
         root.add(
             "ion",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(10, 56),
                 ion_device,
-            ),
+            )
+            .into_ops(),
         );
         root.add(
             "pinmux",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(1, 1),
                 Arc::new(pinmux::PinmuxDev),
-            ),
+            )
+            .into_ops(),
         );
         #[cfg(feature = "sg2002-cvi-usb-camera")]
         {
             let jpu = Arc::new(cvi_jpu::CviJpu::new());
             root.add(
                 "cvi-usb-camera0",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     DeviceId::new(10, 202),
                     Arc::new(cvi_usb_camera::CviCamera::new(jpu.clone())),
-                ),
+                )
+                .into_ops(),
             );
             root.add(
                 "cvi_vc_dec0",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     DeviceId::new(10, 203),
                     Arc::new(cvi_vdec::CviVdec::new(jpu)),
-                ),
+                )
+                .into_ops(),
             );
         }
     }
-    SimpleDir::new_maker(fs, Arc::new(root))
+    #[cfg(feature = "uvc")]
+    {
+        SimpleDir::new_maker(fs.clone(), Arc::new(video_dir::UvcDevRoot::new(root, fs)))
+    }
+
+    #[cfg(not(feature = "uvc"))]
+    {
+        SimpleDir::new_maker(fs, Arc::new(root))
+    }
 }
 
-fn descriptor_symlink(fs: Arc<SimpleFs>, target: &'static str) -> Arc<SimpleFile> {
-    SimpleFile::new(fs, NodeType::Symlink, move || Ok(target))
+fn descriptor_symlink(fs: Arc<SimpleFs>, target: &'static str) -> Arc<SimpleSymlink> {
+    SimpleSymlink::new(fs, move || Ok(target))
 }
 
 #[cfg(all(test, axtest))]

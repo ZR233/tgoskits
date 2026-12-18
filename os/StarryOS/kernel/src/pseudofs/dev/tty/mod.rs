@@ -9,7 +9,6 @@ use alloc::{
     format,
     string::String,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::{
     any::Any,
@@ -17,11 +16,11 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use axfs_ng_vfs::{Location, NodeFlags, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use starry_signal::{SignalInfo, Signo};
 
-pub(crate) use self::pts::{DevPtsMount, DevPtsOptions, PtsInstance};
+pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
     ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
@@ -30,23 +29,20 @@ use self::terminal::{
 pub use self::{
     ptm::Ptmx,
     pts::PtsDir,
-    pty::PtyDriver,
-    serial::{arm_console_irq, bind_console_to, console_device, serial_tty_entries},
+    serial::{arm_console_irq, console_device, serial_tty_entries},
     usb_serial::usb_serial_tty,
 };
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     mm::{VmMutPtr, VmPtr},
-    pseudofs::{Device, DeviceOps},
-    sync::{IrqMutex, Mutex},
+    sync::{Mutex, RawSpinLock},
     task::{
-        PgidNumber, Process, current_user_task, get_process_group_by_number,
-        send_signal_to_process_group,
+        PgidNumber, PidView, Process, current_user_task, send_signal_to_process_group,
+        send_signal_to_process_group_ref,
     },
 };
 
-const ANSI_CURSOR_POSITION_REQUEST: &[u8] = b"\x1b[6n";
-const ANSI_CURSOR_POSITION_RESPONSE: &[u8] = b"\x1b[1;1R";
 const TCIFLUSH: usize = 0;
 const TCOFLUSH: usize = 1;
 const TCIOFLUSH: usize = 2;
@@ -85,20 +81,26 @@ pub(crate) fn terminal_device(term: &(dyn Any + Send + Sync)) -> Option<Terminal
     }
 }
 
+#[derive(Clone, Copy)]
+enum TtyOrigin {
+    Pty,
+    Hardware,
+}
+
 /// Tty device
 pub struct Tty<R, W> {
     this: Weak<Self>,
     terminal: Arc<Terminal>,
     ldisc: Mutex<LineDiscipline<R, W>>,
     writer: W,
-    termios_update: Mutex<()>,
     is_ptm: bool,
+    origin: TtyOrigin,
     open_count: AtomicUsize,
-    binding: IrqMutex<Option<Weak<dyn Any + Send + Sync>>>,
+    binding: RawSpinLock<Option<Weak<dyn Any + Send + Sync>>>,
 }
 
 impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
-    fn new(terminal: Arc<Terminal>, config: TtyConfig<R, W>) -> Arc<Self> {
+    fn new(terminal: Arc<Terminal>, origin: TtyOrigin, config: TtyConfig<R, W>) -> Arc<Self> {
         let writer = config.writer.clone();
         let is_ptm = matches!(&config.process_mode, ProcessMode::Passive(_));
         let ldisc = Mutex::new(LineDiscipline::new(terminal.clone(), config));
@@ -107,10 +109,10 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             terminal,
             ldisc,
             writer,
-            termios_update: Mutex::new(()),
             is_ptm,
+            origin,
             open_count: AtomicUsize::new(0),
-            binding: IrqMutex::new(None),
+            binding: RawSpinLock::new(None),
         })
     }
 }
@@ -129,24 +131,55 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
         if pg.session().sid().pid_number() != proc.pid().pid_number() {
             return Err(StarryError::OperationNotPermitted);
         }
-        if !pg.session().try_set_terminal_with(|| {
-            self.terminal.job_control.set_session(&pg.session())?;
-            let binding: Arc<dyn Any + Send + Sync> = Arc::new(BoundTty {
-                tty: self.clone(),
-                location,
-            });
-            *self.binding.lock() = Some(Arc::downgrade(&binding));
-            Ok::<_, StarryError>(binding)
-        })? {
-            return Err(StarryError::ResourceBusy);
+        let binding: Arc<dyn Any + Send + Sync> = Arc::new(BoundTty {
+            tty: self.clone(),
+            location,
+        });
+        let session = pg.session();
+        let mut foreground_changed = false;
+        if !session.try_acquire_terminal_with(
+            |existing| {
+                existing
+                    .downcast_ref::<BoundTty<R, W>>()
+                    .is_some_and(|bound| Arc::ptr_eq(&bound.tty.terminal, &self.terminal))
+            },
+            || {
+                self.terminal
+                    .job_control
+                    .set_session(&session)
+                    .map_err(|error| match error {
+                        StarryError::ResourceBusy => StarryError::OperationNotPermitted,
+                        other => other,
+                    })?;
+                foreground_changed = self.terminal.job_control.publish_foreground(&pg)?;
+                *self.binding.lock_irqsave() = Some(Arc::downgrade(&binding));
+                if let Some(proc_data) = proc.identity().live_data() {
+                    proc_data.set_controlling_terminal(binding.clone());
+                }
+                Ok::<_, StarryError>(binding.clone())
+            },
+        )? {
+            return Err(StarryError::OperationNotPermitted);
         }
-
-        self.terminal.job_control.set_foreground(&pg).unwrap();
+        if foreground_changed {
+            self.terminal.job_control.notify_foreground();
+        }
         Ok(())
     }
 
     pub fn pty_number(&self) -> u32 {
         self.terminal.pty_number.load(Ordering::Acquire)
+    }
+
+    /// Every refusal is silent, as in Linux `tty_open_proc_set_tty()`: the
+    /// caller must lead a session that has no terminal, and no other session
+    /// may own this one.
+    fn acquire_on_open(&self, proc: &Process, location: Option<Location>) {
+        if !self.is_ptm
+            && let Some(this) = self.this.upgrade()
+        {
+            let _ = this.bind_to_at(proc, location);
+        }
     }
 
     fn bind_current_to_at(&self, location: Location) -> StarryResult<()> {
@@ -158,18 +191,49 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
 }
 
 pub(crate) fn bind_pty_at_location(location: Location) -> Option<StarryResult<usize>> {
-    let device = location.entry().downcast::<Device>().ok()?;
-    let pty = device.inner().as_any().downcast_ref::<PtyDriver>()?;
-    Some(pty.bind_current_to_at(location).map(|()| 0))
+    let device = crate::device::driver_at(&location).ok()?;
+    device.bind_pty_terminal(location)
 }
 
-impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
+/// Linux `tty_open()` makes a tty opened for reading without `O_NOCTTY` the
+/// caller's controlling terminal. Pty masters and `/dev/console` never are.
+pub(crate) fn set_controlling_terminal_on_open(
+    current: &crate::task::UserTaskRef,
+    location: &Location,
+) {
+    let Ok(device) = crate::device::driver_at(location) else {
+        return;
+    };
+    if location
+        .metadata()
+        .is_ok_and(|metadata| metadata.rdev == DeviceId::new(5, 1))
+    {
+        return;
+    }
+    device.acquire_controlling_terminal(&current.as_thread().proc_data.proc, location);
+}
+
+/// The PID namespace the caller sees; Linux resolves job control ids in it.
+fn caller_view(current: &crate::task::UserTaskRef) -> PidView {
+    PidView::new(current.as_thread().active_pid_namespace())
+}
+
+impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn open(&self, _exclusive: bool) -> VfsResult<()> {
+        // The writer accounts for the open before the count moves: a pty refuses
+        // an open whose peer is already gone, and a refused open must not count.
+        self.writer.opened().map_err(VfsError::from)?;
         self.open_count.fetch_add(1, Ordering::AcqRel);
-        self.writer.open().map_err(VfsError::from)
+        if let Err(error) = self.writer.open() {
+            self.open_count.fetch_sub(1, Ordering::AcqRel);
+            self.writer.closing();
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     fn close(&self, _exclusive: bool) {
+        self.writer.closing();
         // On the last fd close, notify the writer side so the peer reader can
         // observe POLLHUP / EOF. Without this, a PTY master/slave close never
         // wakes the peer and poll()/read() hang.
@@ -196,15 +260,8 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
         if self.is_ptm {
             self.writer.write(buf);
         } else {
-            let (output, response_count) = filter_cursor_position_requests(buf);
             let term = self.terminal.load_termios();
-            write_output_bytes(&self.writer, term.as_ref(), &output);
-            if response_count > 0 {
-                let mut ldisc = self.ldisc.lock();
-                for _ in 0..response_count {
-                    ldisc.inject_input(ANSI_CURSOR_POSITION_RESPONSE);
-                }
-            }
+            write_output_bytes(&self.writer, term.as_ref(), buf);
         }
         Ok(buf.len())
     }
@@ -214,42 +271,46 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
             use linux_raw_sys::ioctl::*;
             match cmd {
                 TCGETS => {
-                    let termios = *self.terminal.termios.lock().as_ref().deref();
+                    let termios = *self.terminal.termios.lock_irqsave().as_ref().deref();
                     (arg as *mut Termios).vm_write(current, termios)?;
                 }
                 TCGETS2 => {
-                    let termios = *self.terminal.termios.lock().as_ref();
+                    let termios = *self.terminal.termios.lock_irqsave().as_ref();
                     (arg as *mut Termios2).vm_write(current, termios)?;
                 }
                 TCSETS | TCSETSF | TCSETSW => {
                     // Note: vm_read() must complete before acquiring the terminal lock.
                     // Faultable user memory access inside an atomic context (preemption
                     // disabled) will call might_sleep() in handle_page_fault and panic.
-                    let termios =
-                        Arc::new(Termios2::new((arg as *const Termios).vm_read(current)?));
-                    let _update = self.termios_update.lock();
+                    let legacy = (arg as *const Termios).vm_read(current)?;
+                    let _update = self.terminal.termios_update.lock();
+                    let termios = Arc::new(self.terminal.load_termios().with_legacy(legacy));
                     apply_termios_update(
                         &self.writer,
                         &self.terminal,
                         termios,
                         matches!(cmd, TCSETSF | TCSETSW),
                     )?;
+                    let mut ldisc = self.ldisc.lock();
                     if cmd == TCSETSF {
-                        self.ldisc.lock().drain_input()?;
+                        ldisc.drain_input()?;
                     }
+                    ldisc.on_termios_updated();
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
-                    let _update = self.termios_update.lock();
+                    let _update = self.terminal.termios_update.lock();
                     apply_termios_update(
                         &self.writer,
                         &self.terminal,
                         termios,
                         matches!(cmd, TCSETSF2 | TCSETSW2),
                     )?;
+                    let mut ldisc = self.ldisc.lock();
                     if cmd == TCSETSF2 {
-                        self.ldisc.lock().drain_input()?;
+                        ldisc.drain_input()?;
                     }
+                    ldisc.on_termios_updated();
                 }
                 TIOCGPGRP => {
                     let foreground = self
@@ -257,21 +318,27 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
                         .job_control
                         .foreground()
                         .ok_or(StarryError::NoSuchProcess)?;
-                    (arg as *mut u32).vm_write(current, foreground.pgid().get())?;
+                    // Linux tiocgpgrp() answers with pid_vnr(): the number the
+                    // caller's PID namespace shows, and 0 when that namespace
+                    // cannot name the group at all.
+                    let pgid = caller_view(current)
+                        .visible_group_number(&foreground.identity())
+                        .map_or(0, |pgid| pgid.get());
+                    (arg as *mut u32).vm_write(current, pgid)?;
                 }
                 TIOCSPGRP => {
                     let pgid: u32 = (arg as *const u32).vm_read(current)?;
-                    let pg = get_process_group_by_number(PgidNumber::try_from(pgid)?)?;
+                    let pg = caller_view(current).resolve_group(PgidNumber::try_from(pgid)?)?;
                     self.terminal.job_control.set_foreground(&pg)?;
                 }
                 TIOCGWINSZ => {
-                    let window_size = *self.terminal.window_size.lock();
+                    let window_size = *self.terminal.window_size.lock_irqsave();
                     (arg as *mut WindowSize).vm_write(current, window_size)?;
                 }
                 TIOCSWINSZ => {
                     let window_size = (arg as *const WindowSize).vm_read(current)?;
                     let old = {
-                        let mut guard = self.terminal.window_size.lock();
+                        let mut guard = self.terminal.window_size.lock_irqsave();
                         let old = *guard;
                         *guard = window_size;
                         old
@@ -319,30 +386,40 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
                         .bind_to(&current.as_thread().proc_data.proc)?;
                 }
                 TIOCNOTTY => {
-                    let session = current.as_thread().proc_data.proc.group().session();
-                    let this: Arc<dyn Any + Send + Sync> = self.this.upgrade().unwrap();
-                    let binding = self
-                        .binding
-                        .lock()
-                        .as_ref()
-                        .and_then(Weak::upgrade)
-                        .unwrap_or(this);
-                    if current
-                        .as_thread()
-                        .proc_data
-                        .proc
-                        .group()
-                        .session()
-                        .unset_terminal(&binding)
-                    {
-                        *self.binding.lock() = None;
-                        self.terminal.job_control.clear_session(&session);
-                        // TODO: If the process was session leader, send SIGHUP and
-                        // SIGCONT to the foreground process group and all processes
-                        // in the current session lose their
-                        // controlling terminal.
-                    } else {
-                        warn!("Failed to unset terminal");
+                    let proc_data = &current.as_thread().proc_data;
+                    let binding = proc_data
+                        .controlling_terminal()
+                        .ok_or(StarryError::NotATty)?;
+                    let this = self.this.upgrade().ok_or(StarryError::BadState)?;
+                    let Some(bound) = binding.downcast_ref::<BoundTty<R, W>>() else {
+                        return Err(StarryError::NotATty);
+                    };
+                    if !Arc::ptr_eq(&bound.tty, &this) {
+                        return Err(StarryError::NotATty);
+                    }
+                    if !proc_data.clear_controlling_terminal_if(&binding) {
+                        return Err(StarryError::NotATty);
+                    }
+
+                    let proc = proc_data.proc.clone();
+                    let session = proc.group().session();
+                    let is_session_leader = session.sid().pid_number() == proc.pid().pid_number();
+                    if is_session_leader {
+                        if let Some(foreground) = self.terminal.job_control.foreground() {
+                            let _ = send_signal_to_process_group_ref(
+                                &foreground,
+                                Some(SignalInfo::new_kernel(Signo::SIGHUP)),
+                            );
+                            let _ = send_signal_to_process_group_ref(
+                                &foreground,
+                                Some(SignalInfo::new_kernel(Signo::SIGCONT)),
+                            );
+                        }
+                        session.clear_terminal_from_processes(&binding);
+                        if session.unset_terminal(&binding) {
+                            *self.binding.lock_irqsave() = None;
+                            self.terminal.job_control.clear_session(&session);
+                        }
                     }
                 }
                 _ => return Err(StarryError::NotATty),
@@ -357,8 +434,13 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
     }
 
     /// Casts the device operations to a dynamic type.
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn acquire_controlling_terminal(&self, process: &Process, location: &Location) {
+        let location = matches!(self.origin, TtyOrigin::Pty).then(|| location.clone());
+        self.acquire_on_open(process, location);
+    }
+
+    fn bind_pty_terminal(&self, location: Location) -> Option<StarryResult<usize>> {
+        matches!(self.origin, TtyOrigin::Pty).then(|| self.bind_current_to_at(location).map(|()| 0))
     }
 
     fn flags(&self) -> NodeFlags {
@@ -374,26 +456,8 @@ fn apply_termios_update<W: TtyWrite>(
 ) -> StarryResult<()> {
     let old = terminal.load_termios();
     writer.update_termios(old.as_ref(), termios.as_ref(), drain, &mut || {
-        *terminal.termios.lock() = termios.clone();
+        *terminal.termios.lock_irqsave() = termios.clone();
     })
-}
-
-fn filter_cursor_position_requests(bytes: &[u8]) -> (Vec<u8>, usize) {
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut count = 0;
-    let mut rest = bytes;
-
-    while let Some(pos) = rest
-        .windows(ANSI_CURSOR_POSITION_REQUEST.len())
-        .position(|window| window == ANSI_CURSOR_POSITION_REQUEST)
-    {
-        output.extend_from_slice(&rest[..pos]);
-        count += 1;
-        rest = &rest[pos + ANSI_CURSOR_POSITION_REQUEST.len()..];
-    }
-
-    output.extend_from_slice(rest);
-    (output, count)
 }
 
 impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
@@ -442,7 +506,30 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
 }
 
 pub struct CurrentTty;
-impl DeviceOps for CurrentTty {
+impl DeviceDriver for CurrentTty {
+    fn open_file(
+        &self,
+        current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        _flags: u32,
+    ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
+        let terminal = current
+            .as_thread()
+            .proc_data
+            .controlling_terminal()
+            .ok_or(StarryError::NoSuchDeviceOrAddress)?;
+        let target = terminal_device(terminal.as_ref()).ok_or(StarryError::BadState)?;
+        let location = match target {
+            TerminalDevice::Location(location) => location,
+            TerminalDevice::Path(path) => {
+                crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?.resolve(&path)?
+            }
+        };
+        Ok(crate::device::DeviceOpenAction::Redirect(
+            ax_fs_ng::File::new(ax_fs_ng::vfs::FileBackend::Direct(location), file.flags()),
+        ))
+    }
+
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         unreachable!()
     }
@@ -459,10 +546,6 @@ impl DeviceOps for CurrentTty {
     ) -> VfsResult<usize> {
         unreachable!()
     }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 #[cfg(all(test, not(axtest)))]
@@ -470,9 +553,7 @@ mod tests {
     use alloc::{sync::Arc, vec, vec::Vec};
     use std::sync::Mutex;
 
-    use super::{
-        Terminal, Termios2, TtyWrite, apply_termios_update, filter_cursor_position_requests,
-    };
+    use super::{Terminal, Termios2, TtyWrite, apply_termios_update};
     use crate::StarryResult;
 
     struct TermiosOrderWriter {
@@ -555,50 +636,5 @@ mod tests {
             .is_err()
         );
         assert_eq!(terminal.load_termios().baudrate(), old_baudrate);
-    }
-
-    #[test]
-    fn cursor_position_request_matcher_does_not_buffer_partial_writes() {
-        assert_eq!(
-            filter_cursor_position_requests(b"\x1b["),
-            (b"\x1b[".to_vec(), 0)
-        );
-        assert_eq!(filter_cursor_position_requests(b"6"), (b"6".to_vec(), 0));
-        assert_eq!(filter_cursor_position_requests(b"n"), (b"n".to_vec(), 0));
-    }
-
-    #[test]
-    fn cursor_position_request_matcher_recovers_after_partial_mismatch() {
-        assert_eq!(
-            filter_cursor_position_requests(b"\x1bX"),
-            (b"\x1bX".to_vec(), 0)
-        );
-        assert_eq!(filter_cursor_position_requests(b"\x1b[6n"), (Vec::new(), 1));
-        assert_eq!(
-            filter_cursor_position_requests(b"\x1b[6n\x1b[6n"),
-            (Vec::new(), 2)
-        );
-    }
-
-    #[test]
-    fn cursor_position_request_filter_preserves_other_output() {
-        assert_eq!(
-            filter_cursor_position_requests(b"ab\x1b[6ncd"),
-            (b"abcd".to_vec(), 1)
-        );
-    }
-
-    #[test]
-    fn cursor_position_request_filter_flushes_unmatched_prefix() {
-        assert_eq!(
-            filter_cursor_position_requests(b"\x1b[31mred"),
-            (b"\x1b[31mred".to_vec(), 0)
-        );
-
-        assert_eq!(
-            filter_cursor_position_requests(b"\x1b["),
-            (b"\x1b[".to_vec(), 0)
-        );
-        assert_eq!(filter_cursor_position_requests(b"A"), (b"A".to_vec(), 0));
     }
 }

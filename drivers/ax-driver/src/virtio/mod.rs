@@ -8,18 +8,24 @@ use virtio_drivers::{
     transport::{DeviceType, Transport, mmio::MmioTransport},
 };
 
+#[cfg(feature = "virtio-blk")]
+pub mod block;
 #[cfg(feature = "virtio-gpu")]
 pub mod display;
 #[cfg(feature = "virtio-input")]
+/// Virtio input device discovery and registration.
 pub mod input;
 #[cfg(feature = "virtio-net")]
+/// Virtio network device discovery and registration.
 pub mod net;
 #[cfg(feature = "virtio-socket")]
 pub mod vsock;
 
+/// Stable name used for VirtIO MMIO registrations and diagnostics.
 pub const MMIO_DEVICE_NAME: &str = "virtio-mmio";
 
 #[cfg(any(
+    feature = "virtio-blk",
     feature = "virtio-net",
     feature = "virtio-gpu",
     feature = "virtio-input",
@@ -36,6 +42,7 @@ crate::model_register!(
 );
 
 #[cfg(any(
+    feature = "virtio-blk",
     feature = "virtio-net",
     feature = "virtio-gpu",
     feature = "virtio-input",
@@ -44,6 +51,10 @@ crate::model_register!(
 fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe::OnProbeError> {
     let (info, platform_device) = probe.into_parts();
     let (device_type, transport) = probe_fdt_mmio_device(&info)?;
+    #[cfg(feature = "virtio-blk")]
+    if device_type == DeviceType::Block {
+        return block::register_fdt_transport(&info, platform_device, transport);
+    }
     #[cfg(feature = "virtio-net")]
     if device_type == DeviceType::Network {
         return net::register_fdt_transport(&info, platform_device, transport);
@@ -52,13 +63,26 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     if device_type == DeviceType::Socket {
         return vsock::register_fdt_transport(&info, platform_device, transport);
     }
+    #[cfg(feature = "virtio-gpu")]
+    if device_type == DeviceType::GPU {
+        let binding = crate::binding_info_from_fdt(&info)?;
+        return display::register_transport_with_info(
+            platform_device,
+            transport,
+            binding,
+            crate::binding_resolver::dma_coherency_from_fdt(&info),
+        );
+    }
     register_static_transport(platform_device, device_type, transport)
 }
 
+/// Virtio HAL implementation backed by the kernel's DMA and MMIO services.
 pub struct VirtIoHalImpl(PhantomData<()>);
 
+/// Returns whether any VirtIO MMIO device driver is enabled in this build.
 pub const fn has_static_mmio_drivers() -> bool {
     cfg!(any(
+        feature = "virtio-blk",
         feature = "virtio-net",
         feature = "virtio-gpu",
         feature = "virtio-input",
@@ -99,6 +123,12 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
     }
 }
 
+/// Probes a mapped VirtIO MMIO register window.
+///
+/// Returns the discovered device type and an MMIO transport, or `None` when
+/// the pointer is null, the size is zero, or the header is not a valid VirtIO
+/// MMIO device. The caller must ensure the register window is valid and
+/// remains mapped for the returned transport's lifetime.
 pub fn probe_mmio_device(
     reg_base: *mut u8,
     reg_size: usize,
@@ -112,6 +142,15 @@ pub fn probe_mmio_device(
     Some((transport.device_type(), transport))
 }
 
+/// Maps and registers a static VirtIO MMIO device.
+///
+/// `base` and `size` describe the MMIO register window in bytes.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError::NotMatch`] when no static VirtIO
+/// MMIO driver is enabled or the window is not a VirtIO MMIO device, and an
+/// error when the window cannot be mapped or the device cannot be registered.
 pub fn register_static_mmio(
     plat_dev: rdrive::PlatformDevice,
     base: usize,
@@ -133,17 +172,33 @@ pub fn register_static_mmio(
 }
 
 #[cfg(any(
+    feature = "virtio-blk",
     feature = "virtio-net",
     feature = "virtio-gpu",
     feature = "virtio-input",
     feature = "virtio-socket",
 ))]
-pub fn register_static_transport<T: Transport + 'static>(
+/// Registers a VirtIO MMIO transport according to its device type.
+///
+/// Block and socket devices require an explicit IRQ binding and are rejected
+/// here; network, GPU, and input devices are dispatched to their module
+/// registration helpers.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError::NotMatch`] for unsupported device
+/// types and an error for device types that cannot use static registration or
+/// fail to initialize.
+pub fn register_static_transport<T: Transport + Send + 'static>(
     _plat_dev: rdrive::PlatformDevice,
     ty: DeviceType,
     _transport: T,
 ) -> Result<(), rdrive::probe::OnProbeError> {
     match ty {
+        #[cfg(feature = "virtio-blk")]
+        DeviceType::Block => Err(rdrive::probe::OnProbeError::other(
+            "virtio-blk requires a resolved FDT IRQ binding",
+        )),
         #[cfg(feature = "virtio-net")]
         DeviceType::Network => net::register_transport(_plat_dev, _transport),
         #[cfg(feature = "virtio-gpu")]
@@ -159,11 +214,18 @@ pub fn register_static_transport<T: Transport + 'static>(
 }
 
 #[cfg(not(any(
+    feature = "virtio-blk",
     feature = "virtio-net",
     feature = "virtio-gpu",
     feature = "virtio-input",
     feature = "virtio-socket",
 )))]
+/// Rejects static VirtIO MMIO transport registration in builds without VirtIO
+/// device support.
+///
+/// # Errors
+///
+/// Always returns [`rdrive::probe::OnProbeError::NotMatch`].
 pub fn register_static_transport<T: Transport + 'static>(
     _plat_dev: rdrive::PlatformDevice,
     _ty: DeviceType,
@@ -172,6 +234,15 @@ pub fn register_static_transport<T: Transport + 'static>(
     Err(rdrive::probe::OnProbeError::NotMatch)
 }
 
+/// Maps and probes the first MMIO region of an FDT VirtIO device node.
+///
+/// A missing `reg` size defaults to 4 KiB.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError`] if the node has no `reg` property,
+/// the window cannot be mapped, or the header is not a valid VirtIO MMIO
+/// device.
 pub fn probe_fdt_mmio_device(
     info: &rdrive::register::FdtInfo<'_>,
 ) -> Result<(DeviceType, MmioTransport<'static>), rdrive::probe::OnProbeError> {
@@ -192,6 +263,7 @@ pub fn probe_fdt_mmio_device(
 }
 
 #[cfg(feature = "virtio-net")]
+/// Converts a VirtIO driver error into a static diagnostic message.
 pub fn map_virtio_error(err: VirtIoError) -> &'static str {
     match err {
         VirtIoError::QueueFull => "virtio queue full",
@@ -209,6 +281,9 @@ pub fn map_virtio_error(err: VirtIoError) -> &'static str {
 }
 
 #[cfg(feature = "virtio-net")]
+/// Marker trait for transports accepted by the virtio-net driver.
+///
+/// It is blanket-implemented for every `Transport + 'static` type.
 pub trait VirtIoTransport: Transport + 'static {}
 
 #[cfg(feature = "virtio-net")]

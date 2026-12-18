@@ -2,9 +2,12 @@ use hashbrown::HashSet;
 
 use super::*;
 
+/// Policy selected for detaching a mount tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmountKind {
+    /// Detach only when the mount and its propagation set are idle.
     Normal,
+    /// Detach the mount and its subtree even while busy.
     Detach,
 }
 
@@ -14,7 +17,8 @@ pub enum UnmountCommitError {
     /// The mount topology changed after the plan was created and must be
     /// planned and admitted again.
     TopologyChanged,
-    /// A normal unmount target gained a child mount before commit.
+    /// A normal unmount target
+    /// gained a child mount or active use before commit.
     ResourceBusy,
 }
 
@@ -27,25 +31,45 @@ impl From<UnmountCommitError> for VfsError {
 #[derive(Debug)]
 struct UnmountTarget {
     mountpoint: Arc<Mountpoint>,
-    location: Location,
+    parent: Arc<Mountpoint>,
+    anchor: Arc<MountAnchor>,
 }
 
+/// Validated snapshot of the mount attachments selected for removal.
 #[derive(Debug)]
 pub struct UnmountPlan {
+    domain: Arc<VfsDomain>,
     kind: UnmountKind,
     topology_version: u64,
     targets: Vec<UnmountTarget>,
 }
 
 impl UnmountPlan {
+    /// Revalidates the attachments before expensive preparation.
+    pub fn check_admission(&self) -> Result<(), UnmountCommitError> {
+        let mut topology = TopologyUpdate::new(&self.domain);
+        self.revalidate_for_flush_locked(&mut topology)
+    }
+
+    /// Returns the mountpoints included in this plan.
     pub fn targets(&self) -> impl Iterator<Item = &Arc<Mountpoint>> {
         self.targets.iter().map(|target| &target.mountpoint)
     }
 
+    pub(super) fn is_normal(&self) -> bool {
+        self.kind == UnmountKind::Normal
+    }
+
+    /// Returns whether any planned mountpoint currently has child mounts.
     pub fn has_children(&self) -> bool {
         self.targets
             .iter()
             .any(|target| !target.mountpoint.children.lock().is_empty())
+    }
+
+    fn has_active_uses(&self) -> bool {
+        self.targets()
+            .any(|mount| mount.active_uses.lock().users != 0)
     }
 
     fn has_same_targets(&self, expected: &Self) -> bool {
@@ -59,7 +83,7 @@ impl UnmountPlan {
     }
 
     fn revalidate_locked(&self) -> Result<(), UnmountCommitError> {
-        if MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire) != self.topology_version {
+        if self.domain.topology_version() != self.topology_version {
             return Err(UnmountCommitError::TopologyChanged);
         }
         self.revalidate_targets_locked()
@@ -67,56 +91,92 @@ impl UnmountPlan {
 
     fn revalidate_targets_locked(&self) -> Result<(), UnmountCommitError> {
         for target in &self.targets {
-            let Some(location) = target.mountpoint.location() else {
-                return Err(UnmountCommitError::TopologyChanged);
-            };
-            if !location.ptr_eq(&target.location)
-                || !location
-                    .mountpoint
-                    .children
-                    .lock()
-                    .get(&location.entry.key())
-                    .is_some_and(|mount| Arc::ptr_eq(mount, &target.mountpoint))
-            {
+            let same_anchor = target
+                .mountpoint
+                .mount_anchor()
+                .is_some_and(|anchor| Arc::ptr_eq(&anchor, &target.anchor));
+            let same_slot = target
+                .parent
+                .children
+                .lock()
+                .get(target.anchor.key())
+                .is_some_and(|mount| Arc::ptr_eq(mount, &target.mountpoint));
+            if !same_anchor || !same_slot {
                 return Err(UnmountCommitError::TopologyChanged);
             }
         }
-        if self.kind == UnmountKind::Normal && self.has_children() {
+        if self.kind == UnmountKind::Normal && (self.has_children() || self.has_active_uses()) {
             return Err(UnmountCommitError::ResourceBusy);
         }
         Ok(())
     }
 
-    fn commit_locked(&self) -> Result<(), UnmountCommitError> {
-        self.revalidate_locked()?;
-        self.detach_targets_locked()
-    }
-
-    fn commit_current_locked(&self) -> Result<(), UnmountCommitError> {
+    fn revalidate_for_flush_locked(
+        &self,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), UnmountCommitError> {
         self.revalidate_targets_locked()?;
-        self.detach_targets_locked()
-    }
-
-    fn detach_targets_locked(&self) -> Result<(), UnmountCommitError> {
-        for target in &self.targets {
-            Mountpoint::detach_from_parent_locked(&target.mountpoint)
+        if self.kind == UnmountKind::Normal
+            && self.domain.topology_version() != self.topology_version
+        {
+            let source = &self.targets[0].mountpoint;
+            let current = source
+                .plan_unmount_locked(UnmountKind::Normal, topology)
                 .map_err(|_| UnmountCommitError::TopologyChanged)?;
+            // The new targets are borrowed from the topology here. Hold
+            // their owners until the caller's topology transaction unlocks.
+            for target in &current.targets {
+                topology.keep_mount(&target.mountpoint);
+            }
+            if !current.has_same_targets(self) {
+                return Err(UnmountCommitError::TopologyChanged);
+            }
         }
-        for target in &self.targets {
-            target.mountpoint.leave_propagation_relations_locked();
-            let lifetime_guard = {
-                let mut guard = target.mountpoint.lifetime_guard.lock();
-                guard.take()
-            };
-            drop(lifetime_guard);
-        }
-        MOUNT_TOPOLOGY_VERSION.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
+    fn commit_locked(&self, topology: &mut TopologyUpdate<'_>) -> Result<(), UnmountCommitError> {
+        self.revalidate_locked()?;
+        self.detach_targets_locked(topology);
+        Ok(())
+    }
+
+    fn commit_current_locked(
+        &self,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), UnmountCommitError> {
+        self.revalidate_targets_locked()?;
+        self.detach_targets_locked(topology);
+        Ok(())
+    }
+
+    fn detach_targets_locked(&self, topology: &mut TopologyUpdate<'_>) {
+        for target in &self.targets {
+            // Revalidation and removal use the same registered slot.
+            target.parent.children.lock().remove(target.anchor.key());
+            let retired = target.mountpoint.anchor.lock().take();
+            topology.retire_anchor(retired);
+            topology.changed_at(&target.parent);
+            if self.kind == UnmountKind::Normal {
+                target.mountpoint.active_uses.lock().normally_unmounted = true;
+            }
+        }
+        for target in &self.targets {
+            target
+                .mountpoint
+                .leave_propagation_relations_locked(topology);
+        }
+        self.domain.topology_changed();
+    }
+
+    /// Commits the removal after revalidating the plan against the topology.
+    ///
+    /// Returns [`UnmountCommitError::TopologyChanged`] if an attachment moved,
+    /// or [`UnmountCommitError::ResourceBusy`] if a normal unmount gained a
+    /// child mount or active use.
     pub fn commit(self) -> Result<(), UnmountCommitError> {
-        let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
-        self.commit_locked()
+        let mut topology = TopologyUpdate::publication(&self.domain);
+        self.commit_locked(&mut topology)
     }
 }
 
@@ -131,58 +191,72 @@ impl Mountpoint {
         if plan.kind != UnmountKind::Normal {
             return Err(VfsError::InvalidInput);
         }
-        let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
-        plan.revalidate_targets_locked()?;
-        if MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire) != plan.topology_version {
-            let current_plan = self.plan_unmount_locked(UnmountKind::Normal)?;
-            // A changed propagation set has not passed the caller's busy
-            // checks and cannot join (or leave) this admitted transaction.
-            if !current_plan.has_same_targets(&plan) {
-                return Err(UnmountCommitError::TopologyChanged.into());
-            }
+        {
+            let mut topology = TopologyUpdate::publication(self.domain());
+            plan.revalidate_for_flush_locked(&mut topology)?;
+            plan.detach_targets_locked(&mut topology);
         }
-        plan.detach_targets_locked().map_err(VfsError::from)
+        Ok(())
     }
 
+    /// Plans a single unmount, including its propagation targets.
+    ///
+    /// Normal unmounts reject mounts with child mounts or active uses with
+    /// [`VfsError::ResourceBusy`]. Detach plans include the whole descendant
+    /// subtree in child-first order. A mount that is the domain root cannot be
+    /// unmounted and returns [`VfsError::InvalidInput`].
     pub fn plan_unmount(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
-        let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
-        self.plan_unmount_locked(kind)
+        let mut topology = TopologyUpdate::new(self.domain());
+        self.plan_unmount_locked(kind, &mut topology)
     }
 
-    fn plan_unmount_locked(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
+    fn plan_unmount_locked(
+        self: &Arc<Self>,
+        kind: UnmountKind,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> VfsResult<UnmountPlan> {
+        topology.pin_lineage(self);
         if self.is_root() {
             return Err(VfsError::InvalidInput);
         }
 
         let mut visited = HashSet::new();
         let mut mounts = Vec::new();
-        Self::collect_corresponding_roots(self, &mut visited, &mut mounts)?;
-        match kind {
-            UnmountKind::Normal => {}
+        Self::collect_corresponding_roots(self, &mut visited, &mut mounts, topology)?;
+        let mounts = match kind {
+            UnmountKind::Normal => mounts,
             UnmountKind::Detach => {
-                let roots = mounts;
                 visited.clear();
-                mounts = Vec::new();
-                for root in roots {
-                    Self::collect_subtree_child_first(&root, &mut visited, &mut mounts);
+                let mut subtree = Vec::new();
+                for root in mounts {
+                    Self::collect_subtree_child_first(&root, &mut visited, &mut subtree);
                 }
+                subtree
             }
-        }
+        };
 
         let mut targets = Vec::with_capacity(mounts.len());
+        for mountpoint in &mounts {
+            // Includes the whole lazy-detach or propagation set, before
+            // any edge is removed or a normal unmount starts writing back.
+            topology.keep_mount(mountpoint);
+        }
         for mountpoint in mounts {
-            let location = mountpoint.location().ok_or(VfsError::InvalidInput)?;
+            let (parent, anchor) = mountpoint.binding().ok_or(VfsError::InvalidInput)?;
+            topology.keep_mount(&parent);
             targets.push(UnmountTarget {
                 mountpoint,
-                location,
+                parent,
+                anchor,
             });
         }
         let plan = UnmountPlan {
+            domain: self.domain().clone(),
             kind,
-            topology_version: MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire),
+            topology_version: self.domain().topology_version(),
             targets,
         };
-        if kind == UnmountKind::Normal && plan.has_children() {
+        if kind == UnmountKind::Normal && (plan.has_children() || plan.has_active_uses()) {
             return Err(VfsError::ResourceBusy);
         }
         Ok(plan)
@@ -192,21 +266,26 @@ impl Mountpoint {
         mountpoint: &Arc<Self>,
         visited: &mut HashSet<u64>,
         targets: &mut Vec<Arc<Self>>,
+        topology: &mut TopologyUpdate<'_>,
     ) -> VfsResult<()> {
         visited.insert(mountpoint.mount_id());
         targets.push(mountpoint.clone());
 
-        let location = mountpoint.location().ok_or(VfsError::InvalidInput)?;
-        let source_parent = location.mountpoint().clone();
+        let (source_parent, anchor) = mountpoint.binding().ok_or(VfsError::InvalidInput)?;
         let mut visited_parents = HashSet::new();
         let mut receiving_parents = Vec::new();
         Self::collect_receiving_parents(
             &source_parent,
             &mut visited_parents,
             &mut receiving_parents,
+            topology,
         );
+        if receiving_parents.is_empty() {
+            return Ok(());
+        }
+        let source_path = Self::anchor_path(&source_parent, &anchor)?;
         for parent in receiving_parents {
-            if let Some(corresponding) = Self::corresponding_child(&parent, &location)?
+            if let Some(corresponding) = Self::corresponding_child(&parent, &source_path)?
                 && visited.insert(corresponding.mount_id())
             {
                 targets.push(corresponding);
@@ -219,13 +298,14 @@ impl Mountpoint {
         parent: &Arc<Self>,
         visited: &mut HashSet<u64>,
         receivers: &mut Vec<Arc<Self>>,
+        topology: &mut TopologyUpdate<'_>,
     ) {
         if !visited.insert(parent.mount_id()) {
             return;
         }
-        for receiver in parent.propagation_targets() {
+        for receiver in parent.propagation_targets(topology) {
             receivers.push(receiver.clone());
-            Self::collect_receiving_parents(&receiver, visited, receivers);
+            Self::collect_receiving_parents(&receiver, visited, receivers, topology);
         }
     }
 
@@ -249,31 +329,10 @@ impl Mountpoint {
         // their final filesystem lease can flush and destroy cached inodes.
         let plan;
         {
-            let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
-            plan = self.plan_unmount_locked(UnmountKind::Detach)?;
-            plan.commit_current_locked()?;
+            let mut topology = TopologyUpdate::publication(self.domain());
+            plan = self.plan_unmount_locked(UnmountKind::Detach, &mut topology)?;
+            plan.commit_current_locked(&mut topology)?;
         }
-        Ok(())
-    }
-
-    fn detach_from_parent_locked(self: &Arc<Self>) -> VfsResult<()> {
-        if self.is_root() {
-            return Err(VfsError::InvalidInput);
-        }
-        let Some(location) = self.location.lock().clone() else {
-            return Err(VfsError::InvalidInput);
-        };
-        let removed_child = {
-            let mut children = location.mountpoint.children.lock();
-            children.remove(&location.entry.key())
-        };
-        drop(removed_child);
-
-        let old_location = {
-            let mut current_location = self.location.lock();
-            current_location.take()
-        };
-        drop(old_location);
         Ok(())
     }
 }

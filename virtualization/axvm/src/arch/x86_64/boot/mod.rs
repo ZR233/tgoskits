@@ -7,8 +7,6 @@ use axvm_types::GuestPhysAddr;
 use axvmconfig::{VMBootProtocol, VmMemMappingType};
 
 use super::X86_64Arch;
-#[cfg(not(any(feature = "fs", feature = "host-fs")))]
-use crate::ax_err;
 use crate::{
     architecture::{capabilities::adjustable_guest_boot_policy, *},
     boot::{acpi::*, images::*, *},
@@ -31,32 +29,6 @@ impl BootImagePlatform for X86_64Arch {
             .then_some(GuestPhysAddr::from(BUILT_IN_BIOS_LOAD_GPA))
     }
 
-    fn load_images_from_memory(
-        loader: &mut ImageLoaderCore<'_>,
-        images: StaticVmImage,
-    ) -> AxVmResult {
-        let fw_cfg_payload = x86_fw_cfg_payload(&loader.config, images.kernel, images.ramdisk)?;
-        let firmware = prepare_x86_firmware(loader, fw_cfg_payload)?;
-        if should_direct_boot_linux(&loader.config)
-            && let Some(header) = detect_linux_image(images.kernel)
-        {
-            return load_linux_from_memory(
-                loader,
-                header,
-                images.kernel,
-                images.ramdisk,
-                &firmware,
-            );
-        }
-
-        load_vm_image_from_memory(images.kernel, loader.kernel_load_gpa, loader.vm.clone())?;
-        if let Some(ramdisk) = images.ramdisk {
-            loader.load_ramdisk_from_memory(ramdisk)?;
-        }
-        load_boot_image_from_memory(loader, images.bios)
-    }
-
-    #[cfg(any(feature = "fs", feature = "host-fs"))]
     fn load_images_from_filesystem(loader: &mut ImageLoaderCore<'_>) -> AxVmResult {
         let fw_cfg_payload = read_x86_fw_cfg_payload(loader)?;
         let firmware = prepare_x86_firmware(loader, fw_cfg_payload)?;
@@ -77,17 +49,7 @@ impl BootImagePlatform for X86_64Arch {
             }
         }
 
-        crate::boot::images::fs::load_vm_image(
-            &loader.config.kernel.kernel_path,
-            loader.kernel_load_gpa,
-            loader.vm.clone(),
-            loader.provider,
-        )?;
-        load_boot_image_from_filesystem(loader)?;
-        if let Some(ramdisk_path) = &loader.config.kernel.ramdisk_path {
-            loader.load_ramdisk_from_filesystem(ramdisk_path)?;
-        }
-        Ok(())
+        loader.load_raw_images(prepare_boot_firmware, |_| Ok(None))
     }
 
     fn guest_boot_policy(
@@ -97,22 +59,11 @@ impl BootImagePlatform for X86_64Arch {
         if !should_direct_boot_linux(config) {
             return adjustable_guest_boot_policy(config);
         }
-        let is_linux_image = match config.kernel.image_location.as_deref() {
-            Some("memory") => provider
-                .static_vm_images()
-                .iter()
-                .find(|image| image.id == config.base.id)
-                .and_then(|image| detect_linux_image(image.kernel))
-                .is_some(),
-            #[cfg(any(feature = "fs", feature = "host-fs"))]
-            Some("fs") => {
-                crate::boot::images::fs::kernel_read(config, provider, linux::HEADER_READ_SIZE)
-                    .ok()
-                    .and_then(|image| detect_linux_image(&image))
-                    .is_some()
-            }
-            _ => false,
-        };
+        let is_linux_image =
+            crate::boot::images::fs::kernel_read(config, provider, linux::HEADER_READ_SIZE)
+                .ok()
+                .and_then(|image| detect_linux_image(&image))
+                .is_some();
         if is_linux_image {
             crate::config::GuestBootPolicy::KeepConfigured
         } else {
@@ -121,39 +72,6 @@ impl BootImagePlatform for X86_64Arch {
     }
 }
 
-fn load_linux_from_memory(
-    loader: &mut ImageLoaderCore<'_>,
-    header: linux::X86LinuxHeader,
-    kernel: &[u8],
-    ramdisk: Option<&[u8]>,
-    firmware: &PreparedX86Firmware,
-) -> AxVmResult {
-    adjust_linux_dma_identity_layout(loader);
-    let payload = linux_payload(&header, kernel)?;
-    let initrd = ramdisk
-        .map(|image| {
-            loader
-                .ramdisk_load_gpa()
-                .map(|gpa| linux::X86LinuxRange::new(gpa.as_usize(), image.len()))
-        })
-        .transpose()?;
-    let layout = linux::X86LinuxLoadLayout::new(
-        &header,
-        loader.kernel_load_gpa.as_usize(),
-        payload.len(),
-        initrd,
-    )
-    .map_err(linux_layout_error)?;
-
-    load_linux_layout(loader, header, layout, kernel, firmware)?;
-    load_vm_image_from_memory(payload, loader.kernel_load_gpa, loader.vm.clone())?;
-    if let Some(ramdisk) = ramdisk {
-        loader.load_ramdisk_from_memory(ramdisk)?;
-    }
-    Ok(())
-}
-
-#[cfg(any(feature = "fs", feature = "host-fs"))]
 fn load_linux_from_filesystem(
     loader: &mut ImageLoaderCore<'_>,
     header: linux::X86LinuxHeader,
@@ -184,90 +102,40 @@ fn load_linux_from_filesystem(
     .map_err(linux_layout_error)?;
 
     load_linux_layout(loader, header, layout, kernel, firmware)?;
-    load_vm_image_from_memory(payload, loader.kernel_load_gpa, loader.vm.clone())?;
-    if let Some(path) = &loader.config.kernel.ramdisk_path {
-        loader.load_ramdisk_from_filesystem(path)?;
+    load_vm_image_from_memory(payload, loader.kernel_load_gpa, &mut *loader.vm)?;
+    if let Some(path) = loader.config.kernel.ramdisk_path.clone() {
+        loader.load_ramdisk_from_filesystem(&path)?;
     }
     Ok(())
 }
 
-fn load_boot_image_from_memory(loader: &ImageLoaderCore<'_>, bios: Option<&[u8]>) -> AxVmResult {
+fn prepare_boot_firmware(loader: &ImageLoaderCore<'_>) -> AxVmResult<std::vec::Vec<BootImage>> {
     if !loader.config.kernel.enable_bios {
-        return Ok(());
+        return Ok(std::vec::Vec::new());
     }
-    if let Some(bios) = bios {
-        let load_gpa = loader
+    let (address, bytes) = if let Some(path) = loader.config.kernel.boot_firmware_path() {
+        let address = loader
             .bios_load_gpa
             .ok_or_else(|| ax_err_type!(NotFound, "boot firmware load address is missing"))?;
-        load_vm_image_from_memory(bios, load_gpa, loader.vm.clone())?;
-        if should_patch_multiboot_info(&loader.config) {
-            load_multiboot_info(loader, bios, load_gpa)?;
-        }
-        return Ok(());
-    }
-
-    if loader.config.kernel.effective_boot_protocol() == VMBootProtocol::Uefi {
-        return load_uefi_from_configured_path(loader);
-    }
-    if should_load_default_boot_image(loader) {
-        let load_gpa = builtin_bios_load_gpa(loader.bios_load_gpa)?;
-        load_vm_image_from_memory(multiboot::DEFAULT_BIOS_IMAGE, load_gpa, loader.vm.clone())?;
-        load_multiboot_info(loader, multiboot::DEFAULT_BIOS_IMAGE, load_gpa)?;
-    }
-    Ok(())
-}
-
-#[cfg(any(feature = "fs", feature = "host-fs"))]
-fn load_boot_image_from_filesystem(loader: &ImageLoaderCore<'_>) -> AxVmResult {
-    if !loader.config.kernel.enable_bios {
-        return Ok(());
-    }
-    if let Some(path) = loader.config.kernel.boot_firmware_path() {
-        let load_gpa = loader
-            .bios_load_gpa
-            .ok_or_else(|| ax_err_type!(NotFound, "boot firmware load address is missing"))?;
-        if should_patch_multiboot_info(&loader.config) {
-            let bios = crate::boot::images::fs::read_full_image(path, loader.provider)?;
-            validate_bios_patch_region(&bios)?;
-            load_vm_image_from_memory(&bios, load_gpa, loader.vm.clone())?;
-            load_multiboot_info(loader, &bios, load_gpa)
-        } else {
-            crate::boot::images::fs::load_vm_image(
-                path,
-                load_gpa,
-                loader.vm.clone(),
-                loader.provider,
-            )
-        }
+        (address, loader.provider.read_file(path)?)
     } else if should_load_default_boot_image(loader) {
-        let load_gpa = builtin_bios_load_gpa(loader.bios_load_gpa)?;
-        load_vm_image_from_memory(multiboot::DEFAULT_BIOS_IMAGE, load_gpa, loader.vm.clone())?;
-        load_multiboot_info(loader, multiboot::DEFAULT_BIOS_IMAGE, load_gpa)
-    } else {
-        Ok(())
-    }
-}
-
-fn load_uefi_from_configured_path(loader: &ImageLoaderCore<'_>) -> AxVmResult {
-    let path = loader
-        .config
-        .kernel
-        .boot_firmware_path()
-        .ok_or_else(|| ax_err_type!(NotFound, "UEFI firmware image path is missed"))?;
-    let load_gpa = loader
-        .bios_load_gpa
-        .ok_or_else(|| ax_err_type!(NotFound, "UEFI firmware load addr is missed"))?;
-    #[cfg(any(feature = "fs", feature = "host-fs"))]
-    {
-        crate::boot::images::fs::load_vm_image(path, load_gpa, loader.vm.clone(), loader.provider)
-    }
-    #[cfg(not(any(feature = "fs", feature = "host-fs")))]
-    {
-        let _ = (path, load_gpa);
-        ax_err!(
-            Unsupported,
-            "UEFI firmware path requires the fs feature when no firmware image buffer is available"
+        (
+            builtin_bios_load_gpa(loader.bios_load_gpa)?,
+            multiboot::DEFAULT_BIOS_IMAGE.to_vec(),
         )
+    } else {
+        return Ok(std::vec::Vec::new());
+    };
+    let mut firmware = BootImage {
+        name: "boot firmware",
+        address,
+        bytes,
+    };
+    if should_patch_multiboot_info(&loader.config) {
+        let [info, mmap] = prepare_multiboot_info(loader, &mut firmware.bytes)?;
+        Ok(std::vec![firmware, info, mmap])
+    } else {
+        Ok(std::vec![firmware])
     }
 }
 
@@ -281,14 +149,13 @@ fn adjust_linux_dma_identity_layout(loader: &mut ImageLoaderCore<'_>) {
     if let Some(ramdisk_load_addr) = loader.config.kernel.ramdisk_load_addr {
         loader.ramdisk_load_gpa = Some(GuestPhysAddr::from(memory_base + ramdisk_load_addr));
     }
-    loader.vm.with_config(|config| {
-        config.image_config.kernel_load_gpa = loader.kernel_load_gpa;
-        if let Some(load_gpa) = loader.ramdisk_load_gpa
-            && let Some(ramdisk) = config.image_config.ramdisk.as_mut()
-        {
-            ramdisk.load_gpa = load_gpa;
-        }
-    });
+    let config = loader.vm.config_mut();
+    config.image_config.kernel_load_gpa = loader.kernel_load_gpa;
+    if let Some(load_gpa) = loader.ramdisk_load_gpa
+        && let Some(ramdisk) = config.image_config.ramdisk.as_mut()
+    {
+        ramdisk.load_gpa = load_gpa;
+    }
 }
 
 struct PreparedX86Firmware {
@@ -307,21 +174,6 @@ impl X86FwCfgPayload {
             kernel: FwCfgKernelPayload::empty(),
             initrd: None,
         }
-    }
-}
-
-fn x86_fw_cfg_payload(
-    config: &axvmconfig::GuestConfig,
-    kernel: &[u8],
-    initrd: Option<&[u8]>,
-) -> AxVmResult<X86FwCfgPayload> {
-    if config.kernel.effective_boot_protocol() == VMBootProtocol::Uefi {
-        Ok(X86FwCfgPayload {
-            kernel: x86_fw_cfg_kernel(kernel)?,
-            initrd: initrd.map(Arc::from),
-        })
-    } else {
-        Ok(X86FwCfgPayload::empty())
     }
 }
 
@@ -347,7 +199,6 @@ fn x86_fw_cfg_kernel(image: &[u8]) -> AxVmResult<FwCfgKernelPayload> {
     ))
 }
 
-#[cfg(any(feature = "fs", feature = "host-fs"))]
 fn read_x86_fw_cfg_payload(loader: &ImageLoaderCore<'_>) -> AxVmResult<X86FwCfgPayload> {
     if loader.config.kernel.effective_boot_protocol() != VMBootProtocol::Uefi {
         return Ok(X86FwCfgPayload::empty());
@@ -370,11 +221,17 @@ fn read_x86_fw_cfg_payload(loader: &ImageLoaderCore<'_>) -> AxVmResult<X86FwCfgP
 }
 
 fn prepare_x86_firmware(
-    loader: &ImageLoaderCore<'_>,
+    loader: &mut ImageLoaderCore<'_>,
     payload: X86FwCfgPayload,
 ) -> AxVmResult<PreparedX86Firmware> {
+    let passthrough_intx_routes = x86_passthrough_intx_routes()?;
     let plan = loader.vm.with_planned_device_graph(|graph| {
-        acpi::X86FirmwarePlan::from_graph(graph, loader.config.base.cpu_num).map_err(|error| {
+        acpi::X86FirmwarePlan::from_graph(
+            graph,
+            loader.config.base.cpu_num,
+            &passthrough_intx_routes,
+        )
+        .map_err(|error| {
             AxVmError::invalid_config(format!(
                 "failed to derive x86 firmware resources from the device graph: {error}"
             ))
@@ -409,6 +266,33 @@ fn prepare_x86_firmware(
     Ok(PreparedX86Firmware { plan, direct_acpi })
 }
 
+fn x86_passthrough_intx_routes() -> AxVmResult<std::vec::Vec<acpi::X86PciIntxRoute>> {
+    #[cfg(feature = "host-fs")]
+    {
+        let mut routes = std::vec::Vec::new();
+        let (device, function, pin, guest_gsi) =
+            crate::boot::images::x86_qemu_passthrough_block_intx();
+        if function != 0 || !(1..=4).contains(&pin) {
+            return Err(AxVmError::invalid_config(
+                "x86 passthrough PCI INTx contribution is not a bus-0 function-0 pin",
+            ));
+        }
+        let gsi = u8::try_from(guest_gsi).map_err(|_| {
+            AxVmError::invalid_config("x86 passthrough PCI INTx GSI exceeds firmware encoding")
+        })?;
+        routes.push(acpi::X86PciIntxRoute {
+            device,
+            pin: pin - 1,
+            gsi,
+        });
+        Ok(routes)
+    }
+    #[cfg(not(feature = "host-fs"))]
+    {
+        Ok(std::vec::Vec::new())
+    }
+}
+
 fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> Arc<[FwCfgRamRegion]> {
     let mut regions = loader
         .config
@@ -439,7 +323,7 @@ fn acpi_build_error(error: crate::boot::acpi::AcpiBuildError) -> AxVmError {
 }
 
 fn load_linux_layout(
-    loader: &ImageLoaderCore<'_>,
+    loader: &mut ImageLoaderCore<'_>,
     header: linux::X86LinuxHeader,
     layout: linux::X86LinuxLoadLayout,
     kernel: &[u8],
@@ -452,7 +336,7 @@ fn load_linux_layout(
     load_vm_image_from_memory(
         firmware.direct_acpi.bytes(),
         GuestPhysAddr::from(firmware.direct_acpi.load_gpa() as usize),
-        loader.vm.clone(),
+        &mut *loader.vm,
     )?;
     let boot_params = build_boot_params(loader, header, layout, kernel, firmware)?;
     let boot_stub = linux_boot::build_boot_image(&layout).map_err(|err| {
@@ -464,23 +348,23 @@ fn load_linux_layout(
     load_vm_image_from_memory(
         &boot_params,
         layout.boot_params.start.into(),
-        loader.vm.clone(),
+        &mut *loader.vm,
     )?;
-    load_vm_image_from_memory(&boot_stub, layout.boot_stub.start.into(), loader.vm.clone())?;
+    load_vm_image_from_memory(&boot_stub, layout.boot_stub.start.into(), &mut *loader.vm)?;
     load_vm_image_from_memory(
         &mptable::build(
             firmware.plan.apic_ids(),
             firmware.plan.local_apic_base(),
             firmware.plan.io_apic_base(),
+            firmware.plan.pci_intx_routes(),
         ),
         mptable::MP_TABLE_GPA.into(),
-        loader.vm.clone(),
+        &mut *loader.vm,
     )?;
     let entry = GuestPhysAddr::from(linux_boot::DEFAULT_LINUX_BOOT_LOAD_GPA);
-    loader.vm.with_config(|config| {
-        config.cpu_config.bsp_entry = entry;
-        config.cpu_config.ap_entry = entry;
-    });
+    let config = loader.vm.config_mut();
+    config.cpu_config.bsp_entry = entry;
+    config.cpu_config.ap_entry = entry;
     Ok(())
 }
 
@@ -523,6 +407,11 @@ fn build_boot_params(
         firmware.plan.io_apic_base() as usize,
         0x1000,
     ));
+    let (ecam_base, ecam_size) = firmware.plan.pci_ecam_range();
+    builder.add_reserved_range(linux::X86LinuxRange::new(
+        ecam_base as usize,
+        ecam_size as usize,
+    ));
     builder.add_reserved_range(mptable::reserved_range());
     builder.build().map_err(|err| {
         ax_err_type!(
@@ -532,11 +421,10 @@ fn build_boot_params(
     })
 }
 
-fn load_multiboot_info(
+fn prepare_multiboot_info(
     loader: &ImageLoaderCore<'_>,
-    bios_image: &[u8],
-    bios_load_gpa: GuestPhysAddr,
-) -> AxVmResult {
+    bios_image: &mut [u8],
+) -> AxVmResult<[BootImage; 2]> {
     const INFO_GPA: usize = 0x6000;
     const MMAP_GPA: usize = 0x6040;
     let mem_base = loader.main_memory.gpa.as_usize() as u64;
@@ -557,13 +445,20 @@ fn load_multiboot_info(
     write_u64(&mut mmap, 12, mem_size);
     write_u32(&mut mmap, 20, 1);
     validate_bios_patch_region(bios_image)?;
-    load_vm_image_from_memory(&info, INFO_GPA.into(), loader.vm.clone())?;
-    load_vm_image_from_memory(&mmap, MMAP_GPA.into(), loader.vm.clone())?;
-    load_vm_image_from_memory(
-        &(INFO_GPA as u32).to_le_bytes(),
-        (bios_load_gpa.as_usize() + multiboot::AXVM_BIOS_EBX_IMM_OFFSET).into(),
-        loader.vm.clone(),
-    )
+    let patch = multiboot::AXVM_BIOS_EBX_IMM_OFFSET;
+    bios_image[patch..patch + size_of::<u32>()].copy_from_slice(&(INFO_GPA as u32).to_le_bytes());
+    Ok([
+        BootImage {
+            name: "multiboot information",
+            address: INFO_GPA.into(),
+            bytes: info.to_vec(),
+        },
+        BootImage {
+            name: "multiboot memory map",
+            address: MMAP_GPA.into(),
+            bytes: mmap.to_vec(),
+        },
+    ])
 }
 
 fn should_direct_boot_linux(config: &axvmconfig::GuestConfig) -> bool {
@@ -643,38 +538,16 @@ fn write_u64(buffer: &mut [u8], offset: usize, value: u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::boxed::Box;
-
     use super::*;
 
-    struct MemoryImageProvider {
-        images: &'static [StaticVmImage],
-    }
-
-    impl BootImageProvider for MemoryImageProvider {
-        fn static_vm_images(&self) -> &'static [StaticVmImage] {
-            self.images
-        }
-
-        #[cfg(any(feature = "fs", feature = "host-fs"))]
-        fn read_file(&self, _file_name: &str) -> AxVmResult<Vec<u8>> {
-            ax_err!(NotFound, "the policy test provider has no filesystem")
+    struct FileImageProvider(Vec<u8>);
+    impl BootImageProvider for FileImageProvider {
+        fn read_file(&self, _path: &str) -> AxVmResult<Vec<u8>> {
+            Ok(self.0.clone())
         }
     }
-
-    fn memory_provider_with_kernel(kernel: Vec<u8>) -> MemoryImageProvider {
-        let kernel = Box::leak(kernel.into_boxed_slice());
-        let images = Box::leak(
-            vec![StaticVmImage {
-                id: 0,
-                kernel,
-                bios: None,
-                ramdisk: None,
-                dtb: None,
-            }]
-            .into_boxed_slice(),
-        );
-        MemoryImageProvider { images }
+    fn file_provider_with_kernel(kernel: Vec<u8>) -> FileImageProvider {
+        FileImageProvider(kernel)
     }
 
     fn linux_header_image() -> Vec<u8> {
@@ -739,20 +612,51 @@ mod tests {
 
     #[test]
     fn typed_boot_policy_distinguishes_direct_kernel_images() {
-        let mut config = axvmconfig::GuestConfig::default();
-        config.kernel.image_location = Some("memory".into());
-        let linux_provider = memory_provider_with_kernel(linux_header_image());
+        let config = axvmconfig::GuestConfig::default();
+        let linux_provider = file_provider_with_kernel(linux_header_image());
 
         assert_eq!(
             X86_64Arch::guest_boot_policy(&config, &linux_provider),
             crate::config::GuestBootPolicy::KeepConfigured
         );
-        let other_provider = memory_provider_with_kernel(vec![0u8; linux::HEADER_READ_SIZE]);
+        let other_provider = file_provider_with_kernel(vec![0u8; linux::HEADER_READ_SIZE]);
         assert_eq!(
             X86_64Arch::guest_boot_policy(&config, &other_provider),
             crate::config::GuestBootPolicy::AdjustKernelForBootProtocol {
                 protocol: VMBootProtocol::Direct,
             }
         );
+    }
+
+    #[cfg(feature = "host-fs")]
+    #[test]
+    fn host_fs_passthrough_route_reaches_the_final_firmware_tables() {
+        use crate::vm::prepare::device_plan::ArchitectureVmPlan;
+
+        let config = AxVMConfig::default_for_test(0, "host-fs-firmware-route");
+        let device_plan = super::vm::test_plan_devices(&config).unwrap();
+        let graph = ArchitectureVmPlan::devices(&device_plan).graph();
+        let routes = x86_passthrough_intx_routes().unwrap();
+        let firmware = acpi::X86FirmwarePlan::from_graph(graph, 1, &routes).unwrap();
+        let route = routes[0];
+
+        let dsdt = acpi::build_dsdt(&firmware).unwrap();
+        assert!(
+            dsdt.windows(4)
+                .any(|window| window == route.acpi_address().to_le_bytes())
+        );
+
+        let mp_table = mptable::build(
+            firmware.apic_ids(),
+            firmware.local_apic_base(),
+            firmware.io_apic_base(),
+            firmware.pci_intx_routes(),
+        );
+        assert!(mp_table.windows(8).any(|entry| {
+            entry[0] == 3
+                && entry[4] == 0
+                && entry[5] == route.mp_source_irq()
+                && entry[7] == route.gsi
+        }));
     }
 }

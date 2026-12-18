@@ -11,7 +11,7 @@ sidebar_label: "somehal 运行时 HAL"
 
 `#![no_std]` + `#![cfg_attr(not(test), no_main)]` + `#![feature(used_with_arg)]`。`no_main` 是因为 `somehal` 本身不导出 Rust 入口，而是通过 `someboot::entry` 宏注入。
 
-`platforms/somehal/src/lib.rs` 的模块组织：
+`platforms/somehal/src/lib.rs` 的部分模块和导出如下。
 
 ```rust
 mod boot_console;
@@ -31,36 +31,42 @@ pub use boot_console::{ConsoleDeviceIdError, device_id as console_device_id};
 pub use page_table_generic::{PagingError, PagingResult};
 pub use platform::platform_name;
 pub use setup::KernelOp;
-pub use someboot::{
-    bootargs, console, entry, fdt_addr, fdt_addr_phys, mem, power,
-    rsdp_addr_phys, smp, timer,
-};
+pub use someboot::{bootargs, entry, fdt_addr, fdt_addr_phys, mem, rsdp_addr_phys, smp};
 pub use somehal_macros::somehal_secondary_entry as secondary_entry;
 
 pub fn init(kernel: &'static dyn KernelOp) {
     setup::set_kernel_op(kernel);
 }
-
-pub fn post_paging() {
-    someboot::post_allocator();
-    driver::rdrive_setup();
-}
 ```
 
-默认 secondary entry 是个 spin loop：
+主核入口宏先构造逐核数据、接收早期控制台并安装 `KernelOp`。平台绑定主核后，
+在本地 IRQ 屏蔽时调用 `initialize_boot_resources()` 接收资源池和 initramfs，
+再进行内存接管。主核安装运行时页表后，`post_paging()` 核对
+`current_cpu_idx() == Some(0)` 和 IRQ 屏蔽状态，补齐次核启动记录并初始化
+`rdrive`。[平台初始化接口](https://github.com/rcore-os/tgoskits/blob/dev/platforms/somehal/src/lib.rs) ·
+[动态平台入口](https://github.com/rcore-os/tgoskits/blob/dev/platforms/axplat-dyn/src/boot.rs)
+
+默认次核回调接收 `PerCpuMeta`，使用 C ABI，进入后停驻当前 CPU。
 
 ```rust
 #[unsafe(no_mangle)]
-pub fn __somehal_secondary_default() -> ! { loop { core::hint::spin_loop(); } }
+pub extern "C" fn __somehal_secondary_default(_meta: &smp::PerCpuMeta) {
+    loop {
+        core::hint::spin_loop();
+    }
+}
 ```
 
-真正的 secondary 入口在 `someboot::secondary_entry` 装饰的函数里完成页表切换、`arch::Plat::secondary_init{,_intc,_systick}`，再跳到内核侧 `__somehal_secondary`。
+`someboot::secondary_entry` 声明平台回调。somehal 等待主核放行后绑定逐核区域、
+切换运行时页表并初始化本核中断，再调用内核侧 `__somehal_secondary`。
+两个导出的回调都使用 `unsafe extern "C" fn(&smp::PerCpuMeta)`，回调返回后由 someboot 停驻次核。
 
 ## 公共 re-export 与入口函数
 
 | 来源 | 导出 |
 | --- | --- |
-| `someboot` | `bootargs`、`console`、`entry`、`fdt_addr(_phys)`、`mem`、`power`、`rsdp_addr_phys`、`smp`、`timer` |
+| `someboot` | `bootargs`、`entry`、`fdt_addr(_phys)`、`mem`、`rsdp_addr_phys`、`smp` |
+| `somehal` | `console`、`power`、`timer`、`boot_resources` |
 | `somehal-macros` | `somehal_secondary_entry` → 别名 `secondary_entry` |
 | `page-table-generic` | `PagingError`、`PagingResult` |
 | `setup` | `KernelOp` trait，以及 `MmioOp`/`MmioAddr`/`MmioRaw`/`MapError`（re-export 自 `mmio-api`） |
@@ -77,6 +83,11 @@ pub fn __somehal_secondary_default() -> ! { loop { core::hint::spin_loop(); } }
 pub use mmio_api::{MapError, MmioAddr, MmioOp, MmioRaw};
 
 pub trait KernelOp: MmioOp {
+    fn bind_current_cpu(&self, cpu_index: CpuIndex) -> Result<(), CpuBindError> {
+        let _ = cpu_index;
+        Err(CpuBindError::Unsupported)
+    }
+
     fn current_cpu_idx(&self) -> Option<usize> { None }
 }
 ```
@@ -166,7 +177,7 @@ pub trait PlatOp {
 }
 ```
 
-外层包装 `ActiveIrq`（`irq.rs` 约 L228）持有架构特定的 `Plat::ActiveIrq`，`Drop` 时调用控制器的 complete/EOI。
+外层包装 `ActiveIrq`（`irq.rs`）持有架构特定的 `Plat::ActiveIrq`，`Drop` 时调用控制器的 complete/EOI。
 
 ### 公共 IRQ free functions
 
@@ -187,7 +198,7 @@ pub trait PlatOp {
 2. **ACPI SPCR**：通过 `rdrive::acpi_spcr_console_device_id()`，仅 serial index 0。
 3. **FDT stdout-path**：读 `/chosen/stdout-path` 或 `linux,stdout-path`，并解析 alias。
 
-该模块有 8 个单元测试覆盖各种组合，是 somehal 中测试最完善的子模块。
+该模块的测试用于验证控制台解析与选择规则；质量取决于能否识别选择错误，不以输入组合或用例数量衡量。
 
 ## 架构后端
 
@@ -240,4 +251,4 @@ pub trait PlatOp {
 
 - **新增架构**：创建 `src/arch/<arch>/`，定义 `pub struct Plat;` 并实现 `PlatOp`；按需在 `irq_routing.rs` 添加架构无关 helper；通过 `module_driver!` 注册中断控制器。
 - **新增 IRQ domain**：在 `IrqDomainKind` 加枚举值，给 arch 后端在合适时机调用 `register_irq_domain` / `alloc_irq_domain`；添加 per-kind atomic slot 以走 fast path。
-- **新增 console 解析路径**：在 `boot_console.rs` 的 `device_id()` 中按优先级追加；务必补单元测试。
+- **新增 console 解析路径**：在 `boot_console.rs` 的 `device_id()` 中按优先级追加；按 [test-quality](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md) 优先复用或增强完整解析与选择验证，不为每个控制台名称或参数取值新增用例。

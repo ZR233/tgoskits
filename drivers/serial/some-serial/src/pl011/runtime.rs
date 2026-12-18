@@ -41,9 +41,16 @@ impl Pl011ConfigSnapshot {
 }
 
 impl UartPort for Pl011 {
+    fn read_baudrate(&mut self) -> Result<Option<core::num::NonZeroU32>, ConfigError> {
+        Ok(self.current_baudrate())
+    }
+
     fn startup(&mut self, config: &Config) -> Result<(), ConfigError> {
         let snapshot = Pl011ConfigSnapshot::capture(self.registers());
-        if let Err(error) = self.open().and_then(|()| self.set_config(config)) {
+        // `open` performs its fallible drain before touching any register, so a
+        // timeout must not trigger a snapshot rewrite on a busy, enabled UART.
+        self.open()?;
+        if let Err(error) = self.set_config_after_drain(config) {
             snapshot.restore(self.registers());
             return Err(error);
         }
@@ -52,38 +59,21 @@ impl UartPort for Pl011 {
     }
 
     fn shutdown(&mut self) {
-        self.registers().uartimsc.set(0);
-        self.registers().uartcr.modify(UARTCR::UARTEN::CLEAR);
+        let registers = self.registers();
+        registers.uartimsc.set(0);
+        // Stop receiving immediately. If TX is still busy, let the hardware
+        // finish queued bytes with interrupts masked. The next open waits for
+        // this drain to finish before reconfiguring the UART.
+        let stop = if registers.uartfr.is_set(UARTFR::BUSY) {
+            UARTCR::RXE::CLEAR
+        } else {
+            UARTCR::RXE::CLEAR + UARTCR::UARTEN::CLEAR
+        };
+        registers.uartcr.modify(stop);
     }
 
     fn set_config(&mut self, config: &Config) -> Result<(), ConfigError> {
-        let snapshot = Pl011ConfigSnapshot::capture(self.registers());
-        let result = (|| {
-            self.registers().uartcr.modify(UARTCR::UARTEN::CLEAR);
-            self.wait_until_not_busy()?;
-
-            self.registers().uartlcr_h.modify(UARTLCR_H::FEN::CLEAR);
-            if let Some(baudrate) = config.baudrate {
-                self.set_baudrate_internal(baudrate)?;
-            }
-            if let Some(data_bits) = config.data_bits {
-                self.set_data_bits_internal(data_bits)?;
-            }
-            if let Some(stop_bits) = config.stop_bits {
-                self.set_stop_bits_internal(stop_bits)?;
-            }
-            if let Some(parity) = config.parity {
-                self.set_parity_internal(parity)?;
-            }
-            self.registers().uartlcr_h.modify(UARTLCR_H::FEN::SET);
-            self.registers().uartcr.set(snapshot.cr);
-            Ok(())
-        })();
-
-        if result.is_err() {
-            snapshot.restore(self.registers());
-        }
-        result
+        self.set_config_with_wait_step(config, || {})
     }
 
     fn read_rx(&mut self) -> Option<RxSample> {
@@ -167,6 +157,50 @@ impl UartPort for Pl011 {
     }
 }
 
+impl Pl011 {
+    pub(super) fn set_config_with_wait_step(
+        &mut self,
+        config: &Config,
+        wait_step: impl FnMut(),
+    ) -> Result<(), ConfigError> {
+        // Let the enabled UART advance the original FIFO before changing any
+        // configuration register. A timeout here has no state to roll back.
+        self.wait_until_not_busy_with(wait_step)?;
+        self.set_config_after_drain(config)
+    }
+
+    fn set_config_after_drain(&mut self, config: &Config) -> Result<(), ConfigError> {
+        // From this point the transaction disables the UART and changes FIFO
+        // and line settings, so any configuration error restores the snapshot.
+        let snapshot = Pl011ConfigSnapshot::capture(self.registers());
+        let result = (|| {
+            self.registers().uartcr.modify(UARTCR::UARTEN::CLEAR);
+
+            self.registers().uartlcr_h.modify(UARTLCR_H::FEN::CLEAR);
+            if let Some(baudrate) = config.baudrate {
+                self.set_baudrate_internal(baudrate)?;
+            }
+            if let Some(data_bits) = config.data_bits {
+                self.set_data_bits_internal(data_bits)?;
+            }
+            if let Some(stop_bits) = config.stop_bits {
+                self.set_stop_bits_internal(stop_bits)?;
+            }
+            if let Some(parity) = config.parity {
+                self.set_parity_internal(parity)?;
+            }
+            self.registers().uartlcr_h.modify(UARTLCR_H::FEN::SET);
+            self.registers().uartcr.set(snapshot.cr);
+            Ok(())
+        })();
+
+        if result.is_err() {
+            snapshot.restore(self.registers());
+        }
+        result
+    }
+}
+
 impl SplitUart for Pl011 {
     type Control = Self;
     type Irq = Pl011Irq;
@@ -176,7 +210,7 @@ impl SplitUart for Pl011 {
         UartInfo {
             name: "PL011 UART",
             register_base: self.base.0.as_ptr() as usize,
-            initial_baudrate: self.current_baudrate(),
+            initial_baudrate: 0,
         }
     }
 

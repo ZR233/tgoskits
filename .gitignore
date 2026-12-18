@@ -4,6 +4,14 @@
 # PyBuilder
 /target/
 
+# Local ArceOS VM test artifacts
+/apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/target/
+/apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/install/
+
+# Build artifacts left at the previous ArceOS VM test location
+/apps/axvisor/arceos-vm-test/target/
+/apps/axvisor/arceos-vm-test/install/
+
 # Jupyter Notebook
 /.ipynb_checkpoints
 
@@ -77,3 +85,8 @@ loongarch64-axvisor-guest-tests.md
 /logs/offline-monitor/
 /images/linux-qemu/
 offline-monitor-analysis*.html
+
+/.tgos/studio/
+
+/.tgos/runs/
+/.tgos/experiments/

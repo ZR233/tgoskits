@@ -3,6 +3,16 @@ use starry_vm::VmError;
 /// Errors produced by signal-management operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SignalError {
+    /// Preparing thread signal state exhausted memory.
+    #[error("signal allocation failed")]
+    NoMemory,
+    /// The frame was readable, but its register image was invalid.
+    #[cfg(target_arch = "aarch64")]
+    #[error("invalid signal frame")]
+    InvalidFrame {
+        /// The user-supplied SP for fault reporting, not a validated return SP.
+        saved_sp: usize,
+    },
     /// A signal operation could not access the caller's userspace memory.
     #[error("signal user-memory access failed: {0}")]
     UserMemory(

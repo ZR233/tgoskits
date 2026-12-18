@@ -1,6 +1,6 @@
 [package]
 name = "ax-posix-api"
-version = "0.6.2"
+version = "0.6.8"
 repository = "https://github.com/rcore-os/tgoskits"
 edition.workspace = true
 authors = [
@@ -17,6 +17,14 @@ license.workspace = true
 
 [features]
 default = []
+
+host-test = [
+    "ax-api/host-test",
+    "ax-hal/host-test",
+    "ax-log/host-test",
+    "ax-runtime/host-test",
+    "ax-task/host-test",
+]
 
 smp = ["ax-runtime/smp"]
 alloc = ["dep:ax-alloc"]
@@ -45,7 +53,7 @@ ax-task.workspace = true
 ax-io.workspace = true
 ax-lazyinit.workspace = true
 axpoll.workspace = true
-flatten_objects = "0.2"
+flatten_objects.workspace = true
 scope-local = { workspace = true, optional = true }
 syscalls.workspace = true
 thiserror.workspace = true

@@ -47,6 +47,8 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 | --- | --- | --- |
 | `ci.yml / plan_ci` | 去重、清理旧 run、配置校验和规划 | 主 CI 矩阵之前执行；跨仓 PR 不分配 |
 | `starry-apps.yml / plan` | 定时或手动应用矩阵规划 | 应用矩阵之前执行 |
+| `axvisor-nightly.yml / plan` | AxVisor 非性能 nightly 矩阵规划 | nightly 矩阵之前执行 |
+| `benchmarks.yml / plan` | 统一性能清单的 AxVisor、Starry QEMU 和 Starry 板卡矩阵规划 | 性能矩阵之前执行 |
 | `container-publish.yml / publish` | 构建并发布测试容器 | 独立工作流，不是主 CI 的前置 job |
 | `docs.yml / build` | 构建文档并上传 Pages artifact | 文档工作流的构建阶段 |
 | `docs.yml / deploy` | 部署 Pages artifact | 等待文档构建成功 |
@@ -61,27 +63,32 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 
 ### 2.1 分配总览
 
-主 CI 与 Starry Apps 分开载入清单。PR 过滤、事件开关、owner 条件和精确 suite 展开都会改变真正运行的行，不能把静态计数当成每次 CI 的资源需求。
+主 CI、Starry Apps、AxVisor Nightly 与 Benchmarks 分开载入清单。PR 过滤、事件开关、owner 条件和精确 suite 展开都会改变真正运行的行，不能把静态计数当成每次 CI 的资源需求。
 
-| Profile | 主 CI 声明数 | Starry Apps 声明数 | 任务范围 |
-| --- | --- | --- | --- |
-| `qcs` | 10 | 0 | Formatting/publish 预检，Workspace Clippy/std，ArceOS 四架构套件，AxVisor AArch64/RISC-V 场景 |
-| `ubuntu-base` | 6 | 5 | sync-lint、qperf、Starry 四架构套件；定时完整 Clippy 和四架构应用 smoke |
-| `ubuntu-host` | 0 | 1 | Starry NixOS x86_64 Stage-2 |
-| `ubuntu-axvisor-lvz` | 1 | 0 | AxVisor LoongArch QEMU 套件 |
-| `kvm-intel` | 3 | 0 | VMX、ACPI/MP/OVMF 和 AxLoader UEFI HTTP 启动 |
-| `kvm-amd` | 2 | 0 | SVM、ACPI/OVMF 和 PCI 枚举 |
-| `board` | 11 | 0 | Starry 原生板卡测试和 AxVisor 板卡 guest 场景 |
+| Profile | 主 CI | Starry Apps | AxVisor Nightly | Benchmarks | 任务范围 |
+| --- | --- | --- | --- | --- | --- |
+| `qcs` | 12 | 0 | 1 | 6 | Formatting/publish 预检，Workspace Clippy/std，ArceOS 四架构套件，AxVisor AArch64/RISC-V 场景，Starry QEMU 性能 |
+| `ubuntu-base` | 6 | 5 | 0 | 0 | sync-lint、ArceOS AArch64 应用套件、Starry 四架构套件；应用 smoke/完整 Clippy |
+| `ubuntu-host` | 0 | 1 | 0 | 0 | Starry NixOS x86_64 Stage-2 |
+| `ubuntu-axvisor-lvz` | 2 | 0 | 0 | 0 | ArceOS/AxVisor LoongArch QEMU 套件 |
+| `kvm-intel` | 3 | 0 | 0 | 0 | VMX、ACPI/MP/OVMF、Web UI 和 AxLoader UEFI HTTP 启动 |
+| `kvm-amd` | 1 | 0 | 0 | 0 | SVM smoke、direct/OVMF ACPI、PCI 枚举和 PCI block RW/RO |
+| `board` | 9 | 0 | 3 | 8 | 主 CI、AxVisor nightly 和性能清单中的板卡场景 |
 
 修改清单时应同步更新这张表。`qcs` 在普通外部 fork 上回退为托管环境，表中仍按声明的 profile 分类；它不表示外部 fork 可以使用组织的 QCS 机器。
 
 ### 2.2 QCS 和托管任务
 
-`qcs` 承担较通用的构建与运行工作，但不是“所有测试的默认机器”。`arceos.toml`、`workspace.toml` 和 `axvisor.toml` 使用它作为文件默认值，单项仍可以覆盖；全局默认其实是 `ubuntu-base`。
+`qcs` 承担较通用的构建与运行工作，但不是“所有测试的默认机器”。`arceos.toml`、`workspace.toml`、`axvisor.toml` 和 `benchmarks.toml` 使用它作为文件默认值，单项仍可以覆盖；全局默认其实是 `ubuntu-base`。
 
-ArceOS 的四个架构聚合检查使用 QCS。AxVisor 的两个 AArch64 检查分别覆盖 smoke/virtio-blk/axtest/timer stress 和 panic/HTTP 控制面/浏览器控制台/IVC，另一个 RISC-V 检查覆盖 smoke、IPI 与 panic 模式。`static.toml` 只有 formatting/publish 使用 QCS，sync-lint 走托管 base 环境。
+ArceOS 的四个架构聚合检查使用 QCS。AxVisor 的 AArch64 检查覆盖常规启动、客户机设备与 axtest，HTTP 检查连同 `ivshmem-mesh` 和 `ivshmem-mix` 运行，另一个 RISC-V 检查覆盖 smoke、IPI 与 panic 模式。`static.toml` 中 formatting/publish 预检与 Axvisor 控制面分层检查使用 QCS，sync-lint 走托管 base 环境。
 
-Starry 的四个架构 QEMU 套件使用托管 base 环境，并在各自行中追加内核测试；不能因为它们运行内核就推断必须申请自托管 runner。`workspace.toml` 中的 qperf 同样显式选择 `ubuntu-base`。
+Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU 套件后追加
+`starry-kernel` 的 `ktest`。AArch64 的 ktest 显式使用普通 QEMU build TOML，因此带有
+RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
+必须申请自托管 runner。
+
+Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境；Starry 板卡性能 check 继续使用 `board` profile。
 
 ### 2.3 KVM 任务
 
@@ -89,11 +96,9 @@ Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场�
 
 | Profile | Check ID | 主要内容 |
 | --- | --- | --- |
-| `kvm-intel` | `test-axvisor-self-hosted-x86-64-vmx-smoke-pci-enumeration` | VMX smoke、通用 PCI 枚举 |
+| `kvm-intel` | `test-axvisor-self-hosted-x86-64-vmx` | VMX smoke、direct/MP/OVMF ACPI、通用 PCI 枚举、PCI block RW/RO、Web UI；八用例按两种 Cargo 身份分别构建 |
 | `kvm-intel` | `test-axloader-http-smoke` | AxLoader 的 x86_64 UEFI HTTP 启动 |
-| `kvm-intel` | `test-axvisor-x86-64-acpi-direct-and-ovmf-boot-vmx` | direct ACPI、MP fallback、OVMF ACPI |
-| `kvm-amd` | `test-axvisor-self-hosted-x86-64-svm-smoke-acpi` | SVM smoke、direct ACPI、OVMF ACPI |
-| `kvm-amd` | `test-axvisor-x86-64-pci-enumeration-svm` | SVM 通用 PCI 枚举 |
+| `kvm-amd` | `test-axvisor-self-hosted-x86-64-svm` | SVM smoke、direct ACPI、OVMF ACPI、PCI 枚举、PCI block RW/RO；一次构建运行六用例 |
 
 `require_kvm` 只让执行器检查 `/dev/kvm` 可读写，并未完整验证 CPU 虚拟化特性、嵌套虚拟化、固件镜像或 guest 能力。预检通过后仍可能在特定启动场景失败，应以相应 case 的日志定位。
 
@@ -103,8 +108,8 @@ Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场�
 
 | 目标板卡或场景 | Starry 清单 | AxVisor 清单 |
 | --- | --- | --- |
-| OrangePi 5 Plus | 原生套件 | Linux guest、StarryOS guest、AXIVC Zephyr-Starry benchmark |
-| OrangePi 5 Plus robot | 原生套件 | StarryOS guest 和 Linux guest，分别独立声明 |
+| OrangePi 5 Plus | 原生套件、原生 UVC/NPU + FT232 回环 | Linux guest、StarryOS guest 及其 UVC/NPU + FT232 回环、Zephyr 与 StarryOS 的 ivshmem 板卡基准 |
+| OrangePi 5 Plus robot UART6 | 原生 StarryOS 真实机器人控制（nightly） | StarryOS 单客户机及 Linux/StarryOS + Zephyr 双客户机（普通 CI），Linux 单客户机（nightly） |
 | AKA-00 SG2002 | 原生套件，启用 Wi-Fi 凭据 | 未声明对应行 |
 | VisionFive 2 | 原生套件 | 未声明对应行 |
 | JL LSGD2K10 | 原生套件 | 未声明对应行 |
@@ -113,6 +118,37 @@ Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场�
 | ASUS NUC15CRH | 未声明对应行 | Linux guest |
 
 这张表描述已注册的测试目标，不证明板卡当前在线或可用。维护时要分别检查 runner 是否空闲、板卡服务是否可达、对应板卡是否可取得会话，以及测试资产是否齐备；增加 Linux runner 数量不会自动增加物理板卡容量。
+
+三条 virtual 检查使用普通 `OrangePi-5-Plus` 板卡类型，无需 `--board-type` 覆盖，固定
+目录 `/home/orangepi/robot-ci/aka-rk3588-virtual`，入口
+`./run_vision_usb_ci_once.sh 28.0`。部署前需确认候选板带 UVC 摄像头和 `0403:6001` FT232 回环
+接线；这些检查只驱动 UVC、RKNN 推理和 FT232 收发，不驱动车轮或机械臂。AxVisor + Linux
+的 guest VM 使用 AxVisor 宿主上的 `/guest/linux/orangepi-5-plus-6.1.99` 和共享 eMMC
+根 `/dev/mmcblk0p2`。
+
+FT232 传输通道由 board TOML 固定：原生 Starry 与 AxVisor + Starry 显式设置
+`FTDI_TRANSPORT=usb`，AxVisor + Linux guest 显式设置 `FTDI_TRANSPORT=tty`。三条检查
+都只消费人工同版部署到固定目录的包，CI 不自动打包或部署。
+
+五个真机用例使用已注册的 `OrangePi-5-Plus-Robot-UART6` 板型，普通 CI 和 nightly 共用
+`orangepi-5-plus-robot-uart6` 资源组。普通 CI 单独调度 AxVisor + StarryOS 单客户机，
+两个双客户机用例按同一入口依次运行。AxVisor + Linux 单客户机和原生 StarryOS 由
+AxVisor Nightly 调度。
+
+单客户机在 `/home/orangepi/robot-ci/0.3.0/single` 执行
+`./run_single_pick_ci.sh --pick-park 28.0`，由当前系统直接访问 UART6（`/dev/ttyS6`）。
+AxVisor 启动的 Linux 和 StarryOS 单客户机分别使用
+`/guest/rootfs-aarch64-orangepi-jammy-0.img` 和 `/guest/rootfs-aarch64-orangepi-jammy-1.img`，
+两份现有镜像中都要在上述版本目录安装单客户机包与启动器。Linux 内核使用板端
+`/guest/linux/orangepi-5-plus-6.1.99-robot-virtio`，StarryOS 客户机内核由当前代码构建。
+
+双客户机分别在 `/home/orangepi/robot-ci/0.2.0/dual/linux` 和
+`/home/orangepi/robot-ci/0.2.0/dual/starry` 执行
+`./run_dual_pick_ci_once.sh --pick-park --min-fps 28`，由 Zephyr 独占 UART6，
+通过 IVSHMEM 接收感知数据和配置。Linux 客户机使用 `sudo -n` 直接运行感知脚本，
+免密授权只匹配上述脚本和参数。配套的 Zephyr 程序和设备树放在
+`/guest/robot-ci/0.2.0/zephyr`。部署清单和验收条件见源码目录
+`test-suit/axvisor/board/orangepi-5-plus/robot/README.md`。
 
 ## 3. 宿主要求与容量
 
@@ -124,11 +160,8 @@ profile 只描述调度条件，实际任务还依赖工具链、模拟器、存
 
 | 环境或开关 | 执行器明确检查 | 仍需按任务核实 |
 | --- | --- | --- |
-| 自托管 | `rustc`、`cargo` 存在并输出版本 | 固定工具链、目标、系统 QEMU、链接器、磁盘与网络 |
 | `require_kvm=true` | `/dev/kvm` 可读写 | VMX/SVM、嵌套能力及具体 guest 启动条件 |
-| `container_preflight=qemu-user` | Git、工作目录及四架构用户态 QEMU | 系统模拟器和任务自身的其他依赖 |
-| `container_preflight=full` | 上述检查，加四架构 musl 编译器 | 任务需要的固件、rootfs、特殊模拟器和资产 |
-| `container_preflight=none` | 不执行容器预检步骤 | 由该任务的命令负责准备或校验 |
+| 容器镜像行（`container_image != ''`） | `TGOSKITS_PREBUILT_CONTAINER=1` 及持久化工作区 `safe.directory`（静态工具由 `container/check-env.sh` 在构建镜像时校验） | 任务需要的固件、rootfs、特殊模拟器和资产 |
 
 自托管行禁止非空 `cache_key`。不能为了套用托管缓存策略而开启 `rust-cache`，也不能把容器或缺少 fork secrets 当作保护宿主机器的充分隔离措施。缓存、artifact 和凭据传递详见[矩阵执行](execution.md)。
 

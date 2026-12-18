@@ -188,6 +188,11 @@ impl<H: SdMmcIrqHost> SdMmcCard<H> {
             | SdMmcInitState::PollAcmd41Cmd55
             | SdMmcInitState::PollAcmd41
             | SdMmcInitState::SubmitAcmd41Retry
+            | SdMmcInitState::BeginMmcFallback
+            | SdMmcInitState::PollMmcFallbackReset
+            | SdMmcInitState::PollMmcFallbackClock
+            | SdMmcInitState::MmcFallbackCmd0
+            | SdMmcInitState::PollMmcFallbackCmd0
             | SdMmcInitState::PollMmcInitial
             | SdMmcInitState::PollMmcReady
             | SdMmcInitState::SubmitMmcReadyRetry
@@ -201,6 +206,7 @@ impl<H: SdMmcIrqHost> SdMmcCard<H> {
             | SdMmcInitState::FinishCardSetup
             | SdMmcInitState::PollSdDefaultClock => self.advance_identification(request, cause),
             SdMmcInitState::PollMmcExtCsd
+            | SdMmcInitState::PollMmcEraseGroupDefinition
             | SdMmcInitState::PollMmcBusWidth
             | SdMmcInitState::PollMmcHostBusWidth
             | SdMmcInitState::PrepareMmcSpeed

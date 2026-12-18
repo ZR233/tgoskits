@@ -1,11 +1,12 @@
 #[track_caller]
-pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) {
-    ax_runtime::task::thread::current::sleep_until(
-        u64::try_from(deadline.as_nanos())
-            .ok()
-            .and_then(ax_runtime::task::time::MonotonicDeadline::from_nanos)
-            .expect("absolute sleep deadline exceeds the kernel monotonic time domain"),
-    );
+pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) -> crate::ApiResult<bool> {
+    let deadline = u64::try_from(deadline.as_nanos())
+        .ok()
+        .and_then(ax_runtime::task::time::MonotonicDeadline::from_nanos)
+        .ok_or(crate::ApiError::InvalidInput)?;
+    Ok(ax_runtime::task::thread::current::try_sleep_until(
+        deadline,
+    )?)
 }
 
 #[track_caller]
@@ -40,7 +41,7 @@ cfg_task! {
     /// A mask to specify the CPU affinity.
     pub type AxCpuMask = ax_cpumask::CpuMask<{ ax_runtime::CPU_CAPACITY }>;
 
-    pub use {ax_runtime::task::sync::RawMutex as AxRawMutex};
+    pub use {ax_runtime::task::sync::MutexBackend};
 
     /// A handle to a wait queue.
     ///
@@ -71,7 +72,7 @@ cfg_task! {
     where
         F: FnOnce() + Send + 'static,
     {
-        let inner = ax_runtime::thread::spawn_raw(f, name, stack_size)
+        let inner = ax_runtime::thread::builder(name).stack_size(stack_size).spawn(f)
             .unwrap_or_else(|error| panic!("failed to spawn task: {error}"));
         AxTaskHandle {
             id: inner.id().as_u64(),
@@ -81,7 +82,7 @@ cfg_task! {
 
     #[track_caller]
     pub fn ax_wait_for_exit(task: AxTaskHandle) -> i32 {
-        ax_runtime::thread::join_thread(task.inner)
+        (task.inner).join()
             .unwrap_or_else(|error| panic!("failed to join task: {error}"))
     }
 

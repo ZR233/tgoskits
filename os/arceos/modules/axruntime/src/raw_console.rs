@@ -1,7 +1,10 @@
 //! IRQ-backed task input for a HAL-owned console without a runtime UART.
 
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::{sync::Arc, task::Wake};
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    task::Waker,
+};
 
 use ax_lazyinit::OnceLock;
 use axpoll::IoEvents;
@@ -16,7 +19,7 @@ use crate::{
     },
     task::{
         sched::{CpuId, CpuSet},
-        sync::{SpinLock, WaitQueue},
+        sync::{RawSpinLock, WaitQueue},
     },
 };
 
@@ -25,7 +28,7 @@ const RAW_RX_CAPACITY: usize = 4_096;
 static RAW_INPUT: OnceLock<RuntimeResult<Arc<RawInputRuntime>>> = OnceLock::new();
 
 struct RawInputRuntime {
-    available: SpinLock<Option<SpscConsumer<RxItem>>>,
+    available: RawSpinLock<Option<SpscConsumer<RxItem>>>,
     overflow: AtomicBool,
     progress: WaitQueue,
     poll_source: Arc<PollSet>,
@@ -33,9 +36,21 @@ struct RawInputRuntime {
     irq_handle: OnceLock<ax_hal::irq::IrqHandle>,
 }
 
+struct InputWake(Arc<RawInputRuntime>);
+
+impl Wake for InputWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.progress.notify_all();
+    }
+}
+
 /// Unique task-side consumer for the HAL console's IRQ-backed RX queue.
 pub(crate) struct RawConsoleInput {
-    consumer: SpinLock<Option<SpscConsumer<RxItem>>>,
+    consumer: RawSpinLock<Option<SpscConsumer<RxItem>>>,
     runtime: Arc<RawInputRuntime>,
 }
 
@@ -47,7 +62,7 @@ pub(crate) fn take_input() -> RuntimeResult<RawConsoleInput> {
         .take()
         .ok_or(RuntimeError::SerialConsoleBusy)?;
     Ok(RawConsoleInput {
-        consumer: SpinLock::new(Some(consumer)),
+        consumer: RawSpinLock::new(Some(consumer)),
         runtime,
     })
 }
@@ -74,7 +89,7 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
     ax_hal::console::set_input_irq_enabled(false);
     let (mut producer, consumer) = crate::serial::spsc::channel(RAW_RX_CAPACITY);
     let runtime = Arc::new(RawInputRuntime {
-        available: SpinLock::new(Some(consumer)),
+        available: RawSpinLock::new(Some(consumer)),
         overflow: AtomicBool::new(false),
         progress: WaitQueue::new(),
         poll_source: Arc::new(PollSet::new()),
@@ -84,6 +99,7 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
     let irq_runtime = runtime.clone();
     let request =
         ax_hal::irq::IrqRequest::new(move |_| handle_raw_input_irq(&mut producer, &irq_runtime))
+            .hard_handler()
             .share_mode(ax_hal::irq::ShareMode::Shared)
             .affinity(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(
                 owner_cpu,
@@ -108,12 +124,11 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
         return Err(error.into());
     }
     let worker_runtime = runtime.clone();
-    if let Err(error) = crate::thread::spawn_raw_with_affinity(
-        move || run_raw_input_worker(worker_runtime),
-        alloc::format!("raw-console-{owner_cpu}-rx"),
-        crate::thread::default_task_stack_size(),
-        affinity,
-    ) {
+    if let Err(error) = crate::thread::builder(alloc::format!("raw-console-{owner_cpu}-rx"))
+        .stack_size(crate::thread::default_task_stack_size())
+        .affinity(affinity)
+        .spawn(move || run_raw_input_worker(worker_runtime))
+    {
         ax_hal::console::set_input_irq_enabled(false);
         if let Err(disable_error) = ax_hal::irq::disable_irq(handle) {
             warn!(
@@ -208,6 +223,16 @@ fn publish_rx_item(
 }
 
 impl RawConsoleInput {
+    pub(crate) fn event_waker(&self) -> Waker {
+        Waker::from(Arc::new(InputWake(self.runtime.clone())))
+    }
+
+    pub(crate) fn wait_readable_until(&self, ready: impl Fn() -> bool) {
+        self.runtime
+            .progress
+            .wait_until(|| ready() || self.has_pending());
+    }
+
     pub(crate) fn try_read(&self, out: &mut [RxItem]) -> usize {
         if out.is_empty() {
             return 0;
@@ -290,7 +315,7 @@ mod tests {
     fn raw_irq_queue_preserves_bytes_and_reports_overflow() {
         let (mut producer, consumer) = crate::serial::spsc::channel(1);
         let runtime = Arc::new(RawInputRuntime {
-            available: SpinLock::new(None),
+            available: RawSpinLock::new(None),
             overflow: AtomicBool::new(false),
             progress: WaitQueue::new(),
             poll_source: Arc::new(PollSet::new()),
@@ -298,7 +323,7 @@ mod tests {
             irq_handle: OnceLock::new(),
         });
         let input = RawConsoleInput {
-            consumer: SpinLock::new(Some(consumer)),
+            consumer: RawSpinLock::new(Some(consumer)),
             runtime: runtime.clone(),
         };
         let retained = RxItem::Byte {
@@ -324,7 +349,7 @@ mod tests {
         let source_bytes = RAW_RX_CAPACITY + 64;
         let (mut producer, _consumer) = crate::serial::spsc::channel(source_bytes);
         let runtime = RawInputRuntime {
-            available: SpinLock::new(None),
+            available: RawSpinLock::new(None),
             overflow: AtomicBool::new(false),
             progress: WaitQueue::new(),
             poll_source: Arc::new(PollSet::new()),

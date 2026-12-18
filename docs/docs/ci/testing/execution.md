@@ -7,39 +7,59 @@ sidebar_label: "矩阵执行"
 
 `ci_plan.py` 输出的是执行计划，不是测试结果。实际覆盖需要顺着 `ci.yml` 的分组依赖、`reusable-check-matrix.yml` 的步骤日志和 `cargo xtask` 的用例汇总逐层确认。
 
+计划和结果的公共 shell/Python 逻辑由 `.github/actions/ci-plan`、`.github/actions/ci-result` 及 `scripts/test/ci_result.py` 复用。调用者仍保留各自的 `needs`、secrets、资源队列和矩阵失败策略，因此复用不会合并不同能力边界。
+
 ## 1. 分组门禁
 
 `_build_main_plan()` 生成静态检查，`_build_test_group_outputs()` 按 Workspace、ArceOS、Starry、AxVisor 分组生成 `*_matrix` 和 `*_required`。某组未被选择时，caller 不调用空矩阵。
 
 ### 1.1 Preflight
 
-普通运行的 `static.toml` 包含两类前置检查。它们可以作为同一矩阵中的不同 job 调度，不能假定两者按表格顺序执行。
+普通运行的 `static.toml` 包含多类前置检查。它们可以作为同一矩阵中的不同 job 调度，不能假定它们按表格顺序执行。
 
 | 检查 | 当前命令 | 作用 |
 | --- | --- | --- |
 | Formatting + publish dry-run | `cargo fmt --all -- --check`，随后 `cargo publish --workspace --dry-run --no-verify` | 验证格式和打包预检，不实际发布软件包 |
+| Axvisor control plane layering | `python3 scripts/test/check_axvisor_control_layers.py` | 验证 Axvisor 控制面分层，拒绝反向依赖与散落的请求路径 |
 | Synchronization lint | `cargo xtask sync-lint --since "$SINCE_REF"` | 验证共享实现同步约束，并构建后续可复用的任务工具 |
 
 `static_checks` 必须满足规划成功、`should_run=true` 且 `static_required=true`。exclusive 套件模式有意不执行此阶段，不能把这种 skipped 当成格式已经通过。
 
 ### 1.2 测试分组
 
-四个下游 caller 都要求 `plan_ci` 成功、自己的 `*_required=true`，并接受 Preflight 成功或 skipped。它们使用 `always()` 检查依赖结果，使有意跳过 Preflight 的精确套件仍能运行，但不会放行失败的 Preflight。
+四个下游 caller 都要求 `plan_ci` 成功、自己的 `*_required=true`，并接受 Preflight 成功或 skipped。`.github/workflows/ci.yml` 中的 `workspace_checks`、`arceos_checks`、`starry_checks` 和 `axvisor_checks` 使用 `!cancelled()` 作为条件前缀：工作流未取消时，有意跳过 Preflight 的精确套件仍能运行，失败的 Preflight 不会放行；工作流取消后，不再调用这些分组的矩阵执行器。
 
 | 分组 | 代表性执行链路 |
 | --- | --- |
-| Workspace | 增量 Clippy；std 白名单测试；qperf 的构建、ABI 和采样检查 |
+| Workspace | 增量 Clippy；std 白名单测试；同一行追加 Linux perf 下载契约、task-switch 换算和 qperf 描述符/入口回归 |
 | ArceOS | 各架构 `arceos test qemu`；部分行先验证启动、SMP 或追加 task-ipi 场景 |
-| Starry | `starry test qemu` 后追加 `ktest qemu -p starry-kernel`；独立板卡行运行 `starry test board` |
+| Starry | 四个架构行都在 `starry test qemu` 后追加 `ktest qemu -p starry-kernel`；AArch64 的 ktest 显式复用含 RGA 与 kernel-TLS 的普通 QEMU build 配置；独立板卡行运行 `starry test board` |
 | AxVisor | 按清单运行 QEMU、Intel VMX、AMD SVM 和具体板卡场景；一行可包含多个启动变体 |
 
 完整命令以 `.github/ci/checks/*.toml` 的 `command` 为准。ArceOS、Starry 和 AxVisor 的集成测试不能用一次宿主 `cargo test` 替代，Workspace 的 std 测试也不证明内核启动或硬件行为。
+
+AArch64 的普通 Starry QEMU wrapper 复用包含 `rga` 和 `ax-runtime/tls` 的 kernel build
+identity。该行随后使用同一份 `test-suit/starryos/qemu/standard/build-aarch64-unknown-none-softfloat.toml`
+运行独立的 `starry-kernel` `axtest_kernel`，因此保留约 228 个内核 axtest 注册项的失败
+信号，同时不会重新引入默认无 RGA 的 kernel 构建。普通 QEMU 的 native C/LTP 结果与
+内核 axtest 各自承担不同运行时断言。
 
 ### 1.3 并行与失败范围
 
 主 CI 为各组启用 `fail_fast`，执行器默认 `max_parallel=256`。一个矩阵行失败可能取消该组剩余行，但不会通过这一设置取消其他 caller 的矩阵；等待标签匹配的行也不意味着存在 256 台机器。
 
 已取消的兄弟行没有完成验证，不能和 success 一起计为通过。工作流级队列及取消旧 run 的机制见[事件与调度](events.md)，它们与这里的组内 fail-fast 是不同层次。
+
+AxVisor 功能夜测关闭矩阵 fail-fast，GICv2、GICv3 压力测试以及原生 StarryOS、
+AxVisor+StarryOS、AxVisor+Linux 真机器人场景各使用独立矩阵行。每行有自己的
+超时、日志和结果；一个场景失败或超时不会取消其他场景。板卡服务按租约分配实体板，
+资源不足时等待可用资源，不代表必须并行操作同一块板。最终 Nightly Result 仍要求
+全部检查成功，失败不会被转为通过。
+
+矩阵 fail-fast 只控制不同 job。单行命令仍由 `bash -e -o pipefail` 执行，因此独立
+夜测场景应拆成不同 check；同一场景中的构建、准备和运行保持失败即停，避免使用
+失败后的产物继续执行。取消整个 workflow、共享前置阶段失败或缺少可用资源仍可能
+使场景无法执行，需要按实际原因报告。
 
 ## 2. 单行执行
 
@@ -59,21 +79,21 @@ flowchart TD
     command -->|失败| failure[打印实际命令并返回原退出码]
 ```
 
-自托管预检确认 `rustc`、`cargo` 可用；KVM 行还检查 `/dev/kvm` 的读写权限。容器预检按 `container_preflight` 检查 Git、用户态 QEMU 和交叉编译器；它不等于已经执行了内核 QEMU 测试。
+KVM 行检查 `/dev/kvm` 的读写权限；容器行确认 `TGOSKITS_PREBUILT_CONTAINER=1` 并持久化 `safe.directory`（镜像内静态工具链在镜像构建阶段由 `container/check-env.sh` 统一校验）。
 
-`fetch_depth` 来自矩阵。配置中的 `full` 会由 planner 转为托管环境的完整历史或自托管环境的浅历史策略，不能仅从单词 `full` 推断 checkout 实际参数。需要增量历史的检查应结合其实际深度和基线日志确认。
+`fetch_depth` 来自矩阵。配置中的 `full` 在 GitHub 托管环境使用完整历史，在自托管环境使用两层历史。Std 和 Clippy 使用 `incremental`，由 planner 按主工作流的 `CI_INCREMENTAL_FETCH_DEPTH` 展开为 50 层。
 
 ### 2.2 命令与凭据
 
 `Run command` 将 `matrix.command` 写入 runner 临时目录的脚本，用 `bash -e -o pipefail` 执行。脚本失败后打印展开后的命令并返回相同退出码，不把错误转换成绿色步骤。
 
-`SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。`CLAW_API_KEY` 由调用者按工作流配置传入。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
+`SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
 
 ### 2.3 artifact 与缓存
 
 `run-sync-lint` 成功后，把 `target/debug/tg-xtask` 打包成 `tg-xtask-bin` artifact。声明 `download_xtask_bin_artifact` 的后续行下载、解包并检查可执行文件；这与 `Swatinem/rust-cache` 的依赖缓存不是同一个机制。
 
-当消费者命令是单行 `cargo xtask ...` 时，执行器可以改写为 `target/debug/tg-xtask ...`。多行命令不会自动逐行改写，因此 Starry 等清单会显式写出二进制路径。新增消费者时要同时核对 producer、job 依赖和命令形态。
+当消费者命令是单行 `cargo xtask ...` 时，执行器可以改写为 `target/debug/tg-xtask ...`。Std 和 Clippy 的共享脚本通过 `USE_XTASK_BIN` 使用已下载的二进制。多行命令由消费者显式调用 artifact 中的二进制，例如 Starry 清单中的部分检查。
 
 exclusive 套件行禁用 artifact 依赖并直接调用 `cargo xtask`。自托管行的 `cache_key` 始终为空；只有显式非空键才启用 Rust cache，主 CI 只在 `main` 或 `dev` 的 push 下允许保存该缓存。
 
@@ -83,9 +103,15 @@ exclusive 套件行禁用 artifact 依赖并直接调用 `cargo xtask`。自托�
 
 ### 3.1 发现与构建
 
-`scripts/axbuild/src/test/qemu/discovery.rs` 的 `discover_qemu_cases()` 发现配置并查找最近的构建包装文件，`group_cases_by_build_config()` 按构建配置归组，`prepare_case_build_groups()` 为各组准备构建。共享框架尽量复用相同构建，但不同配置和独立矩阵 job 并不自动共用一次编译。
+`scripts/axbuild/src/execution/qemu/discovery.rs` 的 `discover_qemu_cases()` 发现配置并查找最近的构建包装文件，`group_cases_by_build_config()` 按构建配置归组，`prepare_case_build_groups()` 为各组准备构建。共享框架尽量复用相同构建，但不同配置和独立矩阵 job 并不自动共用一次编译。
 
 Starry、AxVisor 的资产层还会选择 `CasePipeline` 并准备 rootfs、overlay 和测试程序；ArceOS 使用自己的 feature-based runner。完整实现与系统差异见[测试基础设施](../../build/test_infra.md)、[ArceOS 测试](../../build/arceos/test.md)、[StarryOS 测试](../../build/starry/test.md)及[AxVisor 测试](../../build/axvisor/test.md)。
+
+当前 Starry `qemu` 和 `qemu-e1000` wrapper 的 kernel build identity 都包含
+`ax-runtime/tls`，因此普通 QEMU runtime 证据只覆盖 kernel-TLS profile；旧的无 kernel-TLS
+（userspace-TLS）全套 QEMU lane 已从这组矩阵中移除。`check_kernel_tls_modes.py` 只检查
+cpu-local/ax-cpu 的 feature 传播和 rustc cfg，不替代另一 profile 的真实 QEMU runtime
+验证。
 
 ### 3.2 运行与判定
 

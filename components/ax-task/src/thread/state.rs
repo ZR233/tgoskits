@@ -1,42 +1,64 @@
 //! Checked thread lifecycle transitions.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::thread::TaskError;
+use crate::thread::{TaskError, ThreadState};
 
-const STATE_MASK: u8 = 0b111;
-const WAKE_PENDING: u8 = 1 << 3;
-const PARK_NOTIFIED: u8 = 1 << 4;
-const WAKE_STATE_PUBLISHED: u8 = WAKE_PENDING | PARK_NOTIFIED;
+#[path = "state/rt_lock.rs"]
+mod rt_lock;
 
-/// Observable lifecycle state of a thread.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ThreadState {
-    /// Allocated but not admitted to a run queue.
-    New     = 0,
-    /// Linux-style `TASK_RUNNING`, whether queued or executing on a CPU.
-    Running = 2,
-    /// Publishing a block operation while racing with wake-up.
-    Parking = 3,
-    /// Asleep on a wait object.
-    Blocked = 4,
-    /// A wake operation won the block/wake race.
-    Waking  = 5,
-    /// Execution has terminated and resources await reaping.
-    Exited  = 6,
+const STATE_MASK: u64 = 0b111;
+const WAKE_PENDING: u64 = 1 << 3;
+const PARK_NOTIFIED: u64 = 1 << 4;
+const WAKE_STATE_PUBLISHED: u64 = WAKE_PENDING | PARK_NOTIFIED;
+const RTLOCK_ACTIVE: u64 = 1 << 5;
+// Unlike an unqualified wake, a wait claim cannot survive retiring Parking.
+const PARK_CLAIM_NOTIFIED: u64 = 1 << 6;
+const PARK_NOTIFICATIONS: u64 = PARK_NOTIFIED | PARK_CLAIM_NOTIFIED;
+const WAKE_FLAGS: u64 = WAKE_PENDING | PARK_NOTIFICATIONS;
+const SAVED_SHIFT: u32 = 8;
+const GENERATION_SHIFT: u32 = 16;
+const LIFECYCLE_MASK: u64 = (1 << GENERATION_SHIFT) - 1;
+
+const fn ordinary_lifecycle(observed: u64) -> u64 {
+    if observed & RTLOCK_ACTIVE != 0 {
+        (observed & LIFECYCLE_MASK) >> SAVED_SHIFT
+    } else {
+        observed & LIFECYCLE_MASK
+    }
 }
 
-/// Single atomic publication for task lifecycle and wake/schedule races.
+const fn publish_ordinary_notification(observed: u64, flags: u64) -> u64 {
+    let shift = if observed & RTLOCK_ACTIVE != 0 {
+        SAVED_SHIFT
+    } else {
+        0
+    };
+    observed | (flags << shift)
+}
+
+const fn overlay_rt_lock_state(observed: u64) -> u64 {
+    (observed & !LIFECYCLE_MASK)
+        | RTLOCK_ACTIVE
+        | ((observed & u8::MAX as u64) << SAVED_SHIFT)
+        | ThreadState::Running as u64
+}
+
+const fn restore_ordinary_state(observed: u64) -> u64 {
+    (observed & !LIFECYCLE_MASK) | ordinary_lifecycle(observed)
+}
+
+/// One atomic word for active/saved lifecycle bits and the ordinary park generation.
 #[derive(Debug)]
 pub(crate) struct ThreadLifecycle {
-    state: AtomicU8,
+    state: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WakePublication {
     state: ThreadState,
     already_pending: bool,
+    saved_state_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +68,19 @@ pub(crate) enum ParkPublication {
 }
 
 impl WakePublication {
+    fn ordinary(previous: u64) -> Self {
+        Self {
+            state: decode_state(previous),
+            already_pending: ordinary_lifecycle(previous) & (WAKE_PENDING | PARK_CLAIM_NOTIFIED)
+                != 0,
+            saved_state_only: previous & RTLOCK_ACTIVE != 0,
+        }
+    }
+
+    pub(crate) const fn saved_state_only(self) -> bool {
+        self.saved_state_only
+    }
+
     pub(crate) const fn state(self) -> ThreadState {
         self.state
     }
@@ -56,9 +91,13 @@ impl WakePublication {
 }
 
 impl ThreadLifecycle {
+    // A generation is never reused, including when an RT-lock park consumes a
+    // sequence number without replacing the saved ordinary generation.
+    pub(crate) const MAX_PARK_GENERATION: u64 = u64::MAX >> GENERATION_SHIFT;
+
     pub(crate) const fn new() -> Self {
         Self {
-            state: AtomicU8::new(ThreadState::New as u8),
+            state: AtomicU64::new(ThreadState::New as u64),
         }
     }
 
@@ -67,12 +106,34 @@ impl ThreadLifecycle {
         decode_state(self.state.load(Ordering::Acquire))
     }
 
+    pub(crate) fn ordinary_park_generation(&self) -> u64 {
+        self.state.load(Ordering::Acquire) >> GENERATION_SHIFT
+    }
+
     #[track_caller]
     pub(crate) fn transition(&self, next: ThreadState) -> Result<(), TaskError> {
+        self.transition_with_park(next, None)
+    }
+
+    /// Enters Parking with the reserved generation. RT-lock parks retain the
+    /// outer ordinary generation so its own waker can reach the saved state.
+    pub(crate) fn enter_parking(&self, generation: u64) -> Result<(), TaskError> {
+        debug_assert!((1..=Self::MAX_PARK_GENERATION).contains(&generation));
+        self.transition_with_park(ThreadState::Parking, Some(generation))
+    }
+
+    #[track_caller]
+    fn transition_with_park(
+        &self,
+        next: ThreadState,
+        generation: Option<u64>,
+    ) -> Result<(), TaskError> {
         let mut observed = self.state.load(Ordering::Acquire);
         loop {
             let current = decode_state(observed);
-            if !transition_is_valid(current, next) {
+            if !transition_is_valid(current, next)
+                || (next == ThreadState::Parking && generation.is_none())
+            {
                 return Err(TaskError::InvalidTransition {
                     from: current,
                     to: next,
@@ -84,10 +145,20 @@ impl ThreadLifecycle {
             // observes Running publishes after this CAS and remains pending.
             let retained = if current == ThreadState::New {
                 0
+            } else if current == ThreadState::Parking {
+                // Cancellation and the notified commit can both retire a
+                // prepared park. Drop only the claim bound to that park.
+                observed & !(STATE_MASK | PARK_CLAIM_NOTIFIED)
             } else {
                 observed & !STATE_MASK
             };
-            let updated = retained | next as u8;
+            let retained = match generation {
+                Some(generation) if observed & RTLOCK_ACTIVE == 0 => {
+                    (retained & LIFECYCLE_MASK) | (generation << GENERATION_SHIFT)
+                }
+                _ => retained,
+            };
+            let updated = retained | next as u64;
             match self.state.compare_exchange_weak(
                 observed,
                 updated,
@@ -102,11 +173,38 @@ impl ThreadLifecycle {
 
     #[track_caller]
     pub(crate) fn publish_wake(&self) -> WakePublication {
-        let previous = self.state.fetch_or(WAKE_STATE_PUBLISHED, Ordering::AcqRel);
-        WakePublication {
-            state: decode_state(previous),
-            already_pending: previous & WAKE_PENDING != 0,
-        }
+        // One CAS owns the choice of active versus saved notification bits.
+        // A separate flag load followed by fetch_or would race RT-lock entry.
+        let previous = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
+                Some(publish_ordinary_notification(
+                    observed,
+                    WAKE_STATE_PUBLISHED,
+                ))
+            })
+            .expect("wake publication cannot be rejected");
+        WakePublication::ordinary(previous)
+    }
+
+    /// Publishes only to this still-live ordinary park, including one saved
+    /// beneath RT-lock wait. The CAS, not the waker's scheduler lock, excludes
+    /// the owner's rq-only commit and any subsequent park admission.
+    pub(crate) fn publish_park_wake(&self, generation: u64) -> Option<WakePublication> {
+        self.state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
+                if observed >> GENERATION_SHIFT != generation {
+                    return None;
+                }
+                let flags = match decode_state(ordinary_lifecycle(observed)) {
+                    ThreadState::Parking => PARK_CLAIM_NOTIFIED,
+                    ThreadState::Blocked => WAKE_PENDING,
+                    _ => return None,
+                };
+                Some(publish_ordinary_notification(observed, flags))
+            })
+            .ok()
+            .map(WakePublication::ordinary)
     }
 
     #[cfg(test)]
@@ -114,21 +212,17 @@ impl ThreadLifecycle {
         let consumed = if preserve_park_notification {
             WAKE_PENDING
         } else {
-            WAKE_STATE_PUBLISHED
+            WAKE_FLAGS
         };
         self.state.fetch_and(!consumed, Ordering::AcqRel) & WAKE_PENDING != 0
     }
 
     pub(crate) fn discard_failed_wake(&self) {
-        self.state
-            .fetch_and(!WAKE_STATE_PUBLISHED, Ordering::AcqRel);
+        self.state.fetch_and(!WAKE_FLAGS, Ordering::AcqRel);
     }
 
     pub(crate) fn take_park_notification(&self) -> bool {
-        self.state
-            .fetch_and(!WAKE_STATE_PUBLISHED, Ordering::AcqRel)
-            & PARK_NOTIFIED
-            != 0
+        self.state.fetch_and(!WAKE_FLAGS, Ordering::AcqRel) & PARK_NOTIFICATIONS != 0
     }
 
     /// Consumes one wake publication and optionally advances a blocked task in
@@ -147,11 +241,11 @@ impl ThreadLifecycle {
             let consumed = if preserve_park_notification && current == ThreadState::Parking {
                 WAKE_PENDING
             } else {
-                WAKE_STATE_PUBLISHED
+                WAKE_FLAGS
             };
             let mut updated = observed & !consumed;
             if pending && next == Some(ThreadState::Waking) && current == ThreadState::Blocked {
-                updated = (updated & !STATE_MASK) | ThreadState::Waking as u8;
+                updated = (updated & !STATE_MASK) | ThreadState::Waking as u64;
             }
             if updated == observed {
                 return (current, pending);
@@ -180,14 +274,14 @@ impl ThreadLifecycle {
                     to: ThreadState::Blocked,
                 });
             }
-            let (updated, publication) = if observed & PARK_NOTIFIED != 0 {
+            let (updated, publication) = if observed & PARK_NOTIFICATIONS != 0 {
                 (
-                    (observed & !(STATE_MASK | WAKE_STATE_PUBLISHED)) | ThreadState::Running as u8,
+                    (observed & !(STATE_MASK | WAKE_FLAGS)) | ThreadState::Running as u64,
                     ParkPublication::Notified,
                 )
             } else {
                 (
-                    (observed & !(STATE_MASK | WAKE_STATE_PUBLISHED)) | ThreadState::Blocked as u8,
+                    (observed & !(STATE_MASK | WAKE_FLAGS)) | ThreadState::Blocked as u64,
                     ParkPublication::Blocked,
                 )
             };
@@ -205,7 +299,7 @@ impl ThreadLifecycle {
 }
 
 #[track_caller]
-pub(crate) fn decode_state(packed: u8) -> ThreadState {
+pub(crate) fn decode_state(packed: u64) -> ThreadState {
     match packed & STATE_MASK {
         0 => ThreadState::New,
         2 => ThreadState::Running,
@@ -250,10 +344,26 @@ mod tests {
     fn accepts_the_documented_wake_transition() {
         let lifecycle = ThreadLifecycle::new();
         lifecycle.transition(ThreadState::Running).unwrap();
-        lifecycle.transition(ThreadState::Parking).unwrap();
+        lifecycle.enter_parking(1).unwrap();
         lifecycle.transition(ThreadState::Waking).unwrap();
         lifecycle.transition(ThreadState::Running).unwrap();
         assert_eq!(lifecycle.state(), ThreadState::Running);
+    }
+
+    #[test]
+    fn retired_claim_cannot_notify_the_replacement_park() {
+        let lifecycle = ThreadLifecycle::new();
+        lifecycle.transition(ThreadState::Running).unwrap();
+        lifecycle.enter_parking(1).unwrap();
+        lifecycle.transition(ThreadState::Running).unwrap();
+        lifecycle.enter_parking(2).unwrap();
+        assert!(lifecycle.publish_park_wake(1).is_none());
+        assert_eq!(
+            lifecycle.publish_blocked_from_parking().unwrap(),
+            ParkPublication::Blocked
+        );
+        assert!(lifecycle.publish_park_wake(1).is_none());
+        assert!(lifecycle.publish_park_wake(2).is_some());
     }
 
     #[test]
@@ -268,7 +378,7 @@ mod tests {
     fn wake_publication_atomically_defeats_blocked_publication() {
         let lifecycle = ThreadLifecycle::new();
         lifecycle.transition(ThreadState::Running).unwrap();
-        lifecycle.transition(ThreadState::Parking).unwrap();
+        lifecycle.enter_parking(1).unwrap();
         assert_eq!(lifecycle.publish_wake().state(), ThreadState::Parking);
         assert_eq!(
             lifecycle.publish_blocked_from_parking().unwrap(),
@@ -282,7 +392,7 @@ mod tests {
     fn blocked_publication_wins_before_late_wake() {
         let lifecycle = ThreadLifecycle::new();
         lifecycle.transition(ThreadState::Running).unwrap();
-        lifecycle.transition(ThreadState::Parking).unwrap();
+        lifecycle.enter_parking(1).unwrap();
         assert_eq!(
             lifecycle.publish_blocked_from_parking().unwrap(),
             ParkPublication::Blocked
@@ -294,7 +404,7 @@ mod tests {
     fn on_rq_wake_transitions_directly_from_blocked_to_running() {
         let lifecycle = ThreadLifecycle::new();
         lifecycle.transition(ThreadState::Running).unwrap();
-        lifecycle.transition(ThreadState::Parking).unwrap();
+        lifecycle.enter_parking(1).unwrap();
         assert_eq!(
             lifecycle.publish_blocked_from_parking().unwrap(),
             ParkPublication::Blocked

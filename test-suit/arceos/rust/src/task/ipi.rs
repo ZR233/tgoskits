@@ -2,7 +2,7 @@ use core::{
     cmp::min,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
-use std::{println, sync::Arc, thread, time::Duration, vec::Vec};
+use std::{boxed::Box, println, sync::Arc, thread, time::Duration, vec::Vec};
 
 use ax_std::os::arceos::{
     api::{
@@ -10,15 +10,21 @@ use ax_std::os::arceos::{
         time::ax_monotonic_time,
     },
     modules::{
-        ax_hal,
-        ax_hal::{irq::CpuId, percpu::this_cpu_id},
+        ax_hal::{
+            irq::{CpuId, IpiTarget},
+            percpu::this_cpu_id,
+        },
         ax_ipi,
         ax_ipi::IpiNotification,
     },
-    task::{sync::WaitQueue, time::MonotonicDeadline},
+    task::{
+        sync::WaitQueue,
+        time::{MonotonicDeadline, timer::register_kernel_timer},
+    },
 };
 
 const MAX_SENDER_CPUS: usize = 3;
+const LOCAL_TIMER_DELAY: Duration = Duration::from_millis(20);
 const POST_IPI_WAITER_COUNT: usize = 16;
 const POST_IPI_SHARED_DEADLINE: Duration = Duration::from_millis(500);
 const POST_IPI_PROGRESS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -55,6 +61,25 @@ fn pin_current_to_cpu(cpu_id: usize) {
     );
 }
 
+fn verify_local_timer(cpu_id: usize) {
+    pin_current_to_cpu(cpu_id);
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::clone(&callbacks);
+    let deadline = MonotonicDeadline::from_duration(ax_monotonic_time() + LOCAL_TIMER_DELAY);
+    register_kernel_timer(
+        deadline,
+        Box::new(move |_| {
+            assert_eq!(this_cpu_id(), cpu_id, "timer ran on the wrong CPU");
+            completed.store(1, Ordering::Release);
+        }),
+    )
+    .expect("failed to register local timer");
+    assert!(
+        wait_for_counter_or_stall(&callbacks, 1),
+        "local timer callback did not run on CPU {cpu_id}"
+    );
+}
+
 unsafe fn counting_hard_call(argument: *mut ()) {
     let expected_cpu = unsafe { *(argument as *const usize) };
     assert_eq!(
@@ -72,12 +97,16 @@ unsafe fn idle_wake_callback(_argument: *mut ()) {
         target_cpu,
         "idle-wake IPI callback ran on the wrong CPU"
     );
+    assert!(
+        IDLE_IPI_ARMED.load(Ordering::Acquire),
+        "idle-wake callback must observe the published handshake"
+    );
     IDLE_IPI_ACKNOWLEDGED.store(true, Ordering::Release);
 }
 
 #[cfg(target_arch = "loongarch64")]
 fn set_idle_test_timer_irq_enabled(enabled: bool) {
-    ax_hal::asm::set_timer_irq_enabled(enabled);
+    ax_cpu::interrupt::set_timer_irq_enabled(enabled);
 }
 
 #[cfg(not(target_arch = "loongarch64"))]
@@ -90,27 +119,35 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
 
     let target = thread::spawn(move || {
         pin_current_to_cpu(target_cpu);
-        ax_hal::asm::disable_irqs();
+        ax_cpu::interrupt::disable_irqs();
         // LoongArch has a separate local timer line. Mask it for this narrow
         // window so a later scheduler tick cannot hide a bad return into IDLE
         // after the already-consumed IPI.
         set_idle_test_timer_irq_enabled(false);
         assert!(
-            !ax_hal::asm::irqs_enabled(),
+            !ax_cpu::interrupt::irqs_enabled(),
             "idle-wake target must publish readiness with IRQs masked"
         );
         IDLE_TARGET_MASKED.store(true, Ordering::Release);
 
-        while !IDLE_IPI_ARMED.load(Ordering::Acquire) {
-            core::hint::spin_loop();
+        while !IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire) {
+            // The target is deliberately IRQ-masked. A pure spin here can
+            // monopolize single-thread TCG and prevent the sender vCPU from
+            // publishing the IPI that releases this wait. WFI keeps the
+            // interrupt-masked boundary while allowing the emulator to run
+            // another vCPU.
+            ax_cpu::interrupt::wait_for_irqs_disabled();
+            assert!(
+                ax_cpu::interrupt::irqs_enabled(),
+                "IRQ-masked idle wait must return with IRQ delivery enabled"
+            );
+            // The IPI may complete at any point after the wait returns.
+            // Mask before checking the flag so a retry cannot miss the wake.
+            ax_cpu::interrupt::disable_irqs();
         }
 
-        ax_hal::asm::wait_for_irqs_disabled();
         set_idle_test_timer_irq_enabled(true);
-        assert!(
-            ax_hal::asm::irqs_enabled(),
-            "IRQ-masked idle wait must return with IRQ delivery enabled"
-        );
+        ax_cpu::interrupt::enable_irqs();
     });
 
     let sender = thread::spawn(move || {
@@ -118,12 +155,13 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
         while !IDLE_TARGET_MASKED.load(Ordering::Acquire) {
             thread::yield_now();
         }
-        ax_ipi::notify_cpu(CpuId(target_cpu)).expect("idle-wake IPI notification failed");
         IDLE_IPI_ARMED.store(true, Ordering::Release);
+        ax_ipi::notify_cpu(CpuId(target_cpu)).expect("idle-wake IPI notification failed");
         // SAFETY: the callback uses only static atomics and performs bounded
-        // hard-IRQ work. The preceding notification makes the physical edge
-        // pending before the target enters its final wait, and `call_on_cpu`
-        // verifies that the target claims that edge and drains logical work.
+        // hard-IRQ work. The handshake is published before the physical
+        // notification, and the target's masked wait handles either ordering
+        // between the notification and entering WFI. `call_on_cpu` verifies
+        // that the target claims that edge and drains logical work.
         unsafe {
             ax_ipi::call_on_cpu(CpuId(target_cpu), idle_wake_callback, core::ptr::null_mut())
         }
@@ -314,13 +352,112 @@ fn run_concurrent_hard_calls(target_cpu: usize, sender_cpus: &[usize]) {
     }
 }
 
+fn verify_fixed_ipi_preserves_local_irq_state(sender_cpu: usize, target_cpu: usize) {
+    pin_current_to_cpu(target_cpu);
+    let mut selected_target = None;
+    ax_ipi::send_ipi_with_before_send_for_test(CpuId(target_cpu), |target| {
+        selected_target = Some((target, this_cpu_id()));
+        // Keep the real controller send after migration: a fixed logical CPU
+        // must not become relative to the sender's new execution context.
+        pin_current_to_cpu(sender_cpu);
+    })
+    .expect("migration-overlap physical IPI send failed");
+    let (selected_target, before_cpu) =
+        selected_target.expect("migration-overlap probe did not execute");
+    let after_cpu = this_cpu_id();
+    assert_eq!(before_cpu, target_cpu);
+    assert_eq!(after_cpu, sender_cpu);
+    assert_ne!(before_cpu, after_cpu);
+    // The hook has returned and the real send has completed. Affinity keeps
+    // this task on sender_cpu, so Current resolves to that CPU at send time.
+    let actual_destination = match selected_target {
+        IpiTarget::Cpu(cpu) => cpu.0,
+        IpiTarget::Current => after_cpu,
+    };
+    println!(
+        "task_ipi: physical send completed: selected={selected_target:?}, \
+         before_cpu={before_cpu}, after_cpu={after_cpu}, actual_destination={actual_destination}, \
+         logical_target={target_cpu}"
+    );
+    assert_eq!(
+        actual_destination, target_cpu,
+        "fixed IPI destination changed when its sender migrated before the physical send"
+    );
+    assert!(ax_cpu::interrupt::irqs_enabled());
+
+    let calls_before = EXECUTED_HARD_CALLS.load(Ordering::Relaxed);
+    // SAFETY: the call is synchronous and the stack-local target remains valid
+    // until the bounded hard-IRQ callback completes on the remote CPU.
+    unsafe {
+        ax_ipi::call_on_cpu(
+            CpuId(target_cpu),
+            counting_hard_call,
+            core::ptr::from_ref(&target_cpu).cast_mut().cast(),
+        )
+    }
+    .expect("enabled-interrupt remote IPI call failed");
+    assert!(ax_cpu::interrupt::irqs_enabled());
+    assert_eq!(
+        EXECUTED_HARD_CALLS.load(Ordering::Relaxed),
+        calls_before + 1
+    );
+
+    ax_cpu::interrupt::disable_irqs();
+    assert!(!ax_cpu::interrupt::irqs_enabled());
+    let calls_before = EXECUTED_HARD_CALLS.load(Ordering::Relaxed);
+    // SAFETY: the same synchronous hard-IRQ-safe callback contract applies;
+    // the sender intentionally enters the LAPIC path with local IRQs disabled.
+    unsafe {
+        ax_ipi::call_on_cpu(
+            CpuId(target_cpu),
+            counting_hard_call,
+            core::ptr::from_ref(&target_cpu).cast_mut().cast(),
+        )
+    }
+    .expect("disabled-interrupt remote IPI call failed");
+    assert!(!ax_cpu::interrupt::irqs_enabled());
+    ax_cpu::interrupt::enable_irqs();
+    assert_eq!(
+        EXECUTED_HARD_CALLS.load(Ordering::Relaxed),
+        calls_before + 1
+    );
+}
+
 pub fn run() -> crate::TestResult {
     let cpu_num = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
-    if cpu_num < 2 {
-        println!("task_ipi: skipped on single CPU");
-        return Ok(());
-    }
+    assert!(cpu_num >= 2, "IPI contract requires SMP >= 2");
 
+    // The pinned workers exercise each CPU's clockevent and timer service
+    // before testing remote hard-IRQ callbacks independently.
+    let workers = (0..cpu_num)
+        .map(|cpu| thread::spawn(move || verify_local_timer(cpu)))
+        .collect::<Vec<_>>();
+    for worker in workers {
+        worker
+            .join()
+            .expect("every online CPU must service a local timer");
+    }
+    pin_current_to_cpu(0);
+    for destination in 1..cpu_num {
+        let before = EXECUTED_HARD_CALLS.load(Ordering::Acquire);
+        // SAFETY: synchronous bounded callback; destination lives until it returns.
+        unsafe {
+            ax_ipi::call_on_cpu(
+                CpuId(destination),
+                counting_hard_call,
+                core::ptr::from_ref(&destination).cast_mut().cast(),
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            EXECUTED_HARD_CALLS.load(Ordering::Acquire),
+            before + 1,
+            "every online remote CPU must acknowledge its call"
+        );
+    }
+    println!(
+        "task_ipi: verified local timer callbacks and hard calls across {cpu_num} online CPUs"
+    );
     let target_cpu = cpu_num - 1;
     let sender_cpus = (0..target_cpu)
         .take(min(MAX_SENDER_CPUS, cpu_num - 1))
@@ -330,6 +467,7 @@ pub fn run() -> crate::TestResult {
     TARGET_CPU.store(target_cpu, Ordering::Relaxed);
     pin_current_to_cpu(sender_cpus[0]);
     exercise_irq_masked_idle_wake(target_cpu, sender_cpus[0]);
+    verify_fixed_ipi_preserves_local_irq_state(sender_cpus[0], target_cpu);
     verify_self_ipi_delivery(sender_cpus[0]);
     run_concurrent_hard_calls(target_cpu, &sender_cpus);
 

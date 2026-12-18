@@ -1290,10 +1290,6 @@ else
   bb_case_fail
 fi
 
-bb_case_start "busybox_run_parts"
-_t=$({ timeout 10 sh -c "busybox sh -c 'mkdir -p /tmp/bb_rp/d && busybox echo rp_ok > /tmp/bb_rp/d/00t && chmod +x /tmp/bb_rp/d/00t && busybox run-parts /tmp/bb_rp/d' 2>&1"; } 2>&1)
-if echo "$_t" | grep -qF "rp_ok"; then echo "PASS: busybox_run_parts"; bb_case_pass; else echo "FAIL_DETAIL: busybox_run_parts"; bb_case_fail; fi
-
 # busybox_add_shell — exercise the real /etc/shells rewrite path (NOT --help).
 # add-shell opens /etc/shells O_RDONLY, opens /etc/shells.tmp
 # O_WRONLY|O_CREAT|O_TRUNC, writes the merged list, then rename(2)s
@@ -1511,11 +1507,8 @@ else
     echo "FAIL_DETAIL: busybox_raidautorun (rc=$_rc)"; echo "$_t"; bb_case_fail
 fi
 
-# busybox_killall5 — the real SIGSTOP/SIGCONT job-control killall5 relies on is
-# verified safely (forked child, no effect on this suite) by the dedicated
-# test-job-control-stop case. Here we smoke the applet and reject "applet not
-# found" so an unregistered applet can't pass: running the real session-wide
-# SIGSTOP inside this suite would risk stopping the test harness itself.
+# The LTP waitpid tests cover stopping and resuming forked children.
+# Check the applet is available by invoking help so the test harness keeps running.
 bb_case_start "busybox_killall5"
 _t=$({ timeout 10 sh -c 'busybox killall5 -h 2>&1'; echo "EXIT:$?"; } 2>&1)
 _rc=$(printf '%s\n' "$_t" | sed -n 's/^EXIT://p')

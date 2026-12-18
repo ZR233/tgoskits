@@ -1,28 +1,30 @@
 //! Thread-owned state and its synchronization boundaries.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
 
-use ax_runtime::hal::{cpu::uspace::UserContext, percpu::CpuPin, time::TimeValue};
+use ax_runtime::hal::{cpu::user::UserContext, percpu::CpuPin, time::TimeValue};
 use axpoll_set::PollSet;
 use scope_local::{ActiveScope, LocalItem, Scope};
-use starry_signal::{SignalSet, api::ThreadSignalManager};
+use starry_signal::{SignalSet, Signo, api::ThreadSignalManager};
 
 use super::{
     CpuTimeAccounting, Cred, ExitPathLease, PidIdentity, PidNamespaceRef, PidRoleLease,
-    ProcessData, ROOT_PID_NS, RttimeWatchdog, SeccompDecision, SeccompState, SeccompStateStore,
-    SockFilter, Tid, TidNumber, UserTaskRef,
+    ProcessData, ROOT_PID_NS, SeccompDecision, SeccompState, SeccompStateStore, SockFilter, Tid,
+    TidNumber, UserTaskRef,
     bounded_stack::BoundedStack,
     futex::ThreadWaitState,
+    future,
     interruption::{InterruptSnapshot, InterruptState},
     ops,
     scheduler_identity::SchedulerIdentity,
     user_memory_access::{UserMemoryAccessDepth, UserMemoryAccessGuard},
+    wait_on_pollset,
 };
-use crate::sync::{IrqMutex, Mutex, NoPreemptIrqSave};
+use crate::sync::{Mutex, PreemptIrqSaveGuard, RawSpinLock};
 
 const KRETPROBE_STACK_CAPACITY: usize = 16;
 const SYSCALL_WORK_SECCOMP: u32 = 1 << 0;
@@ -73,7 +75,7 @@ impl ThreadScope {
 
     fn with_current_mut<R>(&self, operation: impl FnOnce(&mut Scope) -> R) -> R {
         let _access = self.access.lock();
-        let _guard = NoPreemptIrqSave::new();
+        let _guard = PreemptIrqSaveGuard::new();
         // SAFETY: `access` excludes remote scope readers and the IRQ/preempt
         // guard excludes every local active-scope access. The scheduler's
         // current publication proves that this thread owns the selected scope.
@@ -94,11 +96,18 @@ impl ThreadScope {
     where
         T: Clone + Send + Sync + 'static,
     {
+        self.map_item(item, Clone::clone)
+    }
+
+    fn map_item<T, R>(&self, item: &LocalItem<T>, read: impl FnOnce(&T) -> R) -> R
+    where
+        T: Send + Sync + 'static,
+    {
         let _access = self.access.lock();
         // SAFETY: the PI mutex serializes this immutable view with the only
         // mutable path. An on-CPU task may concurrently read the same `Sync`
         // payload through its active scope.
-        item.scope(unsafe { &*self.scope.get() }).clone()
+        read(&item.scope(unsafe { &*self.scope.get() }))
     }
 
     unsafe fn activate_pinned(&self, pin: &CpuPin<'_>) {
@@ -123,19 +132,24 @@ impl ThreadScope {
     }
 }
 
-/// Runtime accounting that follows scheduler switch callbacks.
+/// CPU accounting retained for the lifetime of the thread.
 struct ThreadAccounting {
     cpu_time: CpuTimeAccounting,
-    rttime: Mutex<RttimeWatchdog>,
 }
 
 impl ThreadAccounting {
-    fn new() -> Self {
-        Self {
-            cpu_time: CpuTimeAccounting::new(),
-            rttime: Mutex::new(RttimeWatchdog::new()),
-        }
+    fn new(
+        gate: Arc<ax_runtime::task::runtime::service::SchedulerTickGate>,
+    ) -> crate::StarryResult<Self> {
+        Ok(Self {
+            cpu_time: CpuTimeAccounting::with_realtime_gate(gate)?,
+        })
     }
+}
+
+struct VforkDone {
+    done: bool,
+    poll: Arc<PollSet>,
 }
 
 /// Thread-exit, userspace restart, and interruptible-wait state.
@@ -143,11 +157,12 @@ struct ThreadLifecycle {
     clear_child_tid: AtomicUsize,
     robust_list_head: AtomicUsize,
     exit: Arc<AtomicBool>,
-    exit_started: AtomicBool,
     interrupted: InterruptState,
     user_memory_access: UserMemoryAccessDepth,
+    no_fault_user_read: UserMemoryAccessDepth,
     block_next_signal_check: NextSignalCheckBlock,
     exit_event: Arc<PollSet>,
+    vfork_done: RawSpinLock<Option<VforkDone>>,
     exit_request: OneShotFlag,
     deadline_overrun: OneShotFlag,
     rseq_area: AtomicUsize,
@@ -168,21 +183,22 @@ impl ThreadWork {
 }
 
 impl ThreadLifecycle {
-    fn new() -> Self {
-        Self {
+    fn new() -> crate::StarryResult<Self> {
+        Ok(Self {
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
-            exit: Arc::new(AtomicBool::new(false)),
-            exit_started: AtomicBool::new(false),
+            exit: super::allocation::try_arc(AtomicBool::new(false))?,
             interrupted: InterruptState::new(),
             user_memory_access: UserMemoryAccessDepth::new(),
+            no_fault_user_read: UserMemoryAccessDepth::new(),
             block_next_signal_check: NextSignalCheckBlock::new(),
-            exit_event: Arc::default(),
+            exit_event: super::allocation::try_arc(PollSet::new())?,
+            vfork_done: RawSpinLock::new(None),
             exit_request: OneShotFlag::new(),
             deadline_overrun: OneShotFlag::new(),
             rseq_area: AtomicUsize::new(0),
             rseq_signature: AtomicU32::new(0),
-        }
+        })
     }
 }
 
@@ -190,7 +206,7 @@ impl ThreadLifecycle {
 struct ThreadSignals {
     manager: Arc<ThreadSignalManager>,
     signalfd_waker: PollSet,
-    deferred_mask_restore: IrqMutex<Option<SignalSet>>,
+    deferred_mask_restore: RawSpinLock<Option<SignalSet>>,
     deferred_mask_restore_pending: AtomicBool,
 }
 
@@ -199,13 +215,13 @@ impl ThreadSignals {
         tid: u32,
         process_signal: Arc<starry_signal::api::ProcessSignalManager>,
         signal_mask: SignalSet,
-    ) -> Self {
-        Self {
-            manager: ThreadSignalManager::new_with_blocked(tid, process_signal, signal_mask),
+    ) -> crate::StarryResult<Self> {
+        Ok(Self {
+            manager: ThreadSignalManager::new_with_blocked(tid, process_signal, signal_mask)?,
             signalfd_waker: PollSet::new(),
-            deferred_mask_restore: IrqMutex::new(None),
+            deferred_mask_restore: RawSpinLock::new(None),
             deferred_mask_restore_pending: AtomicBool::new(false),
-        }
+        })
     }
 }
 
@@ -222,17 +238,20 @@ struct ThreadSecurity {
 }
 
 impl ThreadSecurity {
-    fn new(parent_cred: Option<Arc<Cred>>) -> Self {
-        Self {
+    fn new(parent_cred: Option<Arc<Cred>>) -> crate::StarryResult<Self> {
+        Ok(Self {
             oom_score_adj: AtomicI32::new(200),
             pdeathsig: AtomicU32::new(0),
             no_new_privs: AtomicBool::new(false),
-            seccomp: SeccompStateStore::new(),
-            cred: Mutex::new(parent_cred.unwrap_or_else(|| Arc::new(Cred::root()))),
+            seccomp: SeccompStateStore::new()?,
+            cred: Mutex::new(match parent_cred {
+                Some(cred) => cred,
+                None => super::allocation::try_arc(Cred::root())?,
+            }),
             uid_map_written: AtomicBool::new(false),
             gid_map_written: AtomicBool::new(false),
             setgroups_deny: AtomicBool::new(false),
-        }
+        })
     }
 }
 
@@ -240,7 +259,7 @@ impl ThreadSecurity {
 struct ThreadTrace {
     fault_dump_signo: AtomicU8,
     kretprobe_stack:
-        IrqMutex<BoundedStack<kprobe::retprobe::RetprobeInstance, KRETPROBE_STACK_CAPACITY>>,
+        RawSpinLock<BoundedStack<kprobe::retprobe::RetprobeInstance, KRETPROBE_STACK_CAPACITY>>,
     #[cfg(target_arch = "aarch64")]
     perf: crate::perf::task_context::ThreadPerfContext,
 }
@@ -249,7 +268,7 @@ impl ThreadTrace {
     fn new() -> Self {
         Self {
             fault_dump_signo: AtomicU8::new(0),
-            kretprobe_stack: IrqMutex::new(BoundedStack::new()),
+            kretprobe_stack: RawSpinLock::new(BoundedStack::new()),
             #[cfg(target_arch = "aarch64")]
             perf: crate::perf::task_context::ThreadPerfContext::new(),
         }
@@ -315,7 +334,7 @@ impl NextSignalCheckBlock {
 /// The Starry state attached to one generation-bearing scheduler thread.
 pub struct Thread {
     identity: ThreadIdentity,
-    pid: IrqMutex<ThreadPidOwnership>,
+    pid: RawSpinLock<ThreadPidOwnership>,
 
     /// The process data shared by all threads in the process.
     pub proc_data: Arc<ProcessData>,
@@ -328,9 +347,81 @@ pub struct Thread {
     signals: ThreadSignals,
     security: ThreadSecurity,
     trace: ThreadTrace,
+    /// Per-task software perf bindings. Inherited tasks own slice-local state.
+    pub(crate) perf_sw_counters: Arc<crate::perf::sw::SwTaskContext>,
+    /// Last CPU observed by the software perf scheduler hook.
+    pub(crate) perf_sw_last_cpu: AtomicU32,
 }
 
 impl Thread {
+    /// Prepares this unpublished child's MM-release completion.
+    pub(crate) fn prepare_vfork_done(&self) -> crate::StarryResult<()> {
+        let poll = super::allocation::try_arc(PollSet::new())?;
+        let mut completion = self.lifecycle.vfork_done.lock_irqsave();
+        assert!(completion.is_none(), "vfork completion installed twice");
+        *completion = Some(VforkDone { done: false, poll });
+        Ok(())
+    }
+
+    /// Waits for MM release, or detaches a killed parent as TASK_KILLABLE does.
+    /// Returns whether the child completed the wait (and permits VFORK_DONE).
+    pub(crate) fn wait_vfork_done(&self, parent: &UserTaskRef) -> bool {
+        let poll = {
+            let guard = self.lifecycle.vfork_done.lock_irqsave();
+            match guard.as_ref() {
+                Some(vfork) => vfork.poll.clone(),
+                None => return true,
+            }
+        };
+        let curr_thr = parent.as_thread();
+        loop {
+            let result = future::block_on_user(
+                parent,
+                wait_on_pollset(&poll, || {
+                    self.lifecycle
+                        .vfork_done
+                        .lock_irqsave()
+                        .as_ref()
+                        .map(|vfork| vfork.done)
+                        .unwrap_or(true)
+                        .then_some(())
+                }),
+            );
+            match result {
+                future::UserWaitOutcome::Ready(()) => return true,
+                future::UserWaitOutcome::Interrupted
+                    if curr_thr.has_exit_request()
+                        || curr_thr.signal().pending().has(Signo::SIGKILL) =>
+                {
+                    // Linux clears child->vfork_done under task_lock before
+                    // letting a killed parent leave its completion wait. Drop
+                    // the detached poll owner after releasing our IRQ lock.
+                    let detached = self.lifecycle.vfork_done.lock_irqsave().take();
+                    drop(detached);
+                    return false;
+                }
+                future::UserWaitOutcome::Interrupted => continue,
+                future::UserWaitOutcome::TimedOut => {
+                    unreachable!("vfork completion wait has no deadline")
+                }
+            }
+        }
+    }
+
+    /// Publishes vfork completion before waking the parent.
+    pub(crate) fn notify_vfork_done(&self) {
+        let poll = {
+            let mut guard = self.lifecycle.vfork_done.lock_irqsave();
+            match guard.as_mut() {
+                Some(vfork) => {
+                    vfork.done = true;
+                    vfork.poll.clone()
+                }
+                None => return,
+            }
+        };
+        unsafe { poll.wake(axpoll::IoEvents::IN) };
+    }
     /// Creates a new thread state object before the scheduler identity is bound.
     pub fn new(
         identity: Arc<PidIdentity>,
@@ -339,31 +430,35 @@ impl Thread {
         parent_cred: Option<Arc<Cred>>,
         signal_mask: SignalSet,
         scope: Scope,
-    ) -> Box<Self> {
+    ) -> crate::StarryResult<Self> {
         let tid = identity
             .visible_number(&ROOT_PID_NS)
             .expect("new thread identity has no root PID binding")
             .get();
         let process_signal = proc_data.signal.clone();
         let process_identity = proc_data.identity();
-        let thread = Box::new(Self {
+        let accounting = ThreadAccounting::new(proc_data.realtime_tick_gate())?;
+        let thread = Self {
             identity: ThreadIdentity::new(),
-            pid: IrqMutex::new(ThreadPidOwnership {
+            pid: RawSpinLock::new(ThreadPidOwnership {
                 identity: identity.clone(),
                 tid_lease: Some(tid_lease),
             }),
             proc_data,
             scope: ThreadScope::new(scope),
-            accounting: ThreadAccounting::new(),
-            lifecycle: ThreadLifecycle::new(),
+            accounting,
+            lifecycle: ThreadLifecycle::new()?,
             work: ThreadWork::new(),
             wait: ThreadWaitState::new(),
-            signals: ThreadSignals::new(tid, process_signal, signal_mask),
-            security: ThreadSecurity::new(parent_cred),
+            security: ThreadSecurity::new(parent_cred)?,
             trace: ThreadTrace::new(),
-        });
+            perf_sw_counters: super::allocation::try_arc(Default::default())?,
+            perf_sw_last_cpu: AtomicU32::new(crate::perf::sw::CPU_UNSET),
+            // Register with the process only after every private allocation succeeds.
+            signals: ThreadSignals::new(tid, process_signal, signal_mask)?,
+        };
         identity.bind_thread_pidfd(&process_identity, thread.exit_flag());
-        thread
+        Ok(thread)
     }
 
     pub(super) const fn wait_state(&self) -> &ThreadWaitState {
@@ -390,6 +485,12 @@ impl Thread {
         self.scope.clone_item(item)
     }
 
+    pub(crate) fn fs_context(&self) -> Option<Arc<ax_block::os::sync::Mutex<ax_fs_ng::FsContext>>> {
+        self.scope.map_item(&ax_fs_ng::FS_CONTEXT, |owner| {
+            owner.as_ref().map(ax_fs_ng::FsContextScope::context)
+        })
+    }
+
     /// Returns the root-namespace TID, independent from the scheduler ID.
     pub fn tid(&self) -> TidNumber {
         self.tid_number()
@@ -398,7 +499,7 @@ impl Thread {
     pub(crate) fn tid_number(&self) -> TidNumber {
         TidNumber::from(
             self.pid
-                .lock()
+                .lock_irqsave()
                 .identity
                 .visible_number(&ROOT_PID_NS)
                 .expect("live thread lost its root PID binding"),
@@ -407,17 +508,17 @@ impl Thread {
 
     /// Returns this thread's stable PID generation.
     pub(crate) fn pid_identity(&self) -> Arc<PidIdentity> {
-        self.pid.lock().identity.clone()
+        self.pid.lock_irqsave().identity.clone()
     }
 
     /// Returns the active PID namespace derived from the identity itself.
     pub(crate) fn active_pid_namespace(&self) -> PidNamespaceRef {
-        self.pid.lock().identity.active_namespace()
+        self.pid.lock_irqsave().identity.active_namespace()
     }
 
     /// Returns the TID as observed from this thread's active namespace.
     pub(crate) fn user_tid(&self) -> TidNumber {
-        let pid = self.pid.lock();
+        let pid = self.pid.lock_irqsave();
         let active = pid.identity.active_namespace();
         TidNumber::from(
             pid.identity
@@ -428,7 +529,7 @@ impl Thread {
 
     /// Publishes the runtime link immediately before scheduler activation.
     pub(crate) fn attach_pid_task(&self, task: &UserTaskRef) {
-        self.pid.lock().identity.attach_task(task);
+        self.pid.lock_irqsave().identity.attach_task(task);
     }
 
     /// Releases the runtime link while transferring the TID role and the
@@ -439,7 +540,7 @@ impl Thread {
     /// publication, parent notification, and relation close finished.
     pub(crate) fn retire_pid_retaining_tid(&self) -> (PidRoleLease<Tid>, ExitPathLease) {
         let (identity, lease) = {
-            let mut pid = self.pid.lock();
+            let mut pid = self.pid.lock_irqsave();
             (pid.identity.clone(), pid.tid_lease.take())
         };
         let exit_path = identity.mark_task_exited();
@@ -474,8 +575,8 @@ impl Thread {
         tid_lease: PidRoleLease<Tid>,
     ) {
         let previous = {
-            let mut pid = self.pid.lock();
-            let _irq_guard = NoPreemptIrqSave::new();
+            let mut pid = self.pid.lock_irqsave();
+            let _irq_guard = PreemptIrqSaveGuard::new();
             task.transfer_irq_pid_identity(&identity)
                 .expect("exec leader identity differs from the cached process identity");
             core::mem::replace(
@@ -508,7 +609,6 @@ impl Thread {
     }
 
     /// Returns the generation-bearing scheduler identity, if bound.
-    #[cfg(target_arch = "aarch64")]
     pub fn scheduler_id(&self) -> Option<ax_std::os::arceos::task::thread::ThreadId> {
         self.identity.scheduler.get()
     }
@@ -544,38 +644,24 @@ impl Thread {
     pub(super) fn scheduler_switch_in(
         &self,
         id: ax_std::os::arceos::task::thread::ThreadId,
-        realtime_policy: bool,
-        charged_runtime_ns: u64,
         cpu_pin: &CpuPin<'_>,
     ) {
         debug_assert!(self.validate_scheduler_id(id).is_ok());
-        self.accounting
-            .cpu_time
-            .scheduler_switch_in(realtime_policy, || charged_runtime_ns);
         // SAFETY: the scheduler switch baton pins this CPU and retains the
         // thread-owned ProcessData until the matching switch-out callback.
         unsafe { self.scope.activate_pinned(cpu_pin) };
         #[cfg(target_arch = "aarch64")]
         crate::perf::task::perf_sched_in(self);
+        crate::perf::sw::sched_in(self);
     }
 
-    pub(super) fn scheduler_switch_out(
-        &self,
-        reason: ax_std::os::arceos::task::thread::SwitchReason,
-        cpu_pin: &CpuPin<'_>,
-    ) {
+    pub(super) fn scheduler_switch_out(&self, cpu_pin: &CpuPin<'_>) {
         #[cfg(target_arch = "aarch64")]
         crate::perf::task::perf_sched_out(self);
+        crate::perf::sw::sched_out(self);
         // SAFETY: switch-in established exactly one activation for this task,
         // and the scheduler baton still pins the same CPU during switch-out.
         unsafe { self.scope.deactivate_pinned(cpu_pin) };
-        self.accounting.cpu_time.scheduler_switch_out(reason);
-    }
-
-    pub(crate) fn apply_cpu_time_policy(&self, realtime_policy: bool, _observed_ns: u64) {
-        self.accounting
-            .cpu_time
-            .apply_realtime_policy(realtime_policy);
     }
 
     pub(crate) fn cpu_time_output(&self) -> (TimeValue, TimeValue) {
@@ -598,10 +684,6 @@ impl Thread {
 
     pub(crate) fn cpu_time(&self) -> &CpuTimeAccounting {
         &self.accounting.cpu_time
-    }
-
-    pub(crate) fn rttime(&self) -> &Mutex<RttimeWatchdog> {
-        &self.accounting.rttime
     }
 
     /// Returns the clear-child-TID address.
@@ -635,10 +717,7 @@ impl Thread {
 
     /// Claims this thread's exit transaction exactly once.
     pub fn begin_exit(&self) -> bool {
-        self.lifecycle
-            .exit_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.signal().begin_exit()
     }
 
     /// Publishes completion of the thread exit transaction.
@@ -683,6 +762,20 @@ impl Thread {
 
     pub(crate) fn has_active_user_memory_access(&self) -> bool {
         self.lifecycle.user_memory_access.is_active()
+    }
+
+    /// Marks the current thread as performing a no-fault user read.
+    ///
+    /// `handle_page_fault` checks this marker before the thread's faultable
+    /// user-memory scopes, so a no-fault read keeps its promise even when a
+    /// probe exception interrupted an in-progress faultable user copy.
+    pub(crate) fn enter_no_fault_user_read(&self) -> UserMemoryAccessGuard<'_> {
+        self.lifecycle.no_fault_user_read.enter()
+    }
+
+    /// Returns whether a no-fault user read is in progress on this thread.
+    pub(crate) fn in_no_fault_user_read(&self) -> bool {
+        self.lifecycle.no_fault_user_read.is_active()
     }
 
     pub(super) fn interrupt(&self) {
@@ -744,7 +837,11 @@ impl Thread {
 
     /// Defers restoration of a temporary syscall signal mask until delivery.
     pub(crate) fn defer_signal_mask_restore(&self, mask: SignalSet) {
-        let previous = self.signals.deferred_mask_restore.lock().replace(mask);
+        let previous = self
+            .signals
+            .deferred_mask_restore
+            .lock_irqsave()
+            .replace(mask);
         assert!(
             previous.is_none(),
             "one thread cannot own nested deferred signal-mask restores"
@@ -763,7 +860,7 @@ impl Thread {
         {
             return None;
         }
-        let restore = self.signals.deferred_mask_restore.lock().take();
+        let restore = self.signals.deferred_mask_restore.lock_irqsave().take();
         self.signals
             .deferred_mask_restore_pending
             .store(false, Ordering::Release);
@@ -843,6 +940,20 @@ impl Thread {
         self.work
             .syscall
             .fetch_or(SYSCALL_WORK_SECCOMP, Ordering::Release);
+    }
+
+    /// Copies the parent's final security state while its publication gate is held.
+    pub(crate) fn inherit_security(&self, parent: &Thread) -> crate::StarryResult<()> {
+        let state = parent.seccomp_state();
+        let active = state.is_active();
+        self.security.seccomp.inherit(state)?;
+        if parent.no_new_privs() {
+            self.set_no_new_privs();
+        }
+        if active {
+            self.publish_seccomp_syscall_work();
+        }
+        Ok(())
     }
 
     /// Replaces inherited seccomp state.
@@ -970,7 +1081,7 @@ impl Thread {
     }
 
     pub(super) fn push_kretprobe(&self, instance: kprobe::retprobe::RetprobeInstance) {
-        let Some(mut stack) = self.trace.kretprobe_stack.try_lock() else {
+        let Some(mut stack) = self.trace.kretprobe_stack.try_lock_irqsave() else {
             panic!("nested kretprobe tried to re-enter the current task stack");
         };
         if let Err(instance) = stack.try_push(instance) {
@@ -980,7 +1091,7 @@ impl Thread {
     }
 
     pub(super) fn pop_kretprobe(&self) -> kprobe::retprobe::RetprobeInstance {
-        let Some(mut stack) = self.trace.kretprobe_stack.try_lock() else {
+        let Some(mut stack) = self.trace.kretprobe_stack.try_lock_irqsave() else {
             panic!("nested kretprobe tried to re-enter the current task stack");
         };
         stack.pop().expect("kretprobe instance stack underflow")
@@ -1080,5 +1191,64 @@ mod tests {
         assert!(!thread_b.unblock());
         assert!(thread_a.unblock());
         assert!(!thread_a.unblock());
+    }
+}
+
+#[cfg(axtest)]
+#[axtest::axtest]
+fn thread_state_creation_returns_allocation_failure() {
+    use ax_std::os::arceos::task::thread::ThreadAllocationProbe;
+
+    use crate::task::{PidReservation, PidReservationKind, Tgid};
+
+    let attempt = |failure| {
+        let reservation =
+            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
+        let identity = reservation.identity();
+        let tid = identity.acquire_role::<Tid>().unwrap();
+        let tgid = identity.acquire_role::<Tgid>().unwrap();
+        let process = crate::task::new_test_process_data(identity.clone(), tgid);
+        let retired = Arc::downgrade(&process);
+        let probe = ThreadAllocationProbe::fail_at(failure).unwrap();
+        let result = Thread::new(
+            identity,
+            tid,
+            process,
+            None,
+            Default::default(),
+            Scope::new(),
+        );
+        let attempts = probe.attempts();
+        drop(probe);
+        if failure == usize::MAX {
+            let thread = result.expect("private thread construction must succeed");
+            let probe = ThreadAllocationProbe::fail_at(0).unwrap();
+            let error = thread
+                .prepare_vfork_done()
+                .expect_err("vfork completion allocation failure must return ENOMEM");
+            assert_eq!(error.linux_errno(), syscalls::Errno::ENOMEM);
+            assert_eq!(probe.attempts(), 1);
+            drop(probe);
+            assert!(thread.lifecycle.vfork_done.lock_irqsave().is_none());
+            thread.prepare_vfork_done().unwrap();
+            drop(thread);
+        } else {
+            let error = result
+                .err()
+                .expect("thread state allocation must return ENOMEM");
+            assert_eq!(error.linux_errno(), syscalls::Errno::ENOMEM);
+            assert_eq!(attempts, failure + 1);
+        }
+        assert!(
+            retired.upgrade().is_none(),
+            "failed thread state retained process ownership"
+        );
+        drop(reservation);
+        attempts
+    };
+    let attempts = attempt(usize::MAX);
+    assert!(attempts > 0);
+    for failure in 0..attempts {
+        attempt(failure);
     }
 }

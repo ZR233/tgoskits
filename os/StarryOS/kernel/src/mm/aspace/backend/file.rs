@@ -9,7 +9,7 @@ use alloc::{
 use ax_fs_ng::{
     file::{
         CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachePageIdentity,
-        CachedFileIdentity, CachedPagePin,
+        CachedFileIdentity, CachedPageBacking, CachedPagePin,
     },
     vfs::{CachedFile, FileFlags},
 };
@@ -21,7 +21,7 @@ use axfs_ng_vfs::Location;
 use super::{
     super::{
         EvictMappingOutcome,
-        lifecycle::{RmapMmLookupError, pin_mm_for_rmap},
+        lifecycle::{RmapMmLookupError, pin_mm_for_cache_invalidation},
         objects::{EvictionError, FrameLease, PageId, PageObject, PageState},
         vma::{
             FileSource, MappingId, MappingSource, PageOffset, PageSizePolicy, VmaDescriptor,
@@ -32,7 +32,7 @@ use super::{
     PopulateRequest, PreparedPteOwner, ProviderPublication, PteMaterialization, RssKind,
     occupied_leaf_ranges, pages_in,
 };
-use crate::{StarryError, StarryResult, mm::flush_tlb_range_sync, sync::Mutex};
+use crate::{StarryError, StarryResult, sync::Mutex};
 
 #[doc(hidden)]
 pub struct FileBackendInner {
@@ -83,11 +83,24 @@ impl FilePageEntry {
 #[derive(Default)]
 struct FilePageIndex {
     pages: BTreeMap<u32, FilePageEntry>,
+    /// Models the last retired slot releasing its owner at lookup handoff.
+    #[cfg(all(test, axtest))]
+    retiring_lookup_page: Option<Arc<PageObject>>,
 }
 
 impl FilePageIndex {
-    fn prune_stale(&mut self) {
-        self.pages.retain(|_, entry| entry.page().is_some());
+    /// Holds one upgraded identity through validation and publication. A
+    /// separate liveness check cannot prevent the last slot from exiting.
+    /// Expired entries are removed on lookup; dropping the domain releases
+    /// untouched tombstones without a full file scan on every page fault.
+    fn retain_page(&mut self, page_number: u32) -> Option<Arc<PageObject>> {
+        let page = self.pages.get(&page_number).and_then(FilePageEntry::page);
+        #[cfg(all(test, axtest))]
+        drop(self.retiring_lookup_page.take());
+        if page.is_none() {
+            self.pages.remove(&page_number);
+        }
+        page
     }
 
     fn reserve_publication(
@@ -96,10 +109,12 @@ impl FilePageIndex {
         page_number: u32,
         pin: CachedPagePin,
     ) -> StarryResult<Arc<PageObject>> {
-        self.prune_stale();
         let paddr = PhysAddr::from_usize(pin.paddr());
-        if let Some(entry) = self.pages.get_mut(&page_number) {
-            let page = entry.page().ok_or(StarryError::BadState)?;
+        if let Some(page) = self.retain_page(page_number) {
+            let entry = self
+                .pages
+                .get_mut(&page_number)
+                .expect("retained identity remains indexed");
             if entry.file_epoch() > file_epoch {
                 return Err(StarryError::ResourceBusy);
             }
@@ -141,7 +156,12 @@ impl FilePageIndex {
             return Ok(page);
         }
 
-        let frame = FrameLease::borrowed(paddr, PAGE_SIZE_4K, None).ok_or(StarryError::BadState)?;
+        let source = Arc::new(CachedFilePage {
+            backing: pin.backing(),
+            page_number,
+        });
+        let frame =
+            FrameLease::borrowed(paddr, PAGE_SIZE_4K, Some(source)).ok_or(StarryError::BadState)?;
         let page = PageObject::new_present_with_resident_kind(
             PageId::allocate(),
             frame,
@@ -167,11 +187,13 @@ impl FilePageIndex {
         page_number: u32,
         paddr: PhysAddr,
     ) -> StarryResult<Option<Arc<PageObject>>> {
-        self.prune_stale();
-        let Some(entry) = self.pages.get(&page_number) else {
+        let Some(page) = self.retain_page(page_number) else {
             return Ok(None);
         };
-        let page = entry.page().ok_or(StarryError::BadState)?;
+        let entry = self
+            .pages
+            .get(&page_number)
+            .expect("retained identity remains indexed");
         if entry.file_epoch() > file_epoch || page.frame().paddr() != paddr {
             return Err(StarryError::BadState);
         }
@@ -231,14 +253,13 @@ impl FilePageIndex {
         }
         let pin = pins.pop().ok_or(StarryError::BadState)?;
         if pins.is_empty() {
-            if page.mapping_refs() == 0 {
-                self.pages.remove(&page_number);
-            } else {
-                *entry = FilePageEntry::Published {
-                    file_epoch: *file_epoch,
-                    page: Arc::downgrade(page),
-                };
-            }
+            // A canceled materialization still retains its PageObject until
+            // cleanup returns. Preserve its canonical identity for a racing
+            // retry without retaining either a frame owner or a cache pin.
+            *entry = FilePageEntry::Published {
+                file_epoch: *file_epoch,
+                page: Arc::downgrade(page),
+            };
         }
         Ok(Some(pin))
     }
@@ -249,9 +270,11 @@ impl FilePageIndex {
         page_number: u32,
         page: &Arc<PageObject>,
     ) -> StarryResult {
-        self.prune_stale();
-        if let Some(entry) = self.pages.get_mut(&page_number) {
-            let current = entry.page().ok_or(StarryError::BadState)?;
+        if let Some(current) = self.retain_page(page_number) {
+            let entry = self
+                .pages
+                .get_mut(&page_number)
+                .expect("retained identity remains indexed");
             if !Arc::ptr_eq(&current, page) || entry.file_epoch() > file_epoch {
                 return Err(StarryError::BadState);
             }
@@ -293,9 +316,17 @@ impl FilePageIndex {
     }
 }
 
-struct FilePageDomain {
+/// Provider capability retained by a PageObject through mapping retirement.
+pub(super) struct CachedFilePage {
+    pub(super) backing: CachedPageBacking,
+    pub(super) page_number: u32,
+}
+
+pub(super) struct FilePageDomain {
     identity: CachedFileIdentity,
-    pages: Mutex<FilePageIndex>,
+    // Every transition names one page. Its identity and publication pins must
+    // share one shard, while unrelated file pages can progress independently.
+    pages: [Mutex<FilePageIndex>; 16],
 }
 
 type FilePageDomains = BTreeMap<CachedFileIdentity, Weak<FilePageDomain>>;
@@ -304,7 +335,7 @@ static FILE_PAGE_DOMAINS: LazyLock<Mutex<FilePageDomains>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 impl FilePageDomain {
-    fn get_or_create(cache: &CachedFile) -> StarryResult<Arc<Self>> {
+    pub(super) fn get_or_create(cache: &CachedFile) -> StarryResult<Arc<Self>> {
         let identity = cache.identity();
         let domain = {
             let mut domains = FILE_PAGE_DOMAINS.lock();
@@ -314,7 +345,7 @@ impl FilePageDomain {
             } else {
                 let domain = Arc::new(Self {
                     identity,
-                    pages: Mutex::new(FilePageIndex::default()),
+                    pages: core::array::from_fn(|_| Mutex::new(FilePageIndex::default())),
                 });
                 domains.insert(identity, Arc::downgrade(&domain));
                 domain
@@ -325,15 +356,18 @@ impl FilePageDomain {
         Ok(domain)
     }
 
-    fn reserve_page(
+    fn page_index(&self, page_number: u32) -> &Mutex<FilePageIndex> {
+        &self.pages[page_number as usize % self.pages.len()]
+    }
+
+    pub(super) fn reserve_page(
         &self,
         file_epoch: u64,
         page_number: u32,
         pin: CachedPagePin,
     ) -> StarryResult<Arc<PageObject>> {
-        self.pages
-            .lock()
-            .reserve_publication(file_epoch, page_number, pin)
+        let mut pages = self.page_index(page_number).lock();
+        pages.reserve_publication(file_epoch, page_number, pin)
     }
 
     fn resolve_page(
@@ -342,36 +376,45 @@ impl FilePageDomain {
         page_number: u32,
         paddr: PhysAddr,
     ) -> StarryResult<Option<Arc<PageObject>>> {
-        self.pages.lock().resolve(file_epoch, page_number, paddr)
+        self.page_index(page_number)
+            .lock()
+            .resolve(file_epoch, page_number, paddr)
     }
 
-    fn finish_page_publication(
+    pub(super) fn finish_page_publication(
         &self,
         file_epoch: u64,
+        page_number: u32,
+        page: &Arc<PageObject>,
+    ) -> StarryResult {
+        let pin = {
+            let mut pages = self.page_index(page_number).lock();
+            pages.finish_publication(file_epoch, page_number, page)?
+        };
+        drop(pin);
+        Ok(())
+    }
+
+    pub(super) fn cancel_page_publication(
+        &self,
         page_number: u32,
         page: &Arc<PageObject>,
     ) -> StarryResult {
         let pin = self
-            .pages
+            .page_index(page_number)
             .lock()
-            .finish_publication(file_epoch, page_number, page)?;
+            .cancel_publication(page_number, page)?;
         drop(pin);
         Ok(())
     }
 
-    fn cancel_page_publication(&self, page_number: u32, page: &Arc<PageObject>) -> StarryResult {
-        let pin = self.pages.lock().cancel_publication(page_number, page)?;
-        drop(pin);
-        Ok(())
-    }
-
-    fn ensure_page_identity(
+    pub(super) fn ensure_page_identity(
         &self,
         file_epoch: u64,
         page_number: u32,
         page: &Arc<PageObject>,
     ) -> StarryResult {
-        self.pages
+        self.page_index(page_number)
             .lock()
             .ensure_identity(file_epoch, page_number, page)
     }
@@ -395,7 +438,7 @@ impl FilePageDomain {
         };
         if page.state() == PageState::Retired && page.mapping_refs() == 0 {
             return if self
-                .pages
+                .page_index(identity.page_number())
                 .lock()
                 .remove_retired(identity.page_number(), &page)
             {
@@ -423,8 +466,19 @@ impl FilePageDomain {
             }
         };
         for key in mappings {
-            let pin = match pin_mm_for_rmap(key.space_id) {
-                Ok(pin) => pin,
+            let pin = match pin_mm_for_cache_invalidation(key.space_id) {
+                Ok(Some(pin)) => pin,
+                Ok(None) => continue,
+                Err(RmapMmLookupError::Gone)
+                    if page
+                        .rmap
+                        .try_snapshot()
+                        .is_ok_and(|keys| !keys.contains(&key)) =>
+                {
+                    // Reclaim may finish and unregister after the rmap snapshot.
+                    // The exact key must also be gone before skipping it.
+                    continue;
+                }
                 Err(RmapMmLookupError::Gone | RmapMmLookupError::Busy) => {
                     let _ = lease.cancel();
                     return CacheMappingResult::Busy;
@@ -434,7 +488,7 @@ impl FilePageDomain {
                 let _ = lease.cancel();
                 return CacheMappingResult::Busy;
             };
-            match aspace.evict_file_mapping_slot(key, &page) {
+            match aspace.evict_mapping_slot(key, &page) {
                 Ok(EvictMappingOutcome::Complete) => {}
                 Ok(EvictMappingOutcome::PublishedPendingTlb) => {
                     drop(lease);
@@ -457,7 +511,7 @@ impl FilePageDomain {
         match lease.retire() {
             Ok(()) => {
                 if self
-                    .pages
+                    .page_index(identity.page_number())
                     .lock()
                     .remove_retired(identity.page_number(), &page)
                 {
@@ -491,8 +545,17 @@ impl FilePageDomain {
             }
         };
         for key in mappings {
-            let pin = match pin_mm_for_rmap(key.space_id) {
-                Ok(pin) => pin,
+            let pin = match pin_mm_for_cache_invalidation(key.space_id) {
+                Ok(Some(pin)) => pin,
+                Ok(None) => continue,
+                Err(RmapMmLookupError::Gone)
+                    if page
+                        .rmap
+                        .try_snapshot()
+                        .is_ok_and(|keys| !keys.contains(&key)) =>
+                {
+                    continue;
+                }
                 Err(_) => {
                     let _ = lease.cancel();
                     return CacheMappingResult::Busy;
@@ -502,7 +565,7 @@ impl FilePageDomain {
                 let _ = lease.cancel();
                 return CacheMappingResult::Busy;
             };
-            if let Err(error) = aspace.protect_file_mapping_slot(key, &page) {
+            if let Err(error) = aspace.protect_mapping_slot(key, &page) {
                 let _ = lease.cancel();
                 return if matches!(
                     error,
@@ -595,6 +658,19 @@ impl FileBackendInner {
 /// File-backed mapping backend.
 #[derive(Clone)]
 pub struct FileBackend(Arc<FileBackendInner>);
+
+pub(super) struct FileRollbackOwner {
+    backend: FileBackend,
+    va: VirtAddr,
+    page: Arc<PageObject>,
+}
+
+impl FileRollbackOwner {
+    pub(super) fn complete(self) -> StarryResult {
+        self.backend.cancel_page_publication(self.va, &self.page)
+    }
+}
+
 impl FileBackend {
     fn with_coordinates(&self, start: VirtAddr, offset_page: u32) -> Self {
         Self(Arc::new(FileBackendInner {
@@ -689,6 +765,14 @@ impl FileBackend {
         self.0.cancel_page_publication(va, page)
     }
 
+    fn rollback_owner(&self, va: VirtAddr, page: Arc<PageObject>) -> FileRollbackOwner {
+        FileRollbackOwner {
+            backend: self.clone(),
+            va,
+            page,
+        }
+    }
+
     pub(crate) fn ensure_page_identity(
         &self,
         va: VirtAddr,
@@ -730,6 +814,27 @@ impl FileBackend {
             .offset_page
             .checked_add(page_delta)
             .is_some_and(|page| self.0.cache.is_page_cached(page))
+    }
+
+    pub(crate) fn willneed_prefetch_lease(
+        &self,
+        range: VirtAddrRange,
+    ) -> Option<super::CachedFilePrefetchLease> {
+        if range.is_empty() {
+            return None;
+        }
+        let local_start = range.start.as_usize().checked_sub(self.0.start.as_usize())?;
+        let local_end = range.end.as_usize().checked_sub(self.0.start.as_usize())?;
+        let start_pn_u64 =
+            u64::from(self.0.offset_page).checked_add((local_start / PAGE_SIZE_4K) as u64)?;
+        let end_pn_u64 =
+            u64::from(self.0.offset_page).saturating_add(local_end.div_ceil(PAGE_SIZE_4K) as u64);
+        if start_pn_u64 >= u64::from(u32::MAX) {
+            return None;
+        }
+        let start_pn = start_pn_u64 as u32;
+        let end_pn = end_pn_u64.min(u64::from(u32::MAX)) as u32;
+        super::CachedFilePrefetchLease::new(self.0.cache.clone(), start_pn, end_pn)
     }
 
     /// Byte offset into the backing file for a virtual address inside this
@@ -875,8 +980,13 @@ impl MappingExecution for FileBackend {
         Ok(PteMaterialization::empty())
     }
 
-    fn unmap(&self, range: VirtAddrRange, pt: &mut PageTable) -> StarryResult {
-        let provider_rollback = !super::tlb_retire_is_deferred();
+    fn unmap(
+        &self,
+        range: VirtAddrRange,
+        context: &mut super::MappingMutationContext,
+        pt: &mut PageTable,
+    ) -> StarryResult {
+        let provider_rollback = !context.backend_owners_deferred();
         for (addr, expected_size) in occupied_leaf_ranges(range, pt)? {
             if expected_size != PAGE_SIZE_4K {
                 return Err(StarryError::BadState);
@@ -891,39 +1001,34 @@ impl MappingExecution for FileBackend {
             // sleeping file-page domain while a PTE stripe/structure cursor
             // may be held.  Non-deferred calls are unpublished-map rollback
             // and retain the provider reservation that must be cancelled.
-            let rollback_page = if provider_rollback {
+            let rollback_owner = if provider_rollback {
                 Some(
-                    self.0
-                        .page_object_for_va(addr, expected_paddr)
-                        .ok_or(StarryError::BadState)?,
+                    self.rollback_owner(
+                        addr,
+                        self.0
+                            .page_object_for_va(addr, expected_paddr)
+                            .ok_or(StarryError::BadState)?,
+                    ),
                 )
             } else {
                 None
             };
-            match pt.unmap_page(addr) {
-                Ok((paddr, _, page_size)) => {
+            match pt.unmap_page_deferred(addr) {
+                Ok((paddr, _, page_size, deferred)) => {
+                    context.record_unmap(deferred);
+                    if let Some(owner) = rollback_owner {
+                        context.defer_file_cleanup(owner);
+                    }
                     if page_size != PAGE_SIZE_4K {
                         return Err(StarryError::BadState);
                     }
                     if expected_paddr != paddr {
                         return Err(StarryError::BadState);
                     }
-                    // The outer mutation normally holds a CachedPagePin until
-                    // its receipt is acknowledged.  Standalone rollback or
-                    // teardown callers have no such epoch batch and therefore
-                    // retain the immediate invalidation fallback.
-                    if provider_rollback {
-                        flush_tlb_range_sync(addr, page_size)?;
-                    }
-                    // MappingSlot/rmap is the sole installed-mapping owner.  A
-                    // reservation can still exist when an outer transaction is
-                    // rolling back before slot publication; canceling it here
-                    // releases the corresponding CachedPagePin.  Published
-                    // entries make this an idempotent no-op and are detached by
-                    // the outer address-space mutation.
-                    if let Some(page) = rollback_page {
-                        self.0.cancel_page_publication(addr, &page)?;
-                    }
+                    // MappingSlot/rmap is the sole installed-mapping owner.
+                    // Rollback-only reservations are canceled by the context
+                    // after synchronous invalidation, while published owners
+                    // remain attached to the outer address-space receipt.
                 }
                 Err(PagingError::NotMapped) => return Err(StarryError::BadState),
                 Err(err) => {
@@ -947,6 +1052,7 @@ impl MappingExecution for FileBackend {
     fn prepare_fault(
         &self,
         _space_id: super::super::AddressSpaceId,
+        _mm_pin: Option<&super::super::MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
@@ -1084,6 +1190,7 @@ impl MappingExecution for FileBackend {
                             .page_object_for_va(addr, paddr)
                             .ok_or(StarryError::BadState)?;
                         self.0.cache.mark_mmap_dirty_page(pn)?;
+                        page.prepare_executable_mapping(paddr, PAGE_SIZE_4K, flags);
                         if pt.remap_page(addr, paddr, flags)? != PAGE_SIZE_4K {
                             return Err(StarryError::BadState);
                         }
@@ -1112,6 +1219,7 @@ impl MappingExecution for FileBackend {
                     let page_pin = self.0.cache.pin_page_or_insert(pn)?;
                     let paddr = PhysAddr::from(page_pin.paddr());
                     let page_object = self.0.get_or_create_page_object(pn, page_pin)?;
+                    page_object.prepare_executable_mapping(paddr, PAGE_SIZE_4K, map_flags);
                     if let Err(error) = pt.map_page(addr, paddr, PAGE_SIZE_4K, map_flags) {
                         self.0.cancel_page_publication(addr, &page_object)?;
                         return Err(error.into());
@@ -1195,6 +1303,7 @@ impl MappingOperation {
         }
         let offset_page =
             u32::try_from(offset / PAGE_SIZE_4K).map_err(|_| StarryError::InvalidInput)?;
+        let mount_use = cache.location().mountpoint().acquire_use()?;
         let page_domain = FilePageDomain::get_or_create(&cache)?;
         let inner = Arc::new(FileBackendInner {
             mapping_id: allocate_mapping_id(),
@@ -1205,7 +1314,7 @@ impl MappingOperation {
             cache,
             flags,
         });
-        Ok(Self::from_file(FileBackend(inner)))
+        Ok(Self::from_file(FileBackend(inner)).with_mount_use(mount_use))
     }
 }
 
@@ -1213,15 +1322,20 @@ impl MappingOperation {
 fn independent_file_backends_share_page_object_for_test() -> bool {
     use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
 
-    let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-    let entry = memory_fs.create_anonymous_file(
-        "file-page-object-domain",
-        NodePermission::from_bits_truncate(0o600),
-        0,
-        0,
-    );
+    use super::super::{AddressSpaceId, MappingSlot, PageOrder};
+
+    let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+    let entry = memory_fs
+        .create_anonymous_file(
+            "file-page-object-domain",
+            NodePermission::from_bits_truncate(0o600),
+            0,
+            0,
+        )
+        .unwrap();
     let cache =
         CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry)).unwrap();
+    cache.write_at(&[0x41; PAGE_SIZE_4K][..], 0).unwrap();
     let first_start = VirtAddr::from_usize(0x4000_0000);
     let second_start = VirtAddr::from_usize(0x5000_0000);
     let first_operation =
@@ -1239,20 +1353,68 @@ fn independent_file_backends_share_page_object_for_test() -> bool {
     let first_page = first.0.get_or_create_page_object(0, first_pin).unwrap();
     let second_page = second.0.get_or_create_page_object(0, second_pin).unwrap();
 
-    first.cache().identity() == second.cache().identity() && Arc::ptr_eq(&first_page, &second_page)
+    assert_eq!(first.cache().identity(), second.cache().identity());
+    assert!(Arc::ptr_eq(&first_page, &second_page));
+    let slot = MappingSlot::new(
+        first.0.mapping_id,
+        AddressSpaceId::allocate(),
+        first_start,
+        PageOrder::BASE,
+        first_page.clone(),
+        Some(RssKind::File),
+    );
+    assert!(slot.publish());
+    first
+        .0
+        .finish_page_publication(first_start, &first_page)
+        .unwrap();
+    second
+        .0
+        .finish_page_publication(second_start, &second_page)
+        .unwrap();
+    assert!(slot.detach());
+    drop(slot);
+    drop(second_page);
+    first
+        .0
+        .page_domain
+        .page_index(0)
+        .lock()
+        .retiring_lookup_page = Some(first_page);
+    let replacement_pin = cache.pin_read_page(0).unwrap().unwrap();
+    let expected_frame = replacement_pin.paddr();
+    let replacement = first
+        .0
+        .get_or_create_page_object(0, replacement_pin)
+        .unwrap();
+    assert_eq!(replacement.frame().paddr().as_usize(), expected_frame);
+    let source = replacement.frame().provider::<CachedFilePage>().unwrap();
+    let mut bytes = [0; PAGE_SIZE_4K];
+    source
+        .backing
+        .copy_to(core::io::BorrowedBuf::from(&mut bytes[..]).unfilled())
+        .unwrap();
+    assert_eq!(bytes, [0x41; PAGE_SIZE_4K]);
+    first
+        .0
+        .cancel_page_publication(first_start, &replacement)
+        .unwrap();
+    true
 }
 
 #[cfg(all(axtest, test))]
 fn evicting_file_page_rejects_publication_as_retry_for_test() -> bool {
     use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
 
-    let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-    let entry = memory_fs.create_anonymous_file(
-        "file-page-eviction-retry",
-        NodePermission::from_bits_truncate(0o600),
-        0,
-        0,
-    );
+    let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+    let entry = memory_fs
+        .create_anonymous_file(
+            "file-page-eviction-retry",
+            NodePermission::from_bits_truncate(0o600),
+            0,
+            0,
+        )
+        .unwrap();
     let cache =
         CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry)).unwrap();
     let operation = MappingOperation::new_file(

@@ -15,7 +15,7 @@ use anyhow::Context;
 use ostool::run::qemu::QemuConfig;
 
 use super::{ArceOS, build};
-use crate::{context::ResolvedBuildRequest, test::qemu as qemu_test};
+use crate::{context::ResolvedBuildRequest, execution::qemu as qemu_test};
 
 const DEFAULT_FAT32_ROOTFS_SIZE: &str = "64M";
 
@@ -122,19 +122,42 @@ fn run_fat32_creation_command(command: &mut StdCommand) -> anyhow::Result<()> {
 /// Resolves an explicit ArceOS rootfs CLI value into a concrete path.
 pub(crate) fn resolve_explicit_rootfs(
     workspace_root: &Path,
+    target_dir: &Path,
     arch: &str,
     rootfs: PathBuf,
 ) -> anyhow::Result<PathBuf> {
-    crate::image::storage::resolve_rootfs_path(workspace_root, arch, rootfs)
+    crate::image::storage::resolve_rootfs_path(workspace_root, target_dir, arch, rootfs)
+}
+
+/// Ensures any managed `rootfs-*.img` images referenced by an ArceOS QEMU config are available.
+pub(crate) async fn ensure_managed_qemu_rootfs_images(
+    workspace_root: &Path,
+    target_dir: &Path,
+    arch: &str,
+    qemu: &QemuConfig,
+) -> anyhow::Result<()> {
+    let mut seen = BTreeSet::new();
+    for image in crate::rootfs::qemu::drive_file_paths(qemu) {
+        if image
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rootfs-") && name.ends_with(".img"))
+            && seen.insert(image.clone())
+        {
+            ensure_rootfs_ready(workspace_root, target_dir, arch, &image).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Ensures a managed ArceOS rootfs image is available before launch.
 pub(crate) async fn ensure_rootfs_ready(
     workspace_root: &Path,
+    target_dir: &Path,
     arch: &str,
     rootfs: &Path,
 ) -> anyhow::Result<()> {
-    crate::image::storage::ensure_managed_rootfs(workspace_root, arch, rootfs).await
+    crate::image::storage::ensure_managed_rootfs(workspace_root, target_dir, arch, rootfs).await
 }
 
 /// Patches a QEMU config so it boots with the selected ArceOS rootfs image.
@@ -154,10 +177,21 @@ pub(super) async fn qemu_with_explicit_rootfs(
     request: ResolvedBuildRequest,
     rootfs: PathBuf,
 ) -> anyhow::Result<()> {
-    let rootfs = resolve_explicit_rootfs(arceos.app.workspace_root(), &request.arch, rootfs)?;
-    ensure_rootfs_ready(arceos.app.workspace_root(), &request.arch, &rootfs).await?;
+    let rootfs = resolve_explicit_rootfs(
+        arceos.app.workspace_root(),
+        arceos.app.target_dir(),
+        &request.arch,
+        rootfs,
+    )?;
+    ensure_rootfs_ready(
+        arceos.app.workspace_root(),
+        arceos.app.target_dir(),
+        &request.arch,
+        &rootfs,
+    )
+    .await?;
     arceos.app.set_debug_mode(request.debug)?;
-    let cargo = build::load_cargo_config(&request)?;
+    let cargo = build::load_cargo_config(&request, arceos.app.workspace_context())?;
     let mut qemu = arceos
         .load_qemu_config(&request, &cargo)
         .await?
@@ -166,6 +200,10 @@ pub(super) async fn qemu_with_explicit_rootfs(
     qemu_test::apply_smp_qemu_arg(&mut qemu, request.smp);
     arceos
         .app
-        .qemu(cargo, request.build_info_path, Some(qemu))
+        .qemu(
+            cargo,
+            request.config_path().map(Path::to_path_buf),
+            Some(qemu),
+        )
         .await
 }

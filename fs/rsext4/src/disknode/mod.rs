@@ -14,6 +14,8 @@ pub use extent::{Ext4Extent, Ext4ExtentHeader, Ext4ExtentIdx};
 pub use inode::Ext4Inode;
 pub use time::{Ext4TimeSpec, Ext4Timestamp};
 
+#[cfg(kani)]
+mod verification;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +99,35 @@ mod tests {
     }
 
     #[test]
+    fn device_number_roundtrip_preserves_migrated_adapter_boundaries() {
+        for (major, minor) in [(1, 3), (255, 255), (0, 0), (1, 256), (1, 1040), (8, 511)] {
+            let expected = DeviceNumber::new(major, minor).unwrap();
+            let mut inode = Ext4Inode {
+                i_mode: Ext4Inode::S_IFCHR | 0o600,
+                ..Default::default()
+            };
+            inode.set_device_number(expected).unwrap();
+            assert_eq!(inode.device_number().unwrap(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn literal_linux_device_encodings_decode_without_the_encoder() {
+        for (legacy, modern, major, minor) in [(259, 0, 1, 3), (0, 0x100100, 1, 256)] {
+            let mut inode = Ext4Inode {
+                i_mode: Ext4Inode::S_IFBLK | 0o600,
+                ..Default::default()
+            };
+            inode.i_block[0] = legacy;
+            inode.i_block[1] = modern;
+            assert_eq!(
+                inode.device_number().unwrap(),
+                Some(DeviceNumber::new(major, minor).unwrap())
+            );
+        }
+    }
+
+    #[test]
     fn chmod_preserves_inode_type_bits() {
         let mut inode = Ext4Inode::default();
         inode.set_mode_full(Ext4Inode::S_IFREG | Ext4Inode::S_ISUID | 0o755);
@@ -109,12 +140,54 @@ mod tests {
 
     #[test]
     fn extra_timestamp_roundtrip_works_when_extra_fields_fit() {
-        let mut inode = Ext4Inode::empty_for_reuse(32);
-        let ts = Ext4Timestamp::new((1_i64 << 33) + 17, 123_456_789);
-
-        inode.set_mtime_ts(Ext4Inode::LARGE_INODE_SIZE, ts);
-
-        assert_eq!(inode.mtime_ts(Ext4Inode::LARGE_INODE_SIZE), ts);
+        let minimum = i64::from(i32::MIN);
+        let maximum = i64::from(i32::MAX) + (3_i64 << 32);
+        let fractional = 123_456_789;
+        let cases = [
+            (
+                Ext4Timestamp::new((1_i64 << 33) + 7, fractional),
+                Ext4Timestamp::new((1_i64 << 33) + 7, fractional),
+            ),
+            (
+                Ext4Timestamp::new(-1, fractional),
+                Ext4Timestamp::new(-1, fractional),
+            ),
+            (
+                Ext4Timestamp::new(minimum, fractional),
+                Ext4Timestamp::new(minimum, 0),
+            ),
+            (
+                Ext4Timestamp::new(maximum, fractional),
+                Ext4Timestamp::new(maximum, 0),
+            ),
+            (
+                Ext4Timestamp::new(minimum - 1, fractional),
+                Ext4Timestamp::new(minimum, 0),
+            ),
+            (
+                Ext4Timestamp::new(maximum + 1, fractional),
+                Ext4Timestamp::new(maximum, 0),
+            ),
+            (
+                Ext4Timestamp::new(i64::MIN, fractional),
+                Ext4Timestamp::new(minimum, 0),
+            ),
+            (
+                Ext4Timestamp::new(i64::MAX, fractional),
+                Ext4Timestamp::new(maximum, 0),
+            ),
+        ];
+        for (requested, expected) in cases {
+            let mut inode = Ext4Inode::empty_for_reuse(256);
+            inode.set_atime_ts(Ext4Inode::LARGE_INODE_SIZE, requested);
+            inode.set_mtime_ts(Ext4Inode::LARGE_INODE_SIZE, requested);
+            inode.set_ctime_ts(Ext4Inode::LARGE_INODE_SIZE, requested);
+            inode.set_crtime_ts(Ext4Inode::LARGE_INODE_SIZE, requested);
+            assert_eq!(inode.atime_ts(Ext4Inode::LARGE_INODE_SIZE), expected);
+            assert_eq!(inode.mtime_ts(Ext4Inode::LARGE_INODE_SIZE), expected);
+            assert_eq!(inode.ctime_ts(Ext4Inode::LARGE_INODE_SIZE), expected);
+            assert_eq!(inode.crtime_ts(Ext4Inode::LARGE_INODE_SIZE), Some(expected));
+        }
     }
 
     #[test]

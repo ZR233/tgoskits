@@ -7,7 +7,7 @@ args = [
     "-device",
     "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
     "-drive",
-    "id=disk0,if=none,format=raw,file=${workspace}/tmp/axbuild/rootfs/rootfs-x86_64-nix.img",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-nix.img",
     "-device",
     "virtio-net-pci,netdev=net0",
     "-netdev",
@@ -16,9 +16,6 @@ args = [
 # The std/PIC Starry image must use the x86_64 UEFI handoff instead of direct -kernel loading.
 uefi = true
 to_bin = true
-shell_prefix = "root@starry:"
-shell_init_cmd = "exec /usr/bin/test_nix.sh"
-success_regex = ["(?m)^NIX_APP_TESTS_PASSED\\s*$"]
 fail_regex = [
     '(?i)\bpanic(?:ked)?\b',
     '(?i)\bfatal\b',
@@ -29,3 +26,8 @@ fail_regex = [
     "(?m)^NIX_SANDBOX_ERROR:",
 ]
 timeout = 1800
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "exec /usr/bin/test_nix.sh --ci"
+success_regex = ["(?m)^NIX_APP_TESTS_PASSED\\s*$"]

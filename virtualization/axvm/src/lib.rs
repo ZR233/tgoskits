@@ -15,7 +15,8 @@
 //! This crate provides a minimal VM monitor (VMM) for running guest VMs.
 //!
 //! This crate contains:
-//! - [`AxVM`]: The main structure representing a VM.
+//! - [`VmManager`]: VM instance creation and registry ownership.
+//! - [`VmHandle`]: lifecycle requests and immutable observations.
 
 #![cfg_attr(any(test, target_arch = "aarch64"), feature(once_cell_try))]
 
@@ -26,16 +27,22 @@ mod arch;
 mod architecture;
 pub mod boot;
 mod configured;
+mod control;
+mod engine;
 mod error;
+mod guest_memory;
 pub mod host;
+mod identity;
 pub mod irq;
 pub mod layout;
 pub mod lifecycle;
 pub mod machine;
 mod manager;
 mod npt;
+mod operation;
 mod percpu;
 mod runtime;
+mod services;
 mod sync;
 mod task;
 mod vcpu;
@@ -44,37 +51,86 @@ mod vm;
 pub mod config;
 
 pub use ax_cpumask::CpuMask;
-pub use axdevice::{SerialBackend, SerialBackendFactory};
+pub use ax_std::os::arceos::task::sched::{RtPriority, SchedulePolicy};
+pub use axdevice::{IvshmemLinkRegistry, PollableDeviceOps, SerialBackend, SerialBackendFactory};
 pub use axvm_types::{
     AccessWidth, GuestPhysAddr, HostPhysAddr, InterruptTriggerMode, MappingFlags, Port, SysRegAddr,
-    VMId, VmVcpuState,
+    VMId, VmBackendError, VmVcpuState,
 };
 pub use configured::{
     ConfiguredDeviceCatalog, ConfiguredDeviceError, ConfiguredModelConstructor,
     ConfiguredModelRegistration, DefaultVirtualDeviceIntent, DeviceInstantiationContext,
-    FixedDeviceBindings, FixedWiredBinding,
+    FixedDeviceBindings, FixedWiredBinding, PhysicalUplink, PhysicalUplinkError,
+    VIRTUAL_CPUFREQ_MAX_PERFORMANCE, VIRTUAL_CPUFREQ_MODEL, VirtioPciFunction,
+    VirtualCpuFreqOptions, install_physical_uplink, physical_uplink_installed, reserve_host_mac,
+    switch_from_physical_rx, virtio_capabilities,
 };
 pub use error::{AxVmError, AxVmResult};
 pub(crate) use error::{ax_err, ax_err_type};
+pub use guest_memory::{GuestMemoryPort, GuestRange, MappingLease, MemoryRevision, MemoryUpdate};
 pub(crate) use host::{
     paging::HostPagingHandler,
-    task::{ThreadHandle, WaitQueue, WaitQueueHandle as HostWaitQueueHandle},
+    task::{ThreadHandle, WaitQueueHandle as HostWaitQueueHandle},
 };
-pub use lifecycle::{StopReason, VmStatus};
+pub use identity::{OperationId, RunId, VcpuInstance, VmKey};
+pub use irq::model::{
+    DeliveryToken, InterruptControllerEndpoint, InterruptSourceId, RunEpoch, SourceEvent,
+    VcpuLocalInterrupts, VcpuLocalTimer, VcpuTimerIngress,
+};
+pub use lifecycle::{RunRetirement, StopReason, VmStatus};
 pub use manager::{
-    AxvmRuntime, current_vcpu_id, current_vm_id, dispatch_current_vcpu_interrupt, get_vm_by_id,
-    get_vm_list, inject_current_vcpu_interrupt, kick_vm_vcpu, register_vm,
+    CpuObservation, DeviceObservation, GuestCpuFreqBackend, GuestCpuFreqError, MemoryObservation,
+    VmConfigSnapshot, VmCreatePlan, VmHandle, VmLifecycleSubscription, VmManager, VmSnapshot,
 };
-pub(crate) use task::{AsVCpuTask, VCpuTask};
+pub use operation::VmOperation;
+pub use runtime::queue::SignalError;
+pub use services::VcpuInterruptPort;
+pub(crate) use vm::AxVM;
 pub use vm::{
-    AxVM, AxVMRef, FwCfgDeviceConfig, PreparedMemoryLayout, VMMemoryRegion, VcpuSnapshot,
+    FwCfgDeviceConfig, HostDmaBlocker, PreparedMemoryLayout, VMMemoryRegion, VcpuSnapshot,
 };
+
+/// Returns the guest identity currently loaded on this CPU.
+pub fn current_vm_id() -> Option<VMId> {
+    vcpu::with_current_execution(|current| current.map(|context| context.vm_id()))
+}
+
+/// Returns the virtual CPU currently loaded on this CPU.
+pub fn current_vcpu_id() -> Option<usize> {
+    vcpu::with_current_execution(|current| current.map(|context| context.vcpu_id()))
+}
 
 /// The architecture-independent per-CPU type.
 pub(crate) type AxVMPerCpu = vcpu::AxPerCpu<arch::current::ArchPerCpu>;
 
 #[cfg(test)]
 mod host_link_symbols {
+    // Linux host tests link without the kernel runtime linker script and never
+    // execute supervisor trap recovery. Keep each empty table aligned and its
+    // start/end at the same non-null address; separate Rust statics would not
+    // guarantee those bounds describe an empty range.
+    #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+    core::arch::global_asm!(
+        ".pushsection .rodata.axvm_host_exception_tables, \"a\"",
+        ".balign 4",
+        ".global _ex_table_start, _ex_table_end",
+        ".global _nofault_ex_table_start, _nofault_ex_table_end",
+        "_ex_table_start:",
+        "_ex_table_end:",
+        "_nofault_ex_table_start:",
+        "_nofault_ex_table_end:",
+        ".byte 0",
+        ".popsection",
+    );
+
+    #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+    #[test]
+    fn host_image_links_cpu_trap_dependencies() {
+        // Taking the address retains the real trap entry and its recovery
+        // dependencies without executing privileged code under qemu-user.
+        std::hint::black_box(ax_cpu::boot::init_trap as fn());
+    }
+
     #[unsafe(no_mangle)]
     static STACK_SIZE: usize = 0;
     #[unsafe(no_mangle)]

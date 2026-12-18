@@ -20,7 +20,7 @@ use starry_signal::SignalInfo;
 use super::{Terminal, termios::Termios2};
 use crate::{
     StarryError, StarryResult,
-    sync::{IrqMutex, Mutex},
+    sync::{Mutex, RawSpinLock},
     task::{future::block_on, send_signal_to_process_group},
 };
 
@@ -71,6 +71,15 @@ pub trait TtyWrite: Send + Sync + 'static {
     fn open(&self) -> StarryResult<()> {
         Ok(())
     }
+
+    /// Called for every open of this side before the descriptor exists, so the
+    /// side can account for it and refuse an open it cannot serve.
+    fn opened(&self) -> StarryResult<()> {
+        Ok(())
+    }
+
+    /// Called for every close of this side, before the last-close [`Self::close`].
+    fn closing(&self) {}
 
     /// Called when the last fd referencing this writer side is closed, so the
     /// peer reader can be woken for POLLHUP/EOF. Default: no-op.
@@ -188,6 +197,13 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
         let term = self.terminal.load_termios();
         let mut sent = 0;
         let mut echo = Vec::new();
+        // Match Linux n_tty_set_termios(): switching from canonical to
+        // non-canonical mode immediately commits any buffered partial line so
+        // it is delivered in FIFO order ahead of subsequent input rather than
+        // stranded in `line_buf`.
+        if !term.canonical() && self.line_read.is_none() && !self.line_buf.is_empty() {
+            self.line_read = Some(0);
+        }
         loop {
             if let Some(offset) = &mut self.line_read {
                 let read = self.buf_tx.push_slice(&self.line_buf[*offset..]);
@@ -322,7 +338,7 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
 
 struct EchoQueue<W> {
     writer: W,
-    queue: IrqMutex<VecDeque<u8>>,
+    queue: RawSpinLock<VecDeque<u8>>,
     wake_source: Arc<PollSet>,
     dropped: AtomicUsize,
 }
@@ -331,7 +347,7 @@ impl<W: TtyWrite> EchoQueue<W> {
     fn new(writer: W, wake_source: Arc<PollSet>) -> Arc<Self> {
         Arc::new(Self {
             writer,
-            queue: IrqMutex::new(VecDeque::new()),
+            queue: RawSpinLock::new(VecDeque::new()),
             wake_source,
             dropped: AtomicUsize::new(0),
         })
@@ -343,7 +359,7 @@ impl<W: TtyWrite> EchoQueue<W> {
         }
 
         let queued = {
-            let mut queue = self.queue.lock();
+            let mut queue = self.queue.lock_irqsave();
             let space = ECHO_QUEUE_CAP.saturating_sub(queue.len());
             let queued = bytes.len().min(space);
             queue.extend(bytes[..queued].iter().copied());
@@ -369,7 +385,7 @@ impl<W: TtyWrite> EchoQueue<W> {
     }
 
     fn discard_pending(&self) {
-        self.queue.lock().clear();
+        self.queue.lock_irqsave().clear();
         self.dropped.store(0, Ordering::Release);
     }
 
@@ -377,7 +393,7 @@ impl<W: TtyWrite> EchoQueue<W> {
         let mut progressed = false;
         loop {
             let chunk = {
-                let queue = self.queue.lock();
+                let queue = self.queue.lock_irqsave();
                 if queue.is_empty() {
                     break;
                 }
@@ -393,7 +409,7 @@ impl<W: TtyWrite> EchoQueue<W> {
                 break;
             }
             {
-                let mut queue = self.queue.lock();
+                let mut queue = self.queue.lock_irqsave();
                 for _ in 0..written {
                     if queue.pop_front().is_none() {
                         break;
@@ -446,7 +462,6 @@ enum Processor<R, W> {
 pub struct LineDiscipline<R, W> {
     terminal: Arc<Terminal>,
     buf_rx: CachingCons<ReadBuf>,
-    injected_input: VecDeque<u8>,
     input_ready: Arc<PollSet>,
     worker_source: Arc<PollSet>,
     eof_ready: Arc<AtomicBool>,
@@ -454,8 +469,7 @@ pub struct LineDiscipline<R, W> {
 }
 
 impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
-    fn drive_input(reader: &Mutex<InputReader<R, W>>, input_ready: &PollSet) -> bool {
-        let mut reader = reader.lock();
+    fn drive_input_locked(reader: &mut InputReader<R, W>, input_ready: &PollSet) -> bool {
         let mut progressed = false;
         progressed |= reader.echo.drain_available();
         while reader.drain_source_into_line_buffer() {
@@ -468,6 +482,11 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         progressed
     }
 
+    fn drive_input(reader: &Mutex<InputReader<R, W>>, input_ready: &PollSet) -> bool {
+        let mut reader = reader.lock();
+        Self::drive_input_locked(&mut reader, input_ready)
+    }
+
     fn spawn_interrupt_driven_reader(
         reader: Arc<Mutex<InputReader<R, W>>>,
         input_source: Arc<PollSet>,
@@ -475,8 +494,8 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         input_ready: Arc<PollSet>,
         worker_source: Arc<PollSet>,
     ) {
-        crate::task::spawn_kernel_thread(
-            move || {
+        crate::task::kernel_thread_builder("tty-reader".into())
+            .spawn(move || {
                 let mut registrar = None::<PollRegistrar<ExclusiveConsumer>>;
                 block_on(poll_fn(|cx| {
                     if let Some(registrar) = registrar.as_mut() {
@@ -495,9 +514,8 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                     Self::drive_input(&reader, input_ready.as_ref());
                     Poll::<()>::Pending
                 }))
-            },
-            "tty-reader".into(),
-        );
+            })
+            .expect("failed to spawn kernel thread");
     }
 
     pub fn new(terminal: Arc<Terminal>, config: TtyConfig<R, W>) -> Self {
@@ -549,7 +567,6 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         Self {
             terminal,
             buf_rx,
-            injected_input: VecDeque::new(),
             input_ready,
             worker_source,
             eof_ready,
@@ -569,7 +586,6 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                 self.buf_rx.clear();
             }
         }
-        self.injected_input.clear();
         self.eof_ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -583,10 +599,30 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         writer.discard_output()
     }
 
-    pub fn inject_input(&mut self, input: &[u8]) {
-        self.injected_input.extend(input);
-        // Injected bytes are visible before waking readers.
-        unsafe { self.input_ready.wake(IoEvents::IN) };
+    fn sync_termios_update_locked(&mut self, reader: &mut InputReader<R, W>) {
+        Self::drive_input_locked(reader, self.input_ready.as_ref());
+        let term = self.terminal.load_termios();
+        let noncanon_zero_vmin =
+            !term.canonical() && term.special_char(VMIN) == 0 && term.special_char(VTIME) == 0;
+        if self.poll_read() || noncanon_zero_vmin {
+            unsafe { self.input_ready.wake(IoEvents::IN) };
+        }
+    }
+
+    /// Synchronizes line-discipline input state after a termios update
+    /// (`TCSETS*` and `TCSETS*2`).
+    ///
+    /// Leaving `ICANON` must release any partial line buffered in `line_buf`
+    /// before returning to userspace, and lowering `VMIN` (including down to
+    /// `VMIN=0, VTIME=0` with an empty buffer) or releasing buffered bytes
+    /// must wake waiting readers immediately.
+    pub fn on_termios_updated(&mut self) {
+        let Processor::InterruptDriven(reader) = &self.processor else {
+            return;
+        };
+        let reader = Arc::clone(reader);
+        let mut reader = reader.lock();
+        self.sync_termios_update_locked(&mut reader);
     }
 
     pub fn poll_read(&mut self) -> bool {
@@ -600,10 +636,10 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         if let Processor::Passive(reader, _) = &mut self.processor {
             reader.poll();
         }
-        if writer_closed || !self.injected_input.is_empty() {
+        if writer_closed {
             return true;
         }
-        let term = self.terminal.termios.lock().clone();
+        let term = self.terminal.termios.lock_irqsave().clone();
         if term.canonical() {
             return self.eof_ready.load(Ordering::Acquire) || !self.buf_rx.is_empty();
         }
@@ -626,18 +662,6 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if !self.injected_input.is_empty() {
-            let mut read = 0;
-            for slot in buf.iter_mut() {
-                if let Some(byte) = self.injected_input.pop_front() {
-                    *slot = byte;
-                    read += 1;
-                } else {
-                    break;
-                }
-            }
-            return Ok(read);
-        }
         if let Processor::Passive(reader, _) = &mut self.processor {
             reader.poll();
             let read = self.buf_rx.pop_slice(buf);
@@ -654,7 +678,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             };
         }
 
-        let term = self.terminal.termios.lock().clone();
+        let term = self.terminal.termios.lock_irqsave().clone();
         let vmin = if term.canonical() {
             1
         } else {
@@ -1063,33 +1087,13 @@ mod tests {
         echo.write_now(b"abcdef");
 
         assert_eq!(bytes.load(Ordering::Relaxed), 2);
-        assert_eq!(echo.queue.lock().len(), 4);
+        assert_eq!(echo.queue.lock_irqsave().len(), 4);
 
         budget.store(4, Ordering::Release);
         assert!(echo.drain_available());
         assert_eq!(bytes.load(Ordering::Relaxed), 6);
-        assert!(echo.queue.lock().is_empty());
+        assert!(echo.queue.lock_irqsave().is_empty());
         assert!(calls.load(Ordering::Relaxed) >= 2);
-    }
-
-    #[test]
-    fn injected_input_is_readable_immediately() {
-        let mut ldisc = LineDiscipline::new(
-            Arc::new(Terminal::default()),
-            TtyConfig {
-                reader: MockReader::new(Vec::new()),
-                writer: MockWriter,
-                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
-            },
-        );
-
-        ldisc.inject_input(b"\x1b[1;1R");
-
-        assert!(ldisc.poll_read(), "injected bytes must make tty readable");
-
-        let mut buf = [0; 6];
-        assert_eq!(ldisc.read(&mut buf).unwrap(), 6);
-        assert_eq!(&buf, b"\x1b[1;1R");
     }
 
     #[test]
@@ -1135,5 +1139,227 @@ mod tests {
         }
 
         assert_eq!(received, payload);
+    }
+
+    fn noncanonical_termios() -> super::Termios2 {
+        let term = super::Termios2::default().with_canonical(false);
+        assert!(!term.canonical());
+        term
+    }
+
+    struct ChunkedReader {
+        chunks: alloc::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl ChunkedReader {
+        fn new(chunks: &[&[u8]]) -> Self {
+            Self {
+                chunks: chunks.iter().map(|c| c.to_vec()).collect(),
+            }
+        }
+
+        fn push(&mut self, chunk: &[u8]) {
+            self.chunks.push_back(chunk.to_vec());
+        }
+    }
+
+    impl TtyRead for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> usize {
+            let Some(mut front) = self.chunks.pop_front() else {
+                return 0;
+            };
+            let n = front.len().min(buf.len());
+            buf[..n].copy_from_slice(&front[..n]);
+            if n < front.len() {
+                self.chunks.push_front(front.split_off(n));
+            }
+            n
+        }
+
+        fn discard_input(&mut self) -> StarryResult<()> {
+            self.chunks.clear();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn leaving_canonical_mode_flushes_partial_line_in_fifo_order() {
+        let terminal = Arc::new(Terminal::default());
+        let (buf_tx, mut rx) = ReadBuf::default().split();
+        let mut reader = InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[b"echo \"SQLITE"]),
+            echo: EchoQueue::new(MockWriter, Arc::new(PollSet::new())),
+            buf_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Arrives in canonical mode with no newline: stays buffered in line_buf.
+        assert!(reader.drain_source_into_line_buffer());
+        assert_eq!(rx.occupied_len(), 0);
+
+        // Switch to non-canonical mode and supply the rest of the line.
+        *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios());
+        reader.reader.push(b"_OK\"\n");
+        assert!(reader.drain_source_into_line_buffer());
+
+        let mut out = vec![0u8; 64];
+        let n = ringbuf::traits::Consumer::pop_slice(&mut rx, &mut out);
+        assert_eq!(&out[..n], b"echo \"SQLITE_OK\"\n");
+
+        // Switch back to canonical mode: line_buf must be empty (no stale prefix).
+        *terminal.termios.lock_irqsave() = Arc::new(super::Termios2::default());
+        reader.reader.push(b"next\n");
+        assert!(reader.drain_source_into_line_buffer());
+        let n = ringbuf::traits::Consumer::pop_slice(&mut rx, &mut out);
+        assert_eq!(&out[..n], b"next\n");
+    }
+
+    #[test]
+    fn leaving_canonical_mode_flushes_without_new_input_and_respects_backpressure() {
+        let terminal = Arc::new(Terminal::default());
+        let (buf_tx, mut rx) = ReadBuf::default().split();
+        let mut reader = InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[b"prefix-data"]),
+            echo: EchoQueue::new(MockWriter, Arc::new(PollSet::new())),
+            buf_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Pre-fill buf_tx so only 4 bytes of room remain.
+        let filler = vec![b'x'; BUF_SIZE - 4];
+        assert_eq!(
+            ringbuf::traits::Producer::push_slice(&mut reader.buf_tx, &filler),
+            BUF_SIZE - 4
+        );
+
+        // Read prefix into line_buf under canonical mode.
+        assert!(reader.drain_source_into_line_buffer());
+        assert_eq!(rx.occupied_len(), BUF_SIZE - 4);
+
+        // Switch to non-canonical mode with NO new bytes from the reader.
+        *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios());
+        assert!(reader.drain_source_into_line_buffer());
+        assert_eq!(rx.occupied_len(), BUF_SIZE);
+
+        // Drain the filler and first 4 bytes of the prefix.
+        let mut scratch = vec![0u8; BUF_SIZE];
+        assert_eq!(
+            ringbuf::traits::Consumer::pop_slice(&mut rx, &mut scratch),
+            BUF_SIZE
+        );
+        assert_eq!(&scratch[BUF_SIZE - 4..], b"pref");
+
+        // Even if canonical mode is re-enabled before the remainder drains,
+        // the already-committed line_read offset finishes in FIFO order.
+        *terminal.termios.lock_irqsave() = Arc::new(super::Termios2::default());
+        assert!(reader.drain_source_into_line_buffer());
+        let n = ringbuf::traits::Consumer::pop_slice(&mut rx, &mut scratch);
+        assert_eq!(&scratch[..n], b"ix-data");
+    }
+
+    struct FlagWaker(AtomicBool);
+
+    impl alloc::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn on_termios_updated_flushes_line_buf_and_wakes_vmin_zero() {
+        let terminal = Arc::new(Terminal::default());
+        let (buf_tx, buf_rx) = ReadBuf::default().split();
+        let eof_ready = Arc::new(AtomicBool::new(false));
+        let input_ready = Arc::new(PollSet::new());
+        let worker_source = Arc::new(PollSet::new());
+        let mut reader = InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[b"pending-prefix"]),
+            echo: EchoQueue::new(MockWriter, worker_source.clone()),
+            buf_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: eof_ready.clone(),
+        };
+        // Construct a dummy placeholder for the InterruptDriven variant so
+        // host unit tests (which have no ax-task runtime) can exercise
+        // `sync_termios_update_locked` directly without locking `ax_sync::Mutex`.
+        let (dummy_tx, _) = ReadBuf::default().split();
+        let placeholder = Arc::new(crate::sync::Mutex::new(InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[]),
+            echo: EchoQueue::new(MockWriter, worker_source.clone()),
+            buf_tx: dummy_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: eof_ready.clone(),
+        }));
+        let mut ldisc = LineDiscipline {
+            terminal: terminal.clone(),
+            buf_rx,
+            input_ready: input_ready.clone(),
+            worker_source,
+            eof_ready,
+            processor: super::Processor::InterruptDriven(placeholder),
+        };
+
+        // Ingest unterminated prefix while canonical: nothing readable yet.
+        assert!(reader.drain_source_into_line_buffer());
+        assert!(!ldisc.poll_read());
+
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = core::task::Waker::from(flag.clone());
+        let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
+        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+
+        // Leave ICANON and synchronize: prefix is flushed and waiter wakes.
+        *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+        ldisc.sync_termios_update_locked(&mut reader);
+        assert!(flag.0.swap(false, Ordering::AcqRel));
+        let mut out = [0u8; 32];
+        let n = ldisc.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"pending-prefix");
+
+        // Re-register on empty buffer, lower VMIN to 0: blocked reader wakes.
+        registrar.reset(&waker);
+        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+        *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios().with_vmin_vtime(0, 0));
+        ldisc.sync_termios_update_locked(&mut reader);
+        assert!(flag.0.load(Ordering::Acquire));
+        assert_eq!(ldisc.read(&mut out).unwrap(), 0);
+
+        // Passive line disciplines must ignore on_termios_updated without waking input_ready.
+        let passive_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let passive_waker = core::task::Waker::from(passive_flag.clone());
+        let mut passive_ldisc = LineDiscipline::new(
+            Arc::new(Terminal::default()),
+            TtyConfig {
+                reader: MockReader::new(b"abc".to_vec()),
+                writer: MockWriter,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+        let mut passive_reg = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&passive_waker);
+        unsafe { passive_reg.register(passive_ldisc.input_ready.as_ref(), axpoll::IoEvents::IN) };
+        passive_ldisc.on_termios_updated();
+        assert!(!passive_flag.0.load(Ordering::Acquire));
     }
 }

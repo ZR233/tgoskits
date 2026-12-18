@@ -1,3 +1,9 @@
+//! Realtek RTL8125 PCI Ethernet controller driver.
+//!
+//! The driver initializes RTL8125A/B hardware and exposes link diagnostics,
+//! serialized receive-filter control, and portable RDIF poll groups with
+//! isolated TX and RX queues.
+
 #![no_std]
 
 extern crate alloc;
@@ -5,16 +11,16 @@ extern crate alloc;
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use ax_sync::SpinLock as Mutex;
+use ax_sync::RawSpinLock;
 use descriptor::{RING_END, RxDesc, TxDesc};
 use dma_api::DeviceDma;
 use log::info;
 use mmio_api::{Mmio, MmioAddr, MmioOp};
 use queue::{QueueStart, QueueStartState, Rtl8125RxQueue, Rtl8125TxQueue};
 use rdif_eth::{
-    FixedNetControl, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
+    NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
     NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
-    NetPollGroupParts, NetPollIrqControl, NetQueueId, NetQueuePairParts, NetRearmResult,
+    NetPollGroupParts, NetPollIrqControl, NetQueueId, NetQueuePairParts, NetRearmResult, NetRxMode,
 };
 use registers::*;
 
@@ -41,68 +47,216 @@ const RX_IDLE_LOG_INTERVAL: u64 = 262_144;
 const RX_OVERFLOW_REARM_IDLE_POLLS: u64 = 2048;
 const OCP_STD_PHY_BASE: u32 = 0xa400;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChipVersion {
-    Rtl8125A,
-    Rtl8125B,
-    Unknown(u16),
+/// Per-instance RX address-filter policy and the serialization guard for this
+/// device's `RX_CONFIG` read-modify-write sequences.
+///
+/// The queue-start path, the RX-overflow rearm path, and the hypervisor control
+/// endpoint all update `RX_CONFIG::ACCEPT_*` on the same register window. One
+/// guard per instance keeps those read-modify-writes ordered, so a control
+/// request that lands between a queue read and its write cannot lose the
+/// update. An `AtomicBool` on its own stores the policy but does not serialize
+/// the surrounding register sequence.
+///
+/// The shared guard also *owns* the mapped register window, so the `Regs` raw
+/// pointer stays valid for as long as any queue owner or control endpoint holds
+/// the filter.
+pub(crate) struct RxFilter {
+    regs: Regs,
+    _mmio: Arc<Mmio>,
+    /// Receive policy for this device instance.  The default accepts the
+    /// device MAC plus multicast/broadcast traffic.
+    mode: RawSpinLock<NetRxMode>,
 }
 
+impl RxFilter {
+    pub(crate) fn new(regs: Regs, mmio: Arc<Mmio>) -> Arc<Self> {
+        Arc::new(Self {
+            regs,
+            _mmio: mmio,
+            mode: RawSpinLock::new(NetRxMode::normal()),
+        })
+    }
+
+    /// Programs the accept bits from the stored policy. Callers must hold the
+    /// guard ([`Self::program_start`], [`Self::reprogram`], or
+    /// [`Self::set_rx_mode`]) so the sequence is serialized.
+    fn program_accept(&self, mode: NetRxMode) {
+        self.regs.set_multicast_filter_all();
+        self.regs.set_rx_accept_all_unicast(matches!(
+            mode,
+            NetRxMode::AllUnicast | NetRxMode::Promiscuous
+        ));
+    }
+
+    /// Writes the plain default `RX_CONFIG` value under the guard.
+    pub(crate) fn write_default(&self) {
+        let _guard = self.mode.lock();
+        self.regs.write_default_rx_config();
+    }
+
+    /// Writes the queue-start `8125b` default `RX_CONFIG` value and then the
+    /// accept filter as one guarded unit, so a concurrent policy update is not
+    /// lost between the two writes.
+    pub(crate) fn program_start(&self) {
+        let mode = self.mode.lock();
+        self.regs.write_default_rx_config_8125b();
+        self.program_accept(*mode);
+    }
+
+    /// Reapplies the stored policy during an RX-overflow rearm, so the
+    /// per-instance decision survives every hardware restart.
+    pub(crate) fn reprogram(&self) {
+        let mode = self.mode.lock();
+        self.program_accept(*mode);
+    }
+
+    /// Records the policy and immediately applies it to hardware.
+    ///
+    /// This is what lets a hypervisor make an already-started NIC accept guest
+    /// MACs before its uplink becomes reachable: the request does not only
+    /// store a flag for the next rearm, it programs `RX_CONFIG` under the same
+    /// guard the queue owners use.
+    pub(crate) fn set_rx_mode(&self, mode: NetRxMode) -> core::result::Result<(), NetError> {
+        if matches!(mode, NetRxMode::Promiscuous) {
+            return Err(NetError::NotSupported);
+        }
+        let mut current = self.mode.lock();
+        *current = mode;
+        self.program_accept(mode);
+        self.regs.commit();
+        Ok(())
+    }
+}
+
+/// Silicon revision decoded from the RTL8125 transmit-configuration XID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipVersion {
+    /// First-generation RTL8125A silicon.
+    Rtl8125A,
+    /// Second-generation RTL8125B silicon.
+    Rtl8125B,
+    /// Unrecognized XID value reported by the controller.
+    Unknown(
+        /// Raw XID value extracted from the transmit configuration register.
+        u16,
+    ),
+}
+
+/// Snapshot of the RTL8125 hardware registers used for status and debugging.
 #[derive(Debug, Clone, Copy)]
 pub struct Rtl8125Status {
+    /// Raw PHY status register; bit 1 reports that the link is up.
     pub phy_status: u8,
+    /// Raw chip-command register containing reset, TX, and RX enable state.
     pub chip_cmd: u8,
+    /// Raw MCU status flags covering OOB, queue-empty, and link-list state.
     pub mcu: u8,
+    /// Pending interrupt status bits.
     pub intr_status: u32,
+    /// Currently enabled interrupt mask bits.
     pub intr_mask: u32,
+    /// Raw receive configuration, including DMA burst and accept filters.
     pub rx_config: u32,
+    /// Raw transmit configuration, including DMA burst and inter-frame gap.
     pub tx_config: u32,
+    /// Raw CPLUS command register with PCI/DMA and checksum options.
     pub cplus_cmd: u16,
+    /// DMA address currently programmed as the receive descriptor base.
     pub rx_desc_base: u64,
 }
 
 impl Rtl8125Status {
+    /// Returns whether the PHY status snapshot reports an active link.
     pub const fn link_up(&self) -> bool {
         phy_status_link_up(self.phy_status)
     }
 }
 
+/// Errors returned while mapping, initializing, or configuring an RTL8125.
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    /// The PCI vendor/device pair does not identify an RTL8125 controller.
     #[error("unsupported PCI id {vendor:#06x}:{device:#06x}")]
-    UnsupportedPciId { vendor: u16, device: u16 },
+    UnsupportedPciId {
+        /// PCI vendor identifier read from configuration space.
+        vendor: u16,
+        /// PCI device identifier read from configuration space.
+        device: u16,
+    },
+    /// Mapping the controller register aperture failed.
     #[error("MMIO map failed")]
-    MmioMap(#[from] mmio_api::MapError),
+    MmioMap(
+        /// Underlying MMIO mapping error.
+        #[from]
+        mmio_api::MapError,
+    ),
+    /// A DMA allocation or constraint request failed.
     #[error("DMA allocation failed")]
-    Dma(#[from] dma_api::DmaError),
+    Dma(
+        /// Underlying DMA API error.
+        #[from]
+        dma_api::DmaError,
+    ),
+    /// Neither the backup nor primary MAC register held a valid address.
     #[error("invalid MAC address")]
     InvalidMacAddress,
+    /// The controller reset bit did not clear within its polling budget.
     #[error("hardware reset timed out")]
     ResetTimeout,
+    /// A bounded wait for a hardware transition expired.
     #[error("wait for {operation} timed out")]
-    HardwareTimeout { operation: &'static str },
+    HardwareTimeout {
+        /// Short description of the hardware operation being awaited.
+        operation: &'static str,
+    },
+    /// An OCP transaction was requested for an invalid register address.
     #[error("invalid OCP register address {reg:#x}")]
-    InvalidOcpAddress { reg: u32 },
+    InvalidOcpAddress {
+        /// Rejected 32-bit OCP register address.
+        reg: u32,
+    },
 }
 
+/// Result type returned by RTL8125 operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// An initialized Realtek RTL8125 controller.
+///
+/// The value owns the mapped register window, DMA capability, detected chip
+/// revision, cached link state, and the instance-wide receive-filter guard.
+/// `NetDevice::into_parts` consumes it to publish RDIF control and queue parts.
 pub struct Rtl8125 {
     regs: Regs,
-    _mmio: Mmio,
+    _mmio: Arc<Mmio>,
     dma: DeviceDma,
     mac: [u8; 6],
     chip: ChipVersion,
     phy_ocp_base: u32,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
+    rx_filter: Arc<RxFilter>,
 }
 
 impl Rtl8125 {
+    /// Returns whether `(vendor, device)` identifies an RTL8125 controller.
+    ///
+    /// The accepted PCI identity is vendor `0x10ec` and device `0x8125`.
     pub fn check_vid_did(vendor: u16, device: u16) -> bool {
         vendor == VENDOR_ID && device == DEVICE_ID_RTL8125
     }
 
+    /// Maps, identifies, and initializes an RTL8125 controller.
+    ///
+    /// `bar_addr` and `bar_size` describe the MMIO aperture; at least the
+    /// complete RTL8125 register window is mapped regardless of smaller
+    /// caller-supplied sizes. Initialization masks interrupts, resets the
+    /// controller, loads a valid MAC address, programs receive/transmit
+    /// defaults, configures the PHY, and caches the initial link state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MmioMap`] if the register aperture cannot be mapped,
+    /// or any error produced by [`Self::init`].
     pub fn new(
         bar_addr: impl Into<MmioAddr>,
         bar_size: usize,
@@ -110,19 +264,23 @@ impl Rtl8125 {
         mmio_op: &'static dyn MmioOp,
     ) -> Result<Self> {
         mmio_api::init(mmio_op);
-        let mmio = mmio_api::ioremap(bar_addr.into(), bar_size.max(RTL8125_REGS_SIZE))?;
+        let mmio = Arc::new(mmio_api::ioremap(
+            bar_addr.into(),
+            bar_size.max(RTL8125_REGS_SIZE),
+        )?);
         let regs = Regs::new(mmio.as_nonnull_ptr());
         let xid = rtl8125_xid(regs);
         let chip = chip_version(xid);
 
         let mut dev = Self {
             regs,
+            rx_filter: RxFilter::new(regs, Arc::clone(&mmio)),
             _mmio: mmio,
             dma,
             mac: [0; 6],
             chip,
             phy_ocp_base: OCP_STD_PHY_BASE,
-            queue_start: Arc::new(Mutex::new(QueueStartState::default())),
+            queue_start: Arc::new(RawSpinLock::new(QueueStartState::default())),
             link_up: Arc::new(AtomicBool::new(false)),
         };
         dev.init()?;
@@ -143,6 +301,20 @@ impl Rtl8125 {
         Ok(dev)
     }
 
+    /// Resets and programs the controller into a running state.
+    ///
+    /// This masks and acknowledges interrupts, resets the MAC, applies chip
+    /// initialization, loads the primary MAC address, enables DMA addressing,
+    /// programs RX/TX defaults and the receive buffer limit, disables interrupt
+    /// mitigation, starts the MAC, and configures the PHY.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ResetTimeout`] if reset never completes,
+    /// [`Error::InvalidMacAddress`] if no usable MAC is present,
+    /// [`Error::HardwareTimeout`] if a bounded PHY wait expires, or
+    /// [`Error::InvalidOcpAddress`] if PHY configuration uses a bad OCP
+    /// address.
     pub fn init(&mut self) -> Result<()> {
         self.regs.write_interrupt_mask(0);
         self.ack_events(u32::MAX);
@@ -153,7 +325,7 @@ impl Rtl8125 {
         self.set_mac_address(self.mac);
         self.regs
             .configure_cplus(self.dma.info().constraints().addr_mask);
-        self.regs.write_default_rx_config();
+        self.rx_filter.write_default();
         self.regs.write_default_tx_config();
         self.regs.write_rx_max_size(RX_BUF_SIZE as u16 + 1);
         self.regs.disable_interrupt_mitigation();
@@ -162,18 +334,22 @@ impl Rtl8125 {
         Ok(())
     }
 
+    /// Returns the six-byte Ethernet MAC address assigned to this controller.
     pub fn mac_address(&self) -> [u8; 6] {
         self.mac
     }
 
+    /// Returns the silicon revision detected during initialization.
     pub fn chip_version(&self) -> ChipVersion {
         self.chip
     }
 
+    /// Reads the PHY status register and returns whether the link is up.
     pub fn poll_link(&self) -> bool {
         self.status().link_up()
     }
 
+    /// Reads and returns a diagnostic snapshot of the hardware registers.
     pub fn status(&self) -> Rtl8125Status {
         read_status(self.regs)
     }
@@ -227,6 +403,7 @@ impl NetDevice for Rtl8125 {
             phy_ocp_base: _,
             queue_start,
             link_up,
+            rx_filter,
         } = *self;
 
         let mut tx_desc = dma
@@ -277,6 +454,7 @@ impl NetDevice for Rtl8125 {
             desc: rx_desc,
             dma_mask: dma.info().constraints().addr_mask,
             start: queue_start.clone(),
+            filter: Arc::clone(&rx_filter),
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
@@ -289,7 +467,10 @@ impl NetDevice for Rtl8125 {
 
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new(DRIVER_NAME, mac),
-            control: Box::new(FixedNetControl::new(mac)),
+            control: Box::new(Rtl8125NetControl {
+                mac,
+                filter: rx_filter,
+            }),
             wifi_control: None,
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID0,
@@ -313,9 +494,30 @@ impl NetDevice for Rtl8125 {
     }
 }
 
+/// Exclusive control endpoint for one RTL8125 instance.
+///
+/// The hypervisor glue reaches the hardware RX filter through this endpoint, so
+/// the capability belongs to the exact device published behind an interface.
+/// It holds the shared [`RxFilter`], which owns the mapped register window and
+/// serializes every `RX_CONFIG` update with the queue owners.
+struct Rtl8125NetControl {
+    mac: [u8; 6],
+    filter: Arc<RxFilter>,
+}
+
+impl NetControlEndpoint for Rtl8125NetControl {
+    fn mac_address(&mut self) -> core::result::Result<[u8; 6], NetError> {
+        Ok(self.mac)
+    }
+
+    fn set_rx_mode(&mut self, mode: NetRxMode) -> core::result::Result<(), NetError> {
+        self.filter.set_rx_mode(mode)
+    }
+}
+
 struct Rtl8125IrqControl {
     regs: Regs,
-    _mmio: Mmio,
+    _mmio: Arc<Mmio>,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
 }
@@ -435,11 +637,6 @@ fn read_status(regs: Regs) -> Rtl8125Status {
     }
 }
 
-pub(crate) fn set_rx_mode(regs: Regs) {
-    regs.set_multicast_filter_all();
-    regs.set_rx_accept_mode();
-}
-
 fn chip_version(xid: u16) -> ChipVersion {
     if xid & 0x07cf == 0x0641 {
         ChipVersion::Rtl8125B
@@ -458,3 +655,234 @@ const _: () = {
     assert!(size_of::<TxDesc>() == 16);
     assert!(size_of::<RxDesc>() == 16);
 };
+
+#[cfg(test)]
+mod tests {
+    use core::{ptr::NonNull, sync::atomic::AtomicUsize};
+
+    use mmio_api::{MapError, MmioRaw};
+
+    use super::*;
+    use crate::registers::RX_CONFIG;
+
+    /// Minimal host lock backend for the `ax_sync` crate interface.
+    ///
+    /// `RxFilter` serializes its `RX_CONFIG` updates with `ax_sync::SpinLock`,
+    /// and a host test binary has no kernel runtime to provide that interface,
+    /// so this module links a plain atomic spin backend for the test, the same
+    /// way the other driver host tests do.
+    struct HostSpinOps;
+
+    #[ax_crate_interface::impl_interface]
+    impl ax_sync::interface::SpinOps for HostSpinOps {
+        fn acquire(
+            locked: &AtomicBool,
+            _metadata: &ax_sync::interface::LockMetadata,
+            _lock_addr: usize,
+            _context: u8,
+            _subclass: u32,
+            _caller: &'static core::panic::Location<'static>,
+        ) -> ax_sync::interface::ContextState {
+            while locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            ax_sync::interface::ContextState::new(0, 0)
+        }
+
+        fn try_acquire(
+            locked: &AtomicBool,
+            _metadata: &ax_sync::interface::LockMetadata,
+            _lock_addr: usize,
+            _context: u8,
+            _subclass: u32,
+            _caller: &'static core::panic::Location<'static>,
+        ) -> ax_sync::interface::AcquireResult {
+            let acquired = locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok();
+            ax_sync::interface::AcquireResult::new(
+                acquired,
+                ax_sync::interface::ContextState::new(0, 0),
+            )
+        }
+
+        fn release(
+            locked: &AtomicBool,
+            _lock_addr: usize,
+            _context: u8,
+            _state: ax_sync::interface::ContextState,
+        ) {
+            locked.store(false, Ordering::Release);
+        }
+
+        fn force_release(locked: &AtomicBool, _lock_addr: usize, _context: u8) {
+            locked.store(false, Ordering::Release);
+        }
+
+        fn is_locked(locked: &AtomicBool) -> bool {
+            locked.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Independent page-aligned register windows the fake can hand out.
+    const FAKE_WINDOW_COUNT: usize = 4;
+
+    /// One page-aligned register window backed by static storage.
+    ///
+    /// A real MMIO window is page aligned, which also satisfies the alignment
+    /// the opaque `Registers` block needs; a plain byte buffer would only be
+    /// byte aligned. `repr(C)` is what makes the window start at its field, so
+    /// the `base + index * size_of::<FakeWindow>()` and field-0 address used
+    /// below are guaranteed rather than incidental.
+    #[repr(C, align(4096))]
+    struct FakeWindow(core::cell::UnsafeCell<[u8; RTL8125_REGS_SIZE]>);
+
+    // SAFETY: `FakeMmio` claims a window before handing it out and releases it
+    // in `iounmap`, so a window is behind at most one live mapping and its only
+    // mutation is through that mapping's `*mut u8`.
+    unsafe impl Sync for FakeWindow {}
+
+    static FAKE_WINDOWS: [FakeWindow; FAKE_WINDOW_COUNT] =
+        [const { FakeWindow(core::cell::UnsafeCell::new([0; RTL8125_REGS_SIZE])) };
+            FAKE_WINDOW_COUNT];
+
+    /// Fake `MmioOp` backed by those static windows.
+    ///
+    /// The windows are real memory, so the driver's register read-modify-writes
+    /// run through the production `Regs`/`RxFilter` path instead of a modelled
+    /// policy function. Each mapping is paired: `iounmap` releases the window it
+    /// was handed, so nothing leaks.
+    struct FakeMmio {
+        claimed: AtomicUsize,
+    }
+
+    impl FakeMmio {
+        /// Reserves one free window for the calling mapping.
+        fn claim(&self) -> Option<usize> {
+            let mask = (1usize << FAKE_WINDOW_COUNT) - 1;
+            let mut claimed = self.claimed.load(Ordering::Relaxed);
+            loop {
+                let free = !claimed & mask;
+                if free == 0 {
+                    return None;
+                }
+                let index = free.trailing_zeros() as usize;
+                match self.claimed.compare_exchange_weak(
+                    claimed,
+                    claimed | 1 << index,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Some(index),
+                    Err(current) => claimed = current,
+                }
+            }
+        }
+
+        /// Releases the window `iounmap` was called with.
+        fn release(&self, mmio: &MmioRaw) {
+            let base = FAKE_WINDOWS.as_ptr() as usize;
+            let stride = core::mem::size_of::<FakeWindow>();
+            let addr = mmio.as_ptr() as usize;
+            assert!(
+                addr >= base && (addr - base).is_multiple_of(stride),
+                "iounmap of a mapping this fake did not hand out"
+            );
+            let index = (addr - base) / stride;
+            assert!(
+                index < FAKE_WINDOW_COUNT,
+                "iounmap of an unknown fake window"
+            );
+            self.claimed.fetch_and(!(1 << index), Ordering::Release);
+        }
+    }
+
+    impl MmioOp for FakeMmio {
+        // The trait requires the prelude `Result`, which the crate-wide
+        // `Result<T>` alias would otherwise shadow.
+        fn ioremap(&self, _addr: MmioAddr, size: usize) -> core::result::Result<MmioRaw, MapError> {
+            if size == 0 || size > RTL8125_REGS_SIZE {
+                return Err(MapError::Invalid);
+            }
+            let index = self.claim().ok_or(MapError::NoMemory)?;
+            let ptr = FAKE_WINDOWS[index].0.get().cast::<u8>();
+            // SAFETY: the window was just claimed for this mapping, so no other
+            // mapping aliases it; it is page aligned, at least `size` bytes
+            // long, and starts zeroed.
+            Ok(unsafe { MmioRaw::new(MmioAddr::from(0usize), NonNull::new_unchecked(ptr), size) })
+        }
+
+        fn iounmap(&self, mmio: &MmioRaw) {
+            self.release(mmio);
+        }
+    }
+
+    static FAKE_MMIO: FakeMmio = FakeMmio {
+        claimed: AtomicUsize::new(0),
+    };
+
+    /// Maps one fake register window and builds the production RX filter on it.
+    fn rx_filter() -> (Regs, Arc<RxFilter>) {
+        let mmio = Arc::new(
+            mmio_api::ioremap(MmioAddr::from(0usize), RTL8125_REGS_SIZE)
+                .expect("fake MMIO mapping"),
+        );
+        let regs = Regs::new(mmio.as_nonnull_ptr());
+        (regs, RxFilter::new(regs, mmio))
+    }
+
+    fn rx_config(regs: Regs) -> u32 {
+        regs.read_rx_config()
+    }
+
+    /// The one hardware bit that enables guest-MAC acceptance, taken from the
+    /// `registers::RX_CONFIG` contract.
+    const ACCEPT_ALL_PHYS_BIT: u32 = RX_CONFIG::ACCEPT_ALL_PHYS::SET.value;
+
+    #[test]
+    fn rx_filter_policy_is_per_instance_and_survives_start_and_rearm() {
+        mmio_api::init(&FAKE_MMIO);
+        let (regs_a, filter_a) = rx_filter();
+        let (regs_b, filter_b) = rx_filter();
+
+        // Both instances start host-only and program the same value.
+        filter_a.program_start();
+        filter_b.program_start();
+        let host_only_a = rx_config(regs_a);
+        let host_only_b = rx_config(regs_b);
+        assert_eq!(host_only_a, host_only_b);
+        assert_eq!(host_only_a & ACCEPT_ALL_PHYS_BIT, 0);
+
+        // Enabling guest-MAC acceptance on A sets exactly the ACCEPT_ALL_PHYS
+        // bit and leaves every other `RX_CONFIG` bit as it was. B keeps its
+        // host-only filter even across its own start and rearm, which a
+        // process-wide flag would flip.
+        filter_a.set_rx_mode(NetRxMode::all_unicast()).unwrap();
+        let enabled_a = rx_config(regs_a);
+        assert_eq!(enabled_a, host_only_a | ACCEPT_ALL_PHYS_BIT);
+        filter_b.program_start();
+        assert_eq!(rx_config(regs_b), host_only_b);
+        filter_b.reprogram();
+        assert_eq!(rx_config(regs_b), host_only_b);
+
+        // A keeps its guest-MAC mode across its own start and rearm.
+        filter_a.program_start();
+        assert_eq!(rx_config(regs_a), enabled_a);
+        filter_a.reprogram();
+        assert_eq!(rx_config(regs_a), enabled_a);
+        assert_eq!(rx_config(regs_b), host_only_b);
+
+        // Disabling restores A's host-only filter and leaves B untouched.
+        filter_a.set_rx_mode(NetRxMode::normal()).unwrap();
+        assert_eq!(rx_config(regs_a), host_only_a);
+        filter_b.program_start();
+        assert_eq!(rx_config(regs_b), host_only_b);
+
+        // A start after disabling stays host-only.
+        filter_a.program_start();
+        assert_eq!(rx_config(regs_a), host_only_a);
+    }
+}

@@ -1,13 +1,16 @@
 # StarryOS 自编译全过程
 
-> ## 当前 x86_64 入口
+> **历史文档，不可直接用于当前仓库。** 本文保留 riscv64 Debian 自举流程和当时的排障记录，
+> 不代表当前仍支持该流程。文中引用的 `scripts/prepare-selfhost-rootfs.sh`、
+> `scripts/self-compile.sh` 和 `scripts/filter-workspace.sh` 已经删除，相关命令、工具链、
+> Cargo feature 和产物路径均已失效。
 >
-> x86_64 自编译现在通过 `cargo starry app qemu -t selfhost/selfhost-full-kernel --arch x86_64`
-> 直接运行。它在联网 QEMU guest 中安装工具链和依赖，不需要 `self-compile.sh`、host
-> sudo 或 loop mount。该流程使用 32 GiB 的稀疏 rootfs，并把 Cargo target 保存在
-> `/opt/starry-selfhost-target`，避免 Starry 的 `/tmp` MemoryFs 承载完整编译缓存。推荐流程与产物启动方式见
-> [`docs/starryos-self-compilation.md`](../../../docs/starryos-self-compilation.md)。本文其余内容
-> 保留为 riscv64/Debian 旧流程和历史排障记录，不能作为 x86_64 的当前操作说明。
+> 本文只陈述当前维护的 x86_64 Starry app runner 入口：
+> `cargo xtask starry app qemu -t selfhost/selfhost-full-kernel --arch x86_64`。正确说明见
+> [`docs/docs/build/starry/self-compilation.md`](../../../docs/docs/build/starry/self-compilation.md)。
+> 该 app case 虽保留 `qemu-riscv64.toml` 和 app 内 `sh/self-compile.sh`，但当前
+> `prebuild.sh` 拒绝非 x86_64，本文不据此声称完整 RISC-V 自编译仍可用。恢复或验证该能力
+> 需要按现役 `cargo xtask starry` 和 app runner 重新适配。
 
 在 riscv64 Debian Linux 上运行 StarryOS，并在 StarryOS 内部使用 cargo 编译 StarryOS 自身。前置依赖 PR
 
@@ -132,10 +135,13 @@ QEMU riscv64 (-m 8G)
 ```toml
 # qemu-riscv64.toml
 args = ["-nographic", "-cpu", "rv64", "-smp", "1", "-m", "8G", ...]
-shell_init_cmd = "/usr/bin/self-compile.sh"
-success_regex = ['(?m)^SELFHOST_SUCCESS\\s*$']
 fail_regex = ['(?i)\bpanicked\b', 'SELFHOST_FAILED']
 timeout = 7200
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/self-compile.sh"
+success_regex = ['(?m)^SELFHOST_SUCCESS\\s*$']
 ```
 
 Shell pipeline (`sh/self-compile.sh`) 自动注入到 rootfs 的 `/usr/bin/`:
@@ -158,7 +164,7 @@ cargo xtask starry test qemu --arch riscv64 -g qemu-selfhost -c selfhost-full-ke
 ### scripts/prepare-selfhost-rootfs.sh — 准备自编译 rootfs 镜像（统一脚本）
 
 **前提**: 
-- riscv64: 已有 Debian riscv64 基础镜像（`tmp/axbuild/rootfs/rootfs-riscv64-debian.img`）
+- riscv64: 已有 Debian riscv64 基础镜像（`target/axbuild/rootfs/rootfs-riscv64-debian.img`）
 - x86_64: `sudo pacman -S debootstrap`（Arch Linux），本机架构无需 QEMU
 - aarch64: `sudo pacman -S debootstrap qemu-user-static-binfmt`
 
@@ -568,11 +574,11 @@ interruption，从而闭合“状态变化发生在第一次检查与注册之�
 
 ### Bug #6: POSIX shell 重定向失败导致 init 进程退出
 
-- StarryOS 的 `init.sh` 使用 `: > /run/udev/data/c226:0` 创建设备初始化标记文件
+- 当时的 StarryOS 内置 `init.sh` 使用 `: > /run/udev/data/c226:0` 创建设备初始化标记文件；该启动脚本现已移除
 - POSIX shell 规范：非交互式 shell 中，重定向失败会导致 shell 退出
 - rsext4 无法读取 host 侧创建的目录 → `mkdir /run/udev/data` 失败 → `: >` 重定向失败 → init 进程退出 → QEMU 终止
 - `2>/dev/null` 无法阻止此行为——重定向失败是致命的，不等 `|| true` 执行
-- **修复**: 将 `: > file` 替换为 `touch file 2>/dev/null || true`（`touch` 是命令，不会导致 shell 退出）
+- **当时的修复**: 将 `: > file` 替换为 `touch file 2>/dev/null || true`（`touch` 是命令，不会导致 shell 退出）；当前启动使用外部 initramfs 或磁盘根中的 PID 1，不再执行该脚本
 
 ### Bug #7: SMP 并发导致 `SpinNoPreempt` mutex 死锁（阻塞写入）
 
@@ -620,7 +626,7 @@ interruption，从而闭合“状态变化发生在第一次检查与注册之�
 
 **已验证的里程碑**：
 - ✅ Debian Trixie rootfs 制备（minbase, metadata_csum 禁用, 清华源）
-- ✅ 内核启动（PCI BAR iomap 修复, init.sh touch 修复）
+- ✅ 当时的内核启动（PCI BAR iomap 修复、旧 init.sh touch 修复；当前启动链路须重新验证）
 - ✅ Workspace 过滤 + 全量 cargo deps 缓存（383 crates, 97MB）
 - ✅ rustc nightly-2026-04-27 安装（1.97.0-nightly）
 - ✅ SMP=1 简单 `cat >` 测试

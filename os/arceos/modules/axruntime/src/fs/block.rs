@@ -1,25 +1,24 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use core::time::Duration;
 
 use ax_alloc::UsageKind;
-use ax_fs_ng::{
+use ax_block::{
     BlockError, BlockResult,
     block::runtime::{BlockIrqAction, BlockIrqSource, RdifBlockDevice, RdifBlockGroup},
     os::{
         BlockIrqOutcome, BlockIrqRegistrar, BlockIrqRegistration, BlockNotification,
-        BlockRuntimeOps, BlockThread, BlockTimeProvider, FsPage, FsPageProvider,
+        BlockRuntimeOps, BlockThread, BlockTimeProvider,
     },
 };
-use ax_lazyinit::LazyInit;
+use ax_fs_ng::os::{FsPage, FsPageProvider};
+use ax_lazyinit::{LazyInit, OnceLock};
 use ax_task::runtime::RuntimeStatus;
+use axfs_ng_vfs::Mountpoint;
 
 use crate::task::{
     sched::{CpuId, CpuSet},
     sync::{
-        SpinLock,
+        RawSpinLock,
         irq::{IrqWaitCell, IrqWorkerWaiter},
     },
     thread::{TaskError, ThreadHandle, ThreadId},
@@ -128,7 +127,7 @@ struct RuntimeBlockThread {
     // move-out and is always released before the potentially blocking join.
     // No IRQ path observes this state, so masking local IRQs would only widen
     // interrupt latency without adding serialization.
-    task: SpinLock<Option<ThreadHandle>>,
+    task: RawSpinLock<Option<ThreadHandle>>,
 }
 
 impl BlockThread for RuntimeBlockThread {
@@ -136,14 +135,16 @@ impl BlockThread for RuntimeBlockThread {
         let Some(task) = self.task.lock().take() else {
             return;
         };
-        crate::thread::join_thread(task)
+        (task)
+            .join()
             .unwrap_or_else(|error| panic!("failed to join block maintenance thread: {error}"));
     }
 }
 
 struct RuntimeTaskOps;
 
-static ONLINE_BLOCK_CPUS: AtomicUsize = AtomicUsize::new(1);
+// Before SMP expansion only the boot CPU can service block queues.
+static BLOCK_CPUS: OnceLock<Vec<usize>> = OnceLock::new();
 
 impl BlockRuntimeOps for RuntimeTaskOps {
     fn current_cpu(&self) -> usize {
@@ -151,7 +152,11 @@ impl BlockRuntimeOps for RuntimeTaskOps {
     }
 
     fn online_cpu_count(&self) -> usize {
-        ONLINE_BLOCK_CPUS.load(Ordering::Acquire)
+        BLOCK_CPUS.get().map_or(1, Vec::len)
+    }
+
+    fn worker_cpu(&self, slot: usize) -> usize {
+        BLOCK_CPUS.get().map_or(0, |cpus| cpus[slot])
     }
 
     fn can_block(&self) -> bool {
@@ -177,15 +182,13 @@ impl BlockRuntimeOps for RuntimeTaskOps {
         if !affinity.insert(CpuId::new(cpu)) {
             return Err(BlockError::InvalidRequest);
         }
-        let task = crate::thread::spawn_raw_with_affinity(
-            entry,
-            name,
-            crate::runtime_default_task_stack_size(),
-            affinity,
-        )
-        .map_err(task_error_to_block_error)?;
+        let task = crate::thread::builder(name)
+            .stack_size(crate::runtime_default_task_stack_size())
+            .affinity(affinity)
+            .spawn(entry)
+            .map_err(task_error_to_block_error)?;
         Ok(Box::new(RuntimeBlockThread {
-            task: SpinLock::new(Some(task)),
+            task: RawSpinLock::new(Some(task)),
         }))
     }
 }
@@ -297,8 +300,19 @@ static PAGE_PROVIDER: RuntimePageProvider = RuntimePageProvider;
 static TASK_OPS: RuntimeTaskOps = RuntimeTaskOps;
 static IRQ_REGISTRAR: RuntimeBlockIrqRegistrar = RuntimeBlockIrqRegistrar;
 
+#[cfg(has_builtin_initramfs)]
+const BUILTIN_INITRAMFS: &[u8] = include_bytes!(env!("AX_BUILTIN_INITRAMFS"));
+#[cfg(not(has_builtin_initramfs))]
+const BUILTIN_INITRAMFS: &[u8] = &[];
+
 pub(super) fn init(bootargs: Option<&str>) {
-    ONLINE_BLOCK_CPUS.store(1, Ordering::Release);
+    #[cfg(feature = "ext4fs")]
+    axfs_backends::ext4::register_ext4().expect("register the ext4 backend before disk discovery");
+
+    #[cfg(feature = "fatfs")]
+    axfs_backends::register_vfat().expect("register the VFAT backend before disk discovery");
+
+    ax_block::os::install_dma_device_resolver(ax_driver::dma_device_for_info);
     ax_fs_ng::os::install(
         &TIME_PROVIDER,
         &PAGE_PROVIDER,
@@ -307,17 +321,121 @@ pub(super) fn init(bootargs: Option<&str>) {
         irq_registrar(),
         None,
     );
-    ax_fs_ng::root::init_root_from_rdif_sources(
+    let archive = ax_hal::boot::take_initramfs_range();
+    let memory = (archive.is_some() || !BUILTIN_INITRAMFS.is_empty()).then(|| {
+        let external = archive.as_ref().map(|owner| owner.bytes());
+        let (fs, report) = ax_fs_ng::initramfs::unpack_sources(
+            axfs_backends::memory::ramfs(),
+            &[BUILTIN_INITRAMFS, external.unwrap_or(&[])],
+        )
+        .unwrap_or_else(|error| panic!("host initramfs unpack failed: {error:?}"));
+        info!("host initramfs unpacked: {report:?}");
+
+        // The archive pages are reclaimed immediately after this closure.  Copy
+        // the target-side map into an owned allocation before releasing them so
+        // panic paths never borrow initramfs memory.  Missing maps are expected
+        // for early or address-only builds and retain the raw fallback.
+        let context = ax_fs_ng::vfs::FsContext::new(Mountpoint::new_root(&fs).root_location())
+            .expect("unpublished initramfs root must be live");
+        for path in ["/symbols/kernel.axbt", "/boot/symbols/kernel.axbt"] {
+            match context.read(path) {
+                Ok(bytes) => {
+                    match axbacktrace::install_symbol_map_owned(bytes.into_boxed_slice()) {
+                        Ok(()) => info!("installed target backtrace map from {path}"),
+                        Err(error) => warn!("ignored target backtrace map {path}: {error:?}"),
+                    }
+                    break;
+                }
+                Err(axfs_ng_vfs::VfsError::NotFound) => {}
+                Err(error) => warn!("failed to read target backtrace map {path}: {error:?}"),
+            }
+        }
+        for path in ["/symbols/kernel.axks", "/boot/symbols/kernel.axks"] {
+            match context.read(path) {
+                Ok(bytes) => {
+                    match axbacktrace::install_kernel_symbol_map_owned(bytes.into_boxed_slice()) {
+                        Ok(()) => info!("installed kernel symbol map from {path}"),
+                        Err(error) => warn!("ignored kernel symbol map {path}: {error:?}"),
+                    }
+                    break;
+                }
+                Err(axfs_ng_vfs::VfsError::NotFound) => {}
+                Err(error) => warn!("failed to read kernel symbol map {path}: {error:?}"),
+            }
+        }
+        fs
+    });
+    if let Some(range) = archive {
+        release_archive_pages(range);
+    }
+    #[cfg(feature = "starry-init")]
+    let early_init = Some(
+        ax_fs_ng::bootargs::tokens(bootargs.unwrap_or(""))
+            .into_iter()
+            .take_while(|arg| arg != "--")
+            .filter_map(|arg| arg.strip_prefix("rdinit=").map(String::from))
+            .last()
+            .unwrap_or_else(|| "/init".into()),
+    );
+    #[cfg(not(feature = "starry-init"))]
+    let early_init: Option<String> = None;
+    // Starry enables VFAT for explicit mounts. Its automatic root and volume
+    // discovery remains ext4, including on systems booted from a FAT ESP.
+    let automatic_filesystems = if cfg!(feature = "starry-init") {
+        ax_fs_ng::root::AutomaticFilesystems::Only(ax_fs_ng::BlockFilesystemType::new("ext4"))
+    } else {
+        ax_fs_ng::root::AutomaticFilesystems::All
+    };
+    let kind = ax_fs_ng::root::init_root_from_rdif_sources(
         take_rdif_block_devices(),
         take_rdif_block_groups(),
         bootargs,
+        match memory {
+            Some(archive) => ax_fs_ng::root::BootMemory::Archive(archive),
+            None => ax_fs_ng::root::BootMemory::Empty(axfs_backends::memory::ramfs()),
+        },
+        early_init.as_deref(),
+        ax_fs_ng::root::RootInitPolicy {
+            defer: cfg!(feature = "deferred-rootfs"),
+            automatic_filesystems,
+        },
+    );
+    info!("host root selected: {kind:?}");
+}
+
+fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
+    let Some(reclaim) = archive.finish() else {
+        return;
+    };
+    let range = reclaim.range();
+    let address = ax_hal::mem::phys_to_virt(ax_hal::mem::PhysAddr::from(range.start.as_usize()));
+    // SAFETY: finish consumed the unique archive owner; all byte borrows have
+    // ended and these complete pages were excluded from boot allocator regions.
+    let managed = unsafe { ax_alloc::global_add_memory_compact(address.as_usize(), range.size()) }
+        .expect("failed to reclaim host initramfs pages");
+    if managed != 0 {
+        // SAFETY: the complete range was transferred successfully above.
+        unsafe { reclaim.complete() };
+    }
+    if managed == 0 {
+        warn!("host initramfs pages retained: compact allocator metadata does not fit");
+    }
+    info!(
+        "host initramfs reclaimed {managed} of {} complete archive bytes",
+        range.size()
     );
 }
 
 #[cfg(all(feature = "smp", feature = "ipi"))]
 pub(super) fn online_smp() {
-    ONLINE_BLOCK_CPUS.store(ax_hal::cpu_num().max(1), Ordering::Release);
-    if let Err(error) = ax_fs_ng::block::runtime::online_smp() {
+    BLOCK_CPUS.call_once(|| {
+        ax_task::sched::housekeeping_cpu_set()
+            .expect("block queue placement requires an online scheduler")
+            .iter()
+            .map(|cpu| cpu.as_usize())
+            .collect()
+    });
+    if let Err(error) = ax_block::block::runtime::online_smp() {
         panic!("failed to expand block runtime after SMP online: {error}");
     }
 }

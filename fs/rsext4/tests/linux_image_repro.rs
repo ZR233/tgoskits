@@ -2,17 +2,23 @@
 use std::{
     cell::{Cell, RefCell},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     rc::Rc,
-    time::Duration,
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
 };
 
 use rsext4::{
     error::{Ext4Error, Ext4Result},
     *,
 };
+
+/// The most bytes a test accepts from `read_file`: larger than any file these
+/// tests write, so only a recorded size that a test sets on purpose reaches it.
+const MAXIMUM_READ_BYTES: usize = 256 << 20;
 
 struct FileBlockDevice {
     file: File,
@@ -369,6 +375,44 @@ fn run_command(mut command: Command, context: &str) -> Output {
     output
 }
 
+/// Longest a scripted debugfs run may take before the test fails instead of hanging.
+const DEBUGFS_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Longest to wait for a killed debugfs to exit, or for its pipes to close after it exits.
+const DEBUGFS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Polls `child` until it exits and is reaped; `None` means it is still running after `limit`.
+fn wait_for_exit(child: &mut Child, limit: Duration) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let status = child.try_wait()?;
+        if status.is_some() || Instant::now() >= deadline {
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn run_on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(work()));
+    receiver
+}
+
+fn read_all(pipe: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn thread_result<T>(receiver: Receiver<T>, pipe: &str, context: &str) -> T {
+    receiver
+        .recv_timeout(DEBUGFS_CLEANUP_TIMEOUT)
+        .unwrap_or_else(|err| {
+            panic!("debugfs {context} exited but its {pipe} thread did not: {err}")
+        })
+}
+
 fn run_debugfs_script(image: &Path, script: &str, context: &str) {
     let mut child = Command::new("debugfs")
         .arg("-w")
@@ -379,21 +423,53 @@ fn run_debugfs_script(image: &Path, script: &str, context: &str) {
         .spawn()
         .unwrap_or_else(|err| panic!("failed to spawn debugfs for {context}: {err}"));
 
-    {
-        let mut stdin = child.stdin.take().expect("debugfs stdin");
-        stdin
-            .write_all(script.as_bytes())
-            .unwrap_or_else(|err| panic!("failed to write debugfs script for {context}: {err}"));
-    }
+    // Feed stdin and drain stdout and stderr on separate threads. Writing the whole script first
+    // would block once debugfs filled its stdout pipe, and neither process would ever move again.
+    // This thread keeps the child, so a timeout can only kill the debugfs started above, and it
+    // waits for each thread's result with a limit instead of joining the thread.
+    let mut stdin = child.stdin.take().expect("debugfs stdin");
+    let script_bytes = script.as_bytes().to_vec();
+    let written = run_on_thread(move || stdin.write_all(&script_bytes));
+    let mut stdout_pipe = child.stdout.take().expect("debugfs stdout");
+    let stdout = run_on_thread(move || read_all(&mut stdout_pipe));
+    let mut stderr_pipe = child.stderr.take().expect("debugfs stderr");
+    let stderr = run_on_thread(move || read_all(&mut stderr_pipe));
 
-    let output = child
-        .wait_with_output()
+    let exited = wait_for_exit(&mut child, DEBUGFS_TIMEOUT)
         .unwrap_or_else(|err| panic!("failed to wait for debugfs {context}: {err}"));
+    let Some(status) = exited else {
+        let cleanup = match child.kill() {
+            Ok(()) => match wait_for_exit(&mut child, DEBUGFS_CLEANUP_TIMEOUT) {
+                Ok(Some(_)) => String::new(),
+                Ok(None) => "; it was killed but has not exited".to_string(),
+                Err(err) => format!("; failed to wait for it after the kill: {err}"),
+            },
+            Err(err) => format!("; failed to kill it: {err}"),
+        };
+        panic!(
+            "debugfs {context} did not finish within {} seconds{cleanup}",
+            DEBUGFS_TIMEOUT.as_secs()
+        );
+    };
+    let output = Output {
+        status,
+        stdout: thread_result(stdout, "stdout", context)
+            .unwrap_or_else(|err| panic!("failed to wait for debugfs {context}: {err}")),
+        stderr: thread_result(stderr, "stderr", context)
+            .unwrap_or_else(|err| panic!("failed to wait for debugfs {context}: {err}")),
+    };
+    // The write result is checked after the exit status: a debugfs that fails closes the pipe,
+    // so its status and output are reported first, and a write error with a successful exit
+    // still fails the test.
+    let written = thread_result(written, "stdin", context);
     assert!(
         output.status.success(),
         "debugfs {context} failed\n{}",
         command_text(&output)
     );
+    if let Err(err) = written {
+        panic!("failed to write debugfs script for {context}: {err}");
+    }
 }
 
 fn debugfs_query(image: &Path, request: &str) -> String {
@@ -495,6 +571,49 @@ fn create_ext4_geometry_image(
     );
 
     (temp_dir, image)
+}
+
+/// Size of the script in `debugfs_script_larger_than_both_pipes_finishes`: twice what a new Linux
+/// pipe holds with the largest pages (16 pages of 64 KiB), so it is at least as large as the stdin
+/// and stdout pipes together on any page size.
+const PIPE_FILLING_SCRIPT_BYTES: usize = 2 << 20;
+
+/// How long `run_debugfs_script` may take on that script before the test reports a hang.
+const PIPE_FILLING_SCRIPT_LIMIT: Duration = Duration::from_secs(120);
+
+#[test]
+fn debugfs_script_larger_than_both_pipes_finishes() {
+    for tool in ["mkfs.ext4", "debugfs", "truncate"] {
+        require_tool(tool);
+    }
+
+    let (temp_dir, image) = create_ext4_test_image("rsext4-debugfs-pipe-filling-script", "64M");
+    // debugfs echoes every line it reads to stdout, so its output is larger than the script.
+    // When the script is larger than the stdin and stdout pipes together, a helper that writes
+    // the whole script before reading any output blocks on stdin while debugfs blocks on stdout.
+    // Each line changes to the root directory through a path of 1020 slashes: it changes nothing
+    // on the image and prints nothing but the echo, and long lines keep the command count low.
+    let line = format!("cd {}\n", "/".repeat(1020));
+    let script = line.repeat(PIPE_FILLING_SCRIPT_BYTES.div_ceil(line.len()));
+    // The helper has no limit short enough for a test, so it runs on a thread of its own. If it
+    // hangs, that thread and its debugfs stay blocked until the test process exits.
+    let helper_image = image.clone();
+    let finished = run_on_thread(move || {
+        run_debugfs_script(&helper_image, &script, "pipe-filling script");
+    });
+    match finished.recv_timeout(PIPE_FILLING_SCRIPT_LIMIT) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+            "run_debugfs_script did not finish a {PIPE_FILLING_SCRIPT_BYTES}-byte script within \
+             {} seconds; it may be blocked writing stdin while debugfs is blocked writing stdout",
+            PIPE_FILLING_SCRIPT_LIMIT.as_secs()
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("run_debugfs_script failed on a {PIPE_FILLING_SCRIPT_BYTES}-byte script")
+        }
+    }
+
+    fs::remove_dir_all(temp_dir).expect("remove pipe-filling script temp dir");
 }
 
 #[test]
@@ -683,8 +802,13 @@ fn linux_indexed_directory_lookup_uses_on_disk_htree_root() {
     let mut device = Jbd2Dev::initial_jbd2dev(0, device, true);
     let mut filesystem = Ext4FileSystem::mount(&mut device).expect("mount Linux HTree fixture");
     assert_eq!(
-        read_file(&mut device, &mut filesystem, "/indexed/entry-0799.bin")
-            .expect("lookup HTree leaf through rsext4"),
+        read_file(
+            &mut device,
+            &mut filesystem,
+            "/indexed/entry-0799.bin",
+            MAXIMUM_READ_BYTES
+        )
+        .expect("lookup HTree leaf through rsext4"),
         payload
     );
     umount(filesystem, &mut device).expect("unmount Linux HTree fixture");
@@ -1175,6 +1299,7 @@ fn indexed_delete_and_rename_keep_linux_htree_layout() {
     let directory_number;
     let indexed_size;
     let renamed_inode;
+    let deleted_inode;
     {
         let device = FileBlockDevice::open_with_sector_size(image.clone(), 512);
         let services = MountServices::new(TestClock(Cell::new(1_810_000_000)), (), NoopObserver);
@@ -1192,7 +1317,7 @@ fn indexed_delete_and_rename_keep_linux_htree_layout() {
         directory_number = directory.number;
         let permissions = FilePermissions::new(0o644).expect("valid file permissions");
         for (index, name) in names.iter().enumerate() {
-            filesystem
+            let child = filesystem
                 .create_regular_file(
                     context,
                     directory_number,
@@ -1200,6 +1325,11 @@ fn indexed_delete_and_rename_keep_linux_htree_layout() {
                     permissions,
                 )
                 .unwrap_or_else(|error| panic!("create indexed child {index}: {error}"));
+            // Exercise allocated extent trees, not only zero-length inodes.
+            // Reaping a whole inode-table run must stay readable by e2fsck.
+            filesystem
+                .write_inode(child.number, 0, b"extent-backed child")
+                .expect("write indexed child");
         }
         let source = filesystem
             .create_regular_file(
@@ -1238,6 +1368,7 @@ fn indexed_delete_and_rename_keep_linux_htree_layout() {
             )
             .expect("unlink indexed child");
         assert!(deleted.requires_reap());
+        deleted_inode = deleted.inode;
         filesystem
             .reap_unlinked_inode(deleted.inode)
             .expect("reap deleted indexed child");
@@ -1335,6 +1466,22 @@ fn indexed_delete_and_rename_keep_linux_htree_layout() {
         filesystem
             .unmount()
             .expect("unmount empty indexed directory");
+    }
+
+    // Check the persisted orphan-reap record as well as e2fsck's verdict:
+    // a checker may skip unused inode records depending on table layout.
+    {
+        let device = FileBlockDevice::open(image.clone());
+        let mut journal = Jbd2Dev::initial_jbd2dev(0, device, true);
+        let mut filesystem = Ext4FileSystem::mount(&mut journal).expect("inspect reaped inode");
+        let reaped = filesystem
+            .get_inode_by_num(&mut journal, deleted_inode)
+            .expect("read persisted reaped inode");
+        assert!(
+            !reaped.uses_extents() || reaped.i_block[0] & 0xffff == 0xf30a,
+            "persisted reaped inode must not advertise a cleared extent tree"
+        );
+        umount(filesystem, &mut journal).expect("unmount reaped inode inspection");
     }
 
     let dump = debugfs_query(&image, "htree_dump /indexed-delete");
@@ -1758,8 +1905,13 @@ fn linux_image_geometry_round_trip(filesystem_block_size: u32) {
         )
         .expect("rename geometry file");
         assert_eq!(
-            read_file(&mut dev, &mut fs, "/geometry/renamed.bin")
-                .expect("read renamed geometry file"),
+            read_file(
+                &mut dev,
+                &mut fs,
+                "/geometry/renamed.bin",
+                MAXIMUM_READ_BYTES
+            )
+            .expect("read renamed geometry file"),
             payload
         );
 
@@ -1824,7 +1976,8 @@ fn rsext4_mkfs_geometry_round_trip(filesystem_block_size: u32) {
         write_file(&mut dev, &mut fs, "/mkfs-geometry.bin", 0, &payload)
             .expect("write dynamic mkfs payload");
         assert_eq!(
-            read_file(&mut dev, &mut fs, "/mkfs-geometry.bin").expect("read dynamic mkfs payload"),
+            read_file(&mut dev, &mut fs, "/mkfs-geometry.bin", MAXIMUM_READ_BYTES)
+                .expect("read dynamic mkfs payload"),
             payload
         );
         umount(fs, &mut dev).expect("unmount rsext4-created image");
@@ -2676,6 +2829,65 @@ fn replay_csum_v3_multi_block_journal_from_debugfs() {
     replay_checksum_journal_from_debugfs(3);
 }
 
+/// Replays a Linux-grown image whose new home superblock precedes checkpointed
+/// descriptors, then verifies the recovered capacity and e2fsck consistency.
+#[test]
+fn replay_completes_growth_when_superblock_checkpoint_precedes_new_descriptors() {
+    for tool in ["mkfs.ext4", "resize2fs", "debugfs", "e2fsck", "truncate"] {
+        require_tool(tool);
+    }
+    let (directory, image) = create_ext4_test_image_with_args("rsext4-grow-replay", "64M", &[]);
+    OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_len(256 * 1024 * 1024)
+        .unwrap();
+    let grown = directory.join("grown.img");
+    fs::copy(&image, &grown).unwrap();
+    run_command(
+        {
+            let mut command = Command::new("resize2fs");
+            command.arg(&grown);
+            command
+        },
+        "grow replay fixture with Linux",
+    );
+    let blocks = changed_image_blocks(&image, &grown);
+    let payload = directory.join("payload.bin");
+    read_image_blocks(&grown, &blocks, &payload);
+    // Emulate a checkpoint interrupted after the enlarged superblock reached
+    // home, while the GDT still lacks the newly published group's descriptor.
+    let mut grown_file = File::open(&grown).unwrap();
+    grown_file.seek(SeekFrom::Start(1024)).unwrap();
+    let mut superblock = [0; 1024];
+    grown_file.read_exact(&mut superblock).unwrap();
+    let incompat = u32::from_le_bytes(superblock[96..100].try_into().unwrap()) | 4;
+    superblock[96..100].copy_from_slice(&incompat.to_le_bytes());
+    // debugfs updates the superblock checksum after setting RECOVER.
+    let mut image_file = OpenOptions::new().write(true).open(&image).unwrap();
+    image_file.seek(SeekFrom::Start(1024)).unwrap();
+    image_file.write_all(&superblock).unwrap();
+    drop(image_file);
+    run_debugfs_script(
+        &image,
+        &format!("set_super_value feature_incompat {incompat}\nquit\n"),
+        "checksum checkpointed superblock",
+    );
+    // Inject after debugfs closes: opening a filesystem with RECOVER can replay and clear the journal.
+    inject_checksum_journal(&image, &blocks, &payload, 3);
+    let mut device = Jbd2Dev::initial_jbd2dev(0, FileBlockDevice::open(image.clone()), true);
+    let filesystem = Ext4FileSystem::mount(&mut device)
+        .expect("replay before validating newly added descriptors");
+    assert_eq!(
+        filesystem.superblock.blocks_count(),
+        256 * 1024 * 1024 / 4096
+    );
+    umount(filesystem, &mut device).unwrap();
+    e2fsck_readonly_clean(&image, "partially checkpointed growth replay");
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn e2fsck_clean_after_sparse_extent_truncate_keeps_tree_blocks_counted() {
     for tool in ["mkfs.ext4", "e2fsck", "truncate"] {
@@ -2754,7 +2966,8 @@ fn sparse_growth_round_trip(filesystem_block_size: u32) {
         let mut dev = Jbd2Dev::initial_jbd2dev(0, dev, true);
         let mut fs = Ext4FileSystem::mount(&mut dev).expect("remount sparse growth image");
         for (path, expected_size) in [(extent_path, extent_size), (legacy_path, legacy_size)] {
-            let data = read_file(&mut dev, &mut fs, path).expect("read remounted sparse file");
+            let data = read_file(&mut dev, &mut fs, path, MAXIMUM_READ_BYTES)
+                .expect("read remounted sparse file");
             assert_eq!(data.len(), expected_size as usize);
             assert!(data.iter().all(|&byte| byte == 0));
             let (_, inode) = dir::get_inode_with_num(&mut fs, &mut dev, path)
@@ -2836,7 +3049,8 @@ fn legacy_write_crosses_direct_single_boundary_and_remounts_cleanly() {
         let mut dev = Jbd2Dev::initial_jbd2dev(0, dev, true);
         let mut fs = Ext4FileSystem::mount(&mut dev).expect("remount legacy image");
         assert_eq!(
-            read_file(&mut dev, &mut fs, path).expect("read remounted legacy file"),
+            read_file(&mut dev, &mut fs, path, MAXIMUM_READ_BYTES)
+                .expect("read remounted legacy file"),
             expected
         );
         umount(fs, &mut dev).expect("umount remounted legacy image");
@@ -3191,7 +3405,8 @@ fn e2fsck_clean_after_exact_32768_block_extent() {
                 .expect("write contiguous extent block");
         }
 
-        let content = read_file(&mut dev, &mut fs, path).expect("read exact 32768-block file");
+        let content = read_file(&mut dev, &mut fs, path, MAXIMUM_READ_BYTES)
+            .expect("read exact 32768-block file");
         assert_eq!(content.len(), 32768 * BLOCK_SIZE);
         assert_eq!(&content[..16], &[0x5a; 16]);
         assert_eq!(
@@ -3318,8 +3533,13 @@ fn unwritten_preallocation_partial_write_remounts_and_passes_e2fsck() {
             b"linux-unwritten-parity",
         )
         .expect("write middle unwritten block");
-        let data = read_file(&mut device, &mut filesystem, "/preallocated")
-            .expect("read preallocated file");
+        let data = read_file(
+            &mut device,
+            &mut filesystem,
+            "/preallocated",
+            MAXIMUM_READ_BYTES,
+        )
+        .expect("read preallocated file");
         assert_eq!(data.len(), 3 * BLOCK_SIZE);
         assert!(data[..BLOCK_SIZE + 97].iter().all(|byte| *byte == 0));
         assert_eq!(
@@ -3338,8 +3558,13 @@ fn unwritten_preallocation_partial_write_remounts_and_passes_e2fsck() {
         let mut device = Jbd2Dev::initial_jbd2dev(0, device, true);
         let mut filesystem =
             Ext4FileSystem::mount(&mut device).expect("remount preallocated image");
-        let data = read_file(&mut device, &mut filesystem, "/preallocated")
-            .expect("read remounted preallocated file");
+        let data = read_file(
+            &mut device,
+            &mut filesystem,
+            "/preallocated",
+            MAXIMUM_READ_BYTES,
+        )
+        .expect("read remounted preallocated file");
         assert_eq!(data.len(), 3 * BLOCK_SIZE);
         assert!(data[..BLOCK_SIZE + 97].iter().all(|byte| *byte == 0));
         assert_eq!(
@@ -3385,7 +3610,12 @@ fn linux_uninit_bg_image_mounts_writable_and_remains_clean() {
     let (temp_dir, image) = create_ext4_test_image_with_args(
         "rsext4-uninit-bg",
         "256M",
-        &["-O", "^metadata_csum,uninit_bg", "-E", "lazy_itable_init=1"],
+        &[
+            "-O",
+            "^metadata_csum,uninit_bg",
+            "-E",
+            "lazy_itable_init=1,assume_storage_prezeroed=1,nodiscard",
+        ],
     );
     let dump = run_command(
         {
@@ -3434,8 +3664,13 @@ fn linux_uninit_bg_image_mounts_writable_and_remains_clean() {
         let mut filesystem =
             Ext4FileSystem::mount(&mut device).expect("remount legacy uninit_bg image");
         assert_eq!(
-            read_file(&mut device, &mut filesystem, "/uninit-bg")
-                .expect("read file from remounted uninit_bg image"),
+            read_file(
+                &mut device,
+                &mut filesystem,
+                "/uninit-bg",
+                MAXIMUM_READ_BYTES
+            )
+            .expect("read file from remounted uninit_bg image"),
             b"linux-gdt-csum-parity"
         );
         umount(filesystem, &mut device).expect("unmount remounted uninit_bg image");
@@ -3493,8 +3728,13 @@ fn shifted_range_geometry_round_trip(filesystem_block_size: u32) {
         )
         .expect("insert one filesystem block");
         assert_eq!(
-            read_file(&mut device, &mut filesystem, "/shifted.bin")
-                .expect("read shifted-range result"),
+            read_file(
+                &mut device,
+                &mut filesystem,
+                "/shifted.bin",
+                MAXIMUM_READ_BYTES
+            )
+            .expect("read shifted-range result"),
             expected
         );
         umount(filesystem, &mut device).expect("unmount shifted-range image");
@@ -3510,8 +3750,13 @@ fn shifted_range_geometry_round_trip(filesystem_block_size: u32) {
         let mut filesystem =
             Ext4FileSystem::mount(&mut device).expect("remount shifted-range image");
         assert_eq!(
-            read_file(&mut device, &mut filesystem, "/shifted.bin")
-                .expect("read remounted shifted-range result"),
+            read_file(
+                &mut device,
+                &mut filesystem,
+                "/shifted.bin",
+                MAXIMUM_READ_BYTES
+            )
+            .expect("read remounted shifted-range result"),
             expected
         );
         umount(filesystem, &mut device).expect("unmount remounted shifted-range image");
@@ -3610,7 +3855,8 @@ fn shifted_ranges_rebuild_multiple_leaves_and_preserve_unwritten_state() {
         )
         .expect("insert sparse extent range");
         assert_eq!(
-            read_file(&mut device, &mut filesystem, path).expect("read multi-leaf result"),
+            read_file(&mut device, &mut filesystem, path, MAXIMUM_READ_BYTES)
+                .expect("read multi-leaf result"),
             expected
         );
 
@@ -3645,7 +3891,8 @@ fn shifted_ranges_rebuild_multiple_leaves_and_preserve_unwritten_state() {
         let mut device = Jbd2Dev::initial_jbd2dev(0, device, true);
         let mut filesystem = Ext4FileSystem::mount(&mut device).expect("remount multi-leaf image");
         assert_eq!(
-            read_file(&mut device, &mut filesystem, path).expect("read remounted multi-leaf file"),
+            read_file(&mut device, &mut filesystem, path, MAXIMUM_READ_BYTES)
+                .expect("read remounted multi-leaf file"),
             expected
         );
         let mut inode = filesystem

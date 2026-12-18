@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::time::Duration;
+use core::{num::NonZeroU32, time::Duration};
 
 use axpoll::IoEvents;
 #[cfg(test)]
@@ -9,7 +9,6 @@ use rdif_serial::{Config, RxErrorFlags, RxFlag, RxSample, SerialEventSet};
 use super::{
     RuntimeIrqBridge, RuntimeShared, RxItem,
     control::{CONTROL_QUEUE_CAPACITY, ControlCommand, ControlOp, ControlRequest, DrainCompletion},
-    deactivate_console,
     ingress::TxFrameCursor,
     log_mailbox::{LogReader, LogRecord, LogRecordCursor, LogRecordKind},
     spsc::{Consumer as SpscConsumer, Producer as SpscProducer},
@@ -23,7 +22,6 @@ pub(super) struct SerialWorker {
     shared: Arc<RuntimeShared>,
     irq_rx: SpscConsumer<RxSample>,
     rx_output: SpscProducer<RxItem>,
-    log_subscription: SpscProducer<LogRecord>,
     pending_rx: Option<PendingRx>,
     port_rx_ready: bool,
     pending_frame: Option<TxFrameCursor>,
@@ -35,6 +33,8 @@ pub(super) struct SerialWorker {
     pending_rearm: SerialEventSet,
     immediate_events: SerialEventSet,
     latched_rx_errors: RxErrorFlags,
+    #[cfg(feature = "fault-injection")]
+    last_wait_timed_out: bool,
 }
 
 impl SerialWorker {
@@ -42,14 +42,12 @@ impl SerialWorker {
         shared: Arc<RuntimeShared>,
         irq_rx: SpscConsumer<RxSample>,
         rx_output: SpscProducer<RxItem>,
-        log_subscription: SpscProducer<LogRecord>,
     ) -> Self {
         let log_reader = shared.log_mailbox.reader();
         Self {
             shared,
             irq_rx,
             rx_output,
-            log_subscription,
             pending_rx: None,
             port_rx_ready: false,
             pending_frame: None,
@@ -61,11 +59,22 @@ impl SerialWorker {
             pending_rearm: SerialEventSet::empty(),
             immediate_events: SerialEventSet::empty(),
             latched_rx_errors: RxErrorFlags::empty(),
+            #[cfg(feature = "fault-injection")]
+            last_wait_timed_out: false,
         }
     }
 
     pub(super) fn run(mut self) {
         loop {
+            // IRQ/atomic producers only ring the worker doorbell. Wake the
+            // subscription consumer from task context after releasing its gate.
+            if self
+                .shared
+                .log_subscription_active
+                .load(core::sync::atomic::Ordering::Acquire)
+            {
+                self.shared.console_progress.notify_all();
+            }
             let register_retry = self.shared.bridge.take_register_retry();
             if register_retry {
                 // The IRQ endpoint could not acquire the register gate, so the
@@ -169,7 +178,22 @@ impl SerialWorker {
             } else if self.shared.polling {
                 crate::task::thread::current::sleep(Duration::from_millis(1));
             } else {
-                self.shared.bridge.wait();
+                let diagnostic_fallback = cfg!(any(
+                    feature = "fault-injection",
+                    all(
+                        feature = "uspace",
+                        any(feature = "ipi", feature = "wake-ipi")
+                    )
+                )) && super::ACTIVE_CONSOLE
+                    .load(core::sync::atomic::Ordering::Acquire)
+                    == self.shared.index;
+                let timed_out = self.shared.bridge.wait(diagnostic_fallback);
+                #[cfg(feature = "fault-injection")]
+                {
+                    self.last_wait_timed_out = timed_out;
+                }
+                #[cfg(not(feature = "fault-injection"))]
+                let _ = timed_out;
             }
         }
     }
@@ -216,7 +240,9 @@ impl SerialWorker {
                 result
             }
             ControlOp::AdoptFirmwareConsole => {
-                let result = self.start_port(PortStart::AdoptFirmwareConsole);
+                let result = self.start_port(PortStart::AdoptFirmwareConsole {
+                    sample_baudrate: self.shared.info.initial_baudrate == 0,
+                });
                 force_service |= result.is_ok();
                 result
             }
@@ -229,10 +255,7 @@ impl SerialWorker {
                 force_service |= result.is_ok();
                 result
             }
-            ControlOp::DiscardRx => {
-                self.discard_rx();
-                Ok(())
-            }
+            ControlOp::DiscardRx => self.discard_rx(),
             ControlOp::DiscardTx => self.discard_tx(),
         };
         command.complete(result);
@@ -240,10 +263,21 @@ impl SerialWorker {
     }
 
     fn start_port(&mut self, start: PortStart<'_>) -> RuntimeResult {
+        self.shared.lifecycle.ensure_available()?;
         if self.shared.started() {
             return Ok(());
         }
-        self.shared
+        // An ordinary start cannot acquire a UART still reserved by the HAL.
+        // Adoption is submitted only by the prepared console handoff.
+        if matches!(start, PortStart::Configure(_))
+            && ax_hal::console::early_serial_address() == Some(self.shared.info.address)
+            && super::ACTIVE_CONSOLE.load(core::sync::atomic::Ordering::Acquire)
+                != self.shared.index
+        {
+            return Err(RuntimeError::SerialConsoleBusy);
+        }
+        let startup_baudrate = self
+            .shared
             .with_port(|port| prepare_port_for_start(port, start))
             .ok_or(RuntimeError::SerialNotStarted)??;
         if let Err(err) = self.shared.enable_irq() {
@@ -252,6 +286,10 @@ impl SerialWorker {
                 .with_port(|port| cleanup_failed_port_start(port, start));
             return Err(err);
         }
+        self.shared.startup_baudrate.store(
+            startup_baudrate.map_or(0, NonZeroU32::get),
+            core::sync::atomic::Ordering::Release,
+        );
         self.shared.ingress.start_accepting();
         self.shared.set_started(true);
         self.pending_rearm = SerialEventSet::RX;
@@ -259,6 +297,9 @@ impl SerialWorker {
     }
 
     fn shutdown_port(&mut self) {
+        if !self.shared.started() {
+            return;
+        }
         self.shared.disable_irq();
         self.shared.set_started(false);
         self.shared.ingress.stop_and_discard();
@@ -277,9 +318,7 @@ impl SerialWorker {
     }
 
     fn set_config(&mut self, config: &Config) -> RuntimeResult {
-        if !self.shared.started() {
-            return Err(RuntimeError::SerialNotStarted);
-        }
+        self.shared.ensure_started()?;
         let result = self
             .shared
             .with_port(|port| {
@@ -300,7 +339,6 @@ impl SerialWorker {
 
     fn stop_faulted_port(&mut self) {
         self.shutdown_port();
-        deactivate_console(&self.shared);
         // SAFETY: the maintenance task is task context and publishes the
         // stopped state before waking poll waiters.
         unsafe {
@@ -311,6 +349,7 @@ impl SerialWorker {
     }
 
     fn discard_tx(&mut self) -> RuntimeResult {
+        self.shared.ensure_started()?;
         self.shared
             .with_port(|port| {
                 if !port.discard_tx() {
@@ -328,7 +367,8 @@ impl SerialWorker {
         Ok(())
     }
 
-    fn discard_rx(&mut self) {
+    fn discard_rx(&mut self) -> RuntimeResult {
+        self.shared.ensure_started()?;
         self.pending_rx = None;
         self.port_rx_ready = false;
         self.latched_rx_errors = RxErrorFlags::empty();
@@ -336,13 +376,16 @@ impl SerialWorker {
         self.immediate_events.remove(SerialEventSet::RX);
 
         let shared = self.shared.clone();
-        shared.with_port(|port| {
-            discard_rx_sources(port, &mut self.irq_rx, &self.shared.bridge);
-        });
+        shared
+            .with_port(|port| {
+                discard_rx_sources(port, &mut self.irq_rx, &self.shared.bridge);
+            })
+            .ok_or(RuntimeError::SerialNotStarted)?;
 
         if !self.shared.polling {
             self.pending_rearm.insert(SerialEventSet::RX);
         }
+        Ok(())
     }
 
     fn service_rx(&mut self, path: RxPath) -> RxServiceOutcome {
@@ -358,7 +401,16 @@ impl SerialWorker {
             } else {
                 let next = match path {
                     RxPath::Irq => self.irq_rx.pop(),
-                    RxPath::Port => self.shared.with_port(|port| port.read_rx()).flatten(),
+                    RxPath::Port => self
+                        .shared
+                        .with_port(|port| {
+                            // An IRQ may have consumed an older prefix after
+                            // this path was selected. Check its queue under the
+                            // same register gate as the hardware read so that
+                            // no IRQ can insert an older sample between them.
+                            self.irq_rx.pop().or_else(|| port.read_rx())
+                        })
+                        .flatten(),
                 };
                 let Some(sample) = next else {
                     source_drained = true;
@@ -542,9 +594,28 @@ impl SerialWorker {
         ) {
             return false;
         }
+        let shared = self.shared.clone();
+        let mut route = shared.log_subscription_gate.lock_irqsave();
         let Some(consumed) = self.log_reader.take(self.shared.index) else {
             return false;
         };
+        #[cfg(feature = "fault-injection")]
+        if consumed.record.kind() == LogRecordKind::Log
+            && !consumed.record.is_truncated()
+            && consumed
+                .record
+                .bytes()
+                .ends_with(super::DEFERRED_TEST_RECORD.as_bytes())
+        {
+            // Structured logs prepend runtime metadata. The unique test body
+            // has no newline, so its exact suffix survives formatting intact.
+            // Observe the real wait result without changing extraction. An
+            // unrelated IRQ consuming the marker must fail the regression.
+            self.shared.deferred_test_consumed.store(
+                if self.last_wait_timed_out { 2 } else { 1 },
+                core::sync::atomic::Ordering::Release,
+            );
+        }
         self.shared
             .stats
             .add_log_sequence_gaps(consumed.sequence_gap);
@@ -555,17 +626,13 @@ impl SerialWorker {
             consumed.record.kind() == LogRecordKind::Log,
             consumed.record.is_truncated(),
         );
-        let _route = self.shared.log_subscription_gate.lock_irqsave();
         let subscription_active = self
             .shared
             .log_subscription_active
             .load(core::sync::atomic::Ordering::Acquire);
-        match route_log_subscription(
-            subscription_active,
-            &mut self.log_subscription,
-            consumed.record,
-        ) {
+        match route_log_subscription(subscription_active, &mut route, consumed.record) {
             Ok(None) => {
+                drop(route);
                 self.shared.console_progress.notify_all();
                 return true;
             }
@@ -578,6 +645,7 @@ impl SerialWorker {
                     .fetch_add(source_len, core::sync::atomic::Ordering::Relaxed);
                 self.shared.stats.add_log_dropped_records(1);
                 self.shared.stats.add_log_dropped(source_len);
+                drop(route);
                 self.shared.console_progress.notify_all();
                 return true;
             }
@@ -587,12 +655,14 @@ impl SerialWorker {
     }
 
     fn logs_serviceable(&self) -> bool {
-        log_extraction_allowed(
-            self.shared
-                .log_barriers
-                .load(core::sync::atomic::Ordering::Acquire),
-            self.control_transaction_pending(),
-        ) && self.shared.log_mailbox.has_pending_for(self.shared.index)
+        self.shared.started()
+            && log_extraction_allowed(
+                self.shared
+                    .log_barriers
+                    .load(core::sync::atomic::Ordering::Acquire),
+                self.control_transaction_pending(),
+            )
+            && self.shared.log_mailbox.has_pending_for(self.shared.index)
     }
 
     fn progress_tx_drain(&mut self) -> bool {
@@ -652,19 +722,29 @@ impl SerialWorker {
 #[derive(Clone, Copy)]
 enum PortStart<'a> {
     Configure(&'a Config),
-    AdoptFirmwareConsole,
+    AdoptFirmwareConsole { sample_baudrate: bool },
 }
 
 fn prepare_port_for_start(
     port: &mut dyn rdif_serial::UartPort,
     start: PortStart<'_>,
-) -> Result<(), rdif_serial::ConfigError> {
-    match start {
-        PortStart::Configure(config) => port.startup(config)?,
-        PortStart::AdoptFirmwareConsole => {}
-    }
+) -> Result<Option<NonZeroU32>, rdif_serial::ConfigError> {
+    let baudrate = match start {
+        PortStart::Configure(config) => {
+            port.startup(config)?;
+            config.baudrate.and_then(NonZeroU32::new)
+        }
+        PortStart::AdoptFirmwareConsole { sample_baudrate } => {
+            port.adopt_firmware_console()?;
+            if sample_baudrate {
+                port.read_baudrate()?
+            } else {
+                None
+            }
+        }
+    };
     port.mask_all();
-    Ok(())
+    Ok(baudrate)
 }
 
 fn cleanup_failed_port_start(port: &mut dyn rdif_serial::UartPort, start: PortStart<'_>) {
@@ -700,17 +780,13 @@ const fn log_extraction_allowed(active_barriers: usize, pending_control: bool) -
 /// and `Err(source_len)` reports one whole-record overflow.
 fn route_log_subscription(
     active: bool,
-    subscription: &mut SpscProducer<LogRecord>,
+    subscription: &mut super::ordered_output::OrderedOutput,
     record: LogRecord,
 ) -> Result<Option<LogRecord>, usize> {
     if !active {
         return Ok(Some(record));
     }
-    let source_len = record.source_len();
-    subscription
-        .push(record)
-        .map(|()| None)
-        .map_err(|_| source_len)
+    subscription.push(record).map(|()| None)
 }
 
 fn discard_rx_sources(
@@ -848,7 +924,7 @@ fn defer_rx_for_output_pressure(
 
 #[cfg(test)]
 mod tests {
-    use alloc::boxed::Box;
+    use alloc::{boxed::Box, vec::Vec};
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
@@ -859,19 +935,28 @@ mod tests {
 
     #[derive(Default)]
     struct FirmwareConsolePort {
-        startup_called: bool,
-        mask_all_called: bool,
-        shutdown_called: bool,
+        operations: Vec<&'static str>,
+        adoption_error: Option<ConfigError>,
     }
 
     impl rdif_serial::UartPort for FirmwareConsolePort {
+        fn adopt_firmware_console(&mut self) -> Result<(), ConfigError> {
+            self.operations.push("adopt");
+            self.adoption_error.map_or(Ok(()), Err)
+        }
+
+        fn read_baudrate(&mut self) -> Result<Option<NonZeroU32>, ConfigError> {
+            self.operations.push("read_baudrate");
+            Ok(NonZeroU32::new(115_200))
+        }
+
         fn startup(&mut self, _config: &Config) -> Result<(), ConfigError> {
-            self.startup_called = true;
+            self.operations.push("startup");
             Ok(())
         }
 
         fn shutdown(&mut self) {
-            self.shutdown_called = true;
+            self.operations.push("shutdown");
         }
 
         fn set_config(&mut self, _config: &Config) -> Result<(), ConfigError> {
@@ -899,7 +984,7 @@ mod tests {
         fn mask(&mut self, _sources: SerialEventSet) {}
 
         fn mask_all(&mut self) {
-            self.mask_all_called = true;
+            self.operations.push("mask_all");
         }
 
         fn rearm(&mut self, _sources: SerialEventSet) -> SerialEventSet {
@@ -987,12 +1072,24 @@ mod tests {
 
     #[test]
     fn firmware_console_adoption_does_not_reinitialize_working_uart() {
-        let mut port = FirmwareConsolePort::default();
+        for (sample_baudrate, expected_baudrate, expected_operations) in [
+            (false, None, &["adopt", "mask_all"][..]),
+            (
+                true,
+                NonZeroU32::new(115_200),
+                &["adopt", "read_baudrate", "mask_all"][..],
+            ),
+        ] {
+            let mut port = FirmwareConsolePort::default();
+            let baudrate = prepare_port_for_start(
+                &mut port,
+                PortStart::AdoptFirmwareConsole { sample_baudrate },
+            )
+            .unwrap();
 
-        prepare_port_for_start(&mut port, PortStart::AdoptFirmwareConsole).unwrap();
-
-        assert!(!port.startup_called);
-        assert!(port.mask_all_called);
+            assert_eq!(baudrate, expected_baudrate);
+            assert_eq!(port.operations, expected_operations);
+        }
     }
 
     #[test]
@@ -1000,20 +1097,29 @@ mod tests {
         let mut port = FirmwareConsolePort::default();
         let config = Config::new().baudrate(230_400);
 
-        prepare_port_for_start(&mut port, PortStart::Configure(&config)).unwrap();
+        let baudrate = prepare_port_for_start(&mut port, PortStart::Configure(&config)).unwrap();
 
-        assert!(port.startup_called);
-        assert!(port.mask_all_called);
+        assert_eq!(baudrate, NonZeroU32::new(230_400));
+        assert_eq!(port.operations, ["startup", "mask_all"]);
     }
 
     #[test]
     fn failed_adoption_does_not_reset_the_firmware_uart() {
-        let mut port = FirmwareConsolePort::default();
+        let mut port = FirmwareConsolePort {
+            adoption_error: Some(ConfigError::RegisterError),
+            ..Default::default()
+        };
 
-        cleanup_failed_port_start(&mut port, PortStart::AdoptFirmwareConsole);
+        let start = PortStart::AdoptFirmwareConsole {
+            sample_baudrate: true,
+        };
+        assert_eq!(
+            prepare_port_for_start(&mut port, start),
+            Err(ConfigError::RegisterError)
+        );
+        cleanup_failed_port_start(&mut port, start);
 
-        assert!(!port.mask_all_called);
-        assert!(!port.shutdown_called);
+        assert_eq!(port.operations, ["adopt"]);
     }
 
     #[test]
@@ -1023,8 +1129,7 @@ mod tests {
 
         cleanup_failed_port_start(&mut port, PortStart::Configure(&config));
 
-        assert!(port.mask_all_called);
-        assert!(port.shutdown_called);
+        assert_eq!(port.operations, ["mask_all", "shutdown"]);
     }
 
     #[test]
@@ -1155,7 +1260,7 @@ mod tests {
 
     #[test]
     fn log_subscription_switches_only_complete_records() {
-        let (mut producer, mut consumer) = super::super::spsc::channel(2);
+        let mut producer = super::super::ordered_output::OrderedOutput::new(2);
         let first = LogRecord::format(
             0,
             0,
@@ -1180,12 +1285,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(consumer.pop().unwrap().bytes(), b":host\r\n");
+        assert_eq!(producer.pop().unwrap().bytes(), b":host\r\n");
     }
 
     #[test]
     fn full_log_subscription_drops_one_whole_record() {
-        let (mut producer, _consumer) = super::super::spsc::channel(1);
+        let mut producer = super::super::ordered_output::OrderedOutput::new(1);
         let record = |sequence, text| {
             LogRecord::format(
                 0,
@@ -1208,3 +1313,6 @@ mod tests {
         assert_eq!(overflow, "second".len());
     }
 }
+
+#[cfg(test)]
+mod handoff_tests;

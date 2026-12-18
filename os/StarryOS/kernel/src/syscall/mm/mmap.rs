@@ -6,14 +6,14 @@ use ax_memory_set::MappingError;
 use ax_runtime::hal::paging::MappingFlags;
 use linux_raw_sys::general::*;
 
+use super::placement::find_mapping_start;
 use crate::{
     StarryError, StarryResult,
     file::get_file_like,
     mm::{
-        HugePageAdvice, MappingOperation, MappingPublication, MemlockLimit, SharedMemoryObject,
-        VmaAccessPattern, VmaAdviceUpdate, VmaLockMode, VmaMremapSource,
+        HugePageAdvice, MappingOperation, MappingPublication, MemlockLimit, PopulateAccess,
+        SharedMemoryObject, VmaAccessPattern, VmaAdviceUpdate, VmaLockMode, VmaMremapSource,
     },
-    pseudofs::{Device, DeviceMmap},
     syscall::fs::{memfd_check_write_seal, memfd_check_write_seal_for_shared_file_backend},
 };
 
@@ -84,6 +84,10 @@ fn reported_mapping_flags_from_prot(value: MmapProt) -> MappingFlags {
     flags
 }
 
+fn mapping_attributes(flags: MappingFlags) -> MappingFlags {
+    flags & (MappingFlags::DEVICE | MappingFlags::UNCACHED)
+}
+
 /// Derive the immutable permission envelope from the mapping source rather
 /// than from its initial `PROT_*` value.
 ///
@@ -92,8 +96,9 @@ fn reported_mapping_flags_from_prot(value: MmapProt) -> MappingFlags {
 /// initial empty PTE flags as `VM_MAY* == 0` makes that valid transition fail
 /// with `EACCES`.  Anonymous and private COW mappings may acquire any ordinary
 /// user permission later; shared file mappings may acquire write permission
-/// only when the file was opened writable.  Linear device mappings keep their
-/// driver-selected envelope unchanged.
+/// only when the file was opened writable. Unrestricted linear device
+/// mappings keep their driver-selected envelope; data-only device mappings
+/// retain their explicit read/write and no-execute ceiling.
 fn maximum_mapping_flags_for_backend(
     backend: &MappingOperation,
     current: MappingFlags,
@@ -109,14 +114,6 @@ fn checked_align_up(value: usize, alignment: usize) -> StarryResult<usize> {
         .checked_add(alignment - 1)
         .map(|rounded| rounded & !(alignment - 1))
         .ok_or(StarryError::InvalidInput)
-}
-
-fn capped_device_map_len(
-    request_len: usize,
-    available_len: usize,
-    page_size: usize,
-) -> StarryResult<usize> {
-    Ok(request_len.min(checked_align_up(available_len, page_size)?))
 }
 
 bitflags::bitflags! {
@@ -261,54 +258,21 @@ pub fn sys_mmap(
     } else {
         Some(get_file_like(fd)?)
     };
-    // Only probe `device_mmap` for MAP_SHARED. MAP_PRIVATE always maps
-    // through the file_mmap/CoW path below and never consumes this result, so
-    // calling it would be wasted work — and for fds whose `device_mmap` has
-    // side effects (e.g. a perf-event ringbuf allocation) it would leave the
-    // fd in a half-initialized state that rejects the later real MAP_SHARED
-    // mapping. Probe lazily here, then commit it in the MAP_SHARED arm.
-    let device_mmap_top = if matches!(map_type, MmapFlags::SHARED) {
-        file.as_ref()
-            .map(|fl| fl.device_mmap(offset as u64, length as u64))
-    } else {
-        None
-    };
-    // A device implementation has committed to this mapping contract once it
-    // returns an error. Reject it before MAP_FIXED can tear down an existing
-    // mapping; only `DeviceMmap::None` selects the file-backed fallback.
-    let mut device_mmap_top = match device_mmap_top {
-        Some(Err(error)) => return Err(error),
-        result => result,
+    // Shared mapping plans may reserve backing storage. Only ask the open
+    // file for a plan when the requested mapping will use it.
+    let mut shared_mapping = match (&file, map_type) {
+        (Some(file), MmapFlags::SHARED) => file.shared_mapping(offset as u64, length as u64)?,
+        _ => None,
     };
 
-    // Validate file_mmap permissions and memfd seals before any destructive
-    // MAP_FIXED unmap (Linux `do_mmap` ordering; avoids tearing down the old
-    // mapping on `EACCES` / `EPERM`). MAP_PRIVATE always uses file_mmap below,
-    // even if device_mmap reports a direct mapping.
+    // File access and seals are checked before replacement can publish.
     if let Some(ref fl) = file {
-        let needs_file_mmap_checks = match map_type {
-            MmapFlags::PRIVATE => true,
-            MmapFlags::SHARED => {
-                // `DeviceMmap::None` means "fall back to file_mmap" (memfd,
-                // regular files). A device implementation's error is already
-                // committed and must survive to userspace.
-                let Some(device) = device_mmap_top.as_ref() else {
-                    return Err(StarryError::BadState);
-                };
-                match device {
-                    Ok(DeviceMmap::PhysicalCached(..)) => false,
-                    Ok(DeviceMmap::Physical(..))
-                    | Ok(DeviceMmap::PhysicalResolved(..))
-                    | Ok(DeviceMmap::PhysicalPages(..))
-                    | Ok(DeviceMmap::Cache(_)) => false,
-                    Ok(DeviceMmap::None) => true,
-                    Err(_) => false,
-                }
-            }
-            _ => false,
+        let flags = match (map_type, &shared_mapping) {
+            (MmapFlags::SHARED, Some(mapping)) => mapping.file_access(),
+            (MmapFlags::SHARED | MmapFlags::PRIVATE, _) => Some(fl.file_mmap()?.1),
+            _ => None,
         };
-        if needs_file_mmap_checks {
-            let (_backend, flags) = fl.file_mmap()?;
+        if let Some(flags) = flags {
             if !flags.contains(FileFlags::READ) {
                 return Err(StarryError::PermissionDenied);
             }
@@ -345,10 +309,9 @@ pub fn sys_mmap(
             .as_usize()
             .saturating_sub(STACK_GUARD_GAP);
         let limit = VirtAddrRange::new(aspace.base(), VirtAddr::from(upper));
-        aspace
-            .find_free_area(VirtAddr::from(aligned), length, limit, align)
-            .or(aspace.find_free_area(aspace.base(), length, limit, align))
-            .ok_or(StarryError::NoMemory)?
+        find_mapping_start(VirtAddr::from(aligned), aspace.base(), |hint| {
+            aspace.find_free_area(hint, length, limit, align)
+        })?
     };
 
     // IonBufferFile 特殊处理：直接线性映射物理地址，跳过通用 file_mmap/device_mmap 路径。
@@ -424,188 +387,25 @@ pub fn sys_mmap(
     let reported_mapping_flags = reported_mapping_flags_from_prot(permission_flags);
 
     let backend = match map_type {
-        MmapFlags::SHARED => {
-            if let Some(ref file) = file {
-                let Some(device_mmap) = device_mmap_top.take() else {
-                    return Err(StarryError::BadState);
-                };
-                match device_mmap {
-                    Ok(DeviceMmap::Physical(mut range, retain)) => {
-                        mapping_flags |= MappingFlags::UNCACHED;
-                        range.start = range
-                            .start
-                            .checked_add(offset)
-                            .ok_or(StarryError::InvalidInput)?;
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = length.min(range.size().align_down(page_size));
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    Ok(DeviceMmap::PhysicalCached(mut range, retain)) => {
-                        range.start = range
-                            .start
-                            .checked_add(offset)
-                            .ok_or(StarryError::InvalidInput)?;
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = length.min(range.size().align_down(page_size));
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    Ok(DeviceMmap::PhysicalResolved(range, retain)) => {
-                        mapping_flags |= MappingFlags::UNCACHED;
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = length.min(range.size().align_down(page_size));
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    Ok(DeviceMmap::PhysicalPages(pages, retain)) => {
-                        length = length.min(pages.len() * PAGE_SIZE_4K);
-                        MappingOperation::new_shared(
-                            start,
-                            Arc::new(SharedMemoryObject::borrowed(pages, PAGE_SIZE_4K, retain)?),
-                        )
-                    }
-                    Ok(DeviceMmap::None) => {
-                        let (backend, flags) = file.file_mmap()?;
-                        if !flags.contains(FileFlags::READ) {
-                            return Err(StarryError::PermissionDenied);
-                        }
-                        if permission_flags.contains(MmapProt::WRITE)
-                            && !flags.contains(FileFlags::WRITE)
-                        {
-                            return Err(StarryError::PermissionDenied);
-                        }
-                        match backend.clone() {
-                            FileBackend::Cached(cache) => {
-                                // TODO(mivik): file mmap page size
-                                MappingOperation::new_file(start, cache, flags, offset, true)?
-                            }
-                            FileBackend::Direct(loc) => {
-                                let device = loc
-                                    .entry()
-                                    .downcast::<Device>()
-                                    .map_err(|_| crate::StarryError::NoSuchDevice)?;
-                                match device.mmap(offset as u64, length as u64) {
-                                    DeviceMmap::None => {
-                                        return Err(crate::StarryError::NoSuchDevice);
-                                    }
-                                    DeviceMmap::Physical(range, retain) => {
-                                        mapping_flags |= MappingFlags::UNCACHED;
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length =
-                                            capped_device_map_len(length, range.size(), page_size)?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    DeviceMmap::PhysicalCached(range, retain) => {
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length =
-                                            capped_device_map_len(length, range.size(), page_size)?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    DeviceMmap::PhysicalResolved(range, retain) => {
-                                        mapping_flags |= MappingFlags::UNCACHED;
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length =
-                                            capped_device_map_len(length, range.size(), page_size)?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    DeviceMmap::PhysicalPages(pages, retain) => {
-                                        length = length.min(pages.len() * PAGE_SIZE_4K);
-                                        MappingOperation::new_shared(
-                                            start,
-                                            Arc::new(SharedMemoryObject::borrowed(
-                                                pages,
-                                                PAGE_SIZE_4K,
-                                                retain,
-                                            )?),
-                                        )
-                                    }
-                                    DeviceMmap::Cache(cache) => MappingOperation::new_file(
-                                        start, cache, flags, offset, true,
-                                    )?,
-                                }
-                            }
-                        }
-                    }
-                    Ok(_) => return Err(StarryError::InvalidInput),
-                    Err(error) => return Err(error),
-                }
-            } else {
-                MappingOperation::new_shared(
-                    start,
-                    Arc::new(SharedMemoryObject::allocate(length, PAGE_SIZE_4K)?),
-                )
+        MmapFlags::SHARED => match (&file, shared_mapping.take()) {
+            (_, Some(plan)) => {
+                let mapping = plan.finish(start, offset, length, page_size)?;
+                length = mapping.length;
+                mapping_flags |= mapping.flags;
+                mapping.backend
             }
-        }
+            (Some(file), None) => {
+                let (backend, flags) = file.file_mmap()?;
+                let FileBackend::Cached(cache) = backend else {
+                    return Err(StarryError::NoSuchDevice);
+                };
+                MappingOperation::new_file(start, cache, flags, offset, true)?
+            }
+            (None, None) => MappingOperation::new_shared(
+                start,
+                Arc::new(SharedMemoryObject::allocate(length, PAGE_SIZE_4K)?),
+            ),
+        },
         MmapFlags::PRIVATE => {
             if let Some(ref file) = file {
                 // Private file-backed mmap
@@ -616,13 +416,19 @@ pub fn sys_mmap(
                 if !file_flags.contains(FileFlags::READ) {
                     return Err(StarryError::PermissionDenied);
                 }
-                MappingOperation::new_cow(start, page_size, backend, offset as u64, None, false)
+                MappingOperation::new_cow(start, page_size, backend, offset as u64, None, false)?
             } else {
                 MappingOperation::new_alloc(start, page_size, "")
             }
         }
         _ => return Err(StarryError::InvalidInput),
     };
+
+    let write_access = file
+        .as_ref()
+        .and_then(|file| file.downcast_ref::<crate::file::File>())
+        .and_then(|file| file.inner().write_access().cloned());
+    let backend = backend.with_write_access(write_access);
 
     let lock_mode = if map_flags.contains(MmapFlags::LOCKED) {
         VmaLockMode::Locked
@@ -633,18 +439,27 @@ pub fn sys_mmap(
     let replace_existing =
         map_flags.contains(MmapFlags::FIXED) && !map_flags.contains(MmapFlags::FIXED_NOREPLACE);
     let maximum_mapping_flags = maximum_mapping_flags_for_backend(&backend, mapping_flags);
-    aspace.map_with_permissions_publication(
-        start,
-        length,
-        crate::mm::MappingPermissions {
-            current: mapping_flags,
-            reported: reported_mapping_flags,
-            maximum: maximum_mapping_flags,
-        },
-        populate,
-        backend,
-        MappingPublication::mmap(replace_existing, lock_mode, mapping_memlock_limit),
-    )?;
+    let permissions = crate::mm::MappingPermissions {
+        current: mapping_flags,
+        reported: reported_mapping_flags,
+        maximum: maximum_mapping_flags,
+    };
+    let appended = anonymous
+        && map_type == MmapFlags::PRIVATE
+        && page_size == PAGE_SIZE_4K
+        && !replace_existing
+        && !populate
+        && aspace.try_append_anonymous_mapping(start, length, permissions)?;
+    if !appended {
+        aspace.map_with_permissions_publication(
+            start,
+            length,
+            permissions,
+            populate,
+            backend,
+            MappingPublication::mmap(replace_existing, lock_mode, mapping_memlock_limit),
+        )?;
+    }
     drop(aspace);
 
     // perf side-band: an executable, file-backed mapping is (almost always) a
@@ -753,13 +568,18 @@ pub fn sys_mprotect(
         }
         let fragment_start = fragment.range.start;
         let fragment_size = fragment.range.size();
+        let retained_attributes = aspace
+            .find_area_snapshot(fragment_start)
+            .ok_or(StarryError::BadState)?
+            .flags();
+        let fragment_flags = new_flags | mapping_attributes(retained_attributes);
         if permission_flags.contains(MmapProt::WRITE) {
             // Capability and seal checks precede this fragment's receipt, but
             // do not roll back already committed Linux-visible prefixes.
             for file in aspace.validate_mprotect_mapping_capabilities(
                 fragment_start,
                 fragment_size,
-                new_flags,
+                fragment_flags,
             )? {
                 memfd_check_write_seal_for_shared_file_backend(&file)?;
             }
@@ -767,7 +587,7 @@ pub fn sys_mprotect(
         aspace.protect_with_reported_flags(
             fragment_start,
             fragment_size,
-            new_flags,
+            fragment_flags,
             reported_flags,
         )?;
         cursor = fragment.range.end;
@@ -1269,13 +1089,15 @@ pub fn sys_madvise(
     match advice as u32 {
         MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE
         | MADV_REMOVE | MADV_DONTFORK | MADV_DOFORK | MADV_HUGEPAGE | MADV_NOHUGEPAGE
-        | MADV_DONTDUMP | MADV_DODUMP | MADV_PAGEOUT | MADV_DONTNEED_LOCKED => {}
+        | MADV_DONTDUMP | MADV_DODUMP | MADV_PAGEOUT | MADV_DONTNEED_LOCKED | MADV_WIPEONFORK
+        | MADV_KEEPONFORK | MADV_POPULATE_READ | MADV_POPULATE_WRITE => {}
         // Recognized Linux advice values without a Starry implementation must
         // be visible to callers.  Returning EOPNOTSUPP prevents an accidental
         // successful no-op from being mistaken for reclaim, THP, or poisoning.
-        MADV_WIPEONFORK | MADV_KEEPONFORK | MADV_MERGEABLE | MADV_UNMERGEABLE | MADV_COLD
-        | MADV_POPULATE_READ | MADV_POPULATE_WRITE | MADV_COLLAPSE | MADV_HWPOISON
-        | MADV_SOFT_OFFLINE => return Err(StarryError::OperationNotSupported),
+        MADV_MERGEABLE | MADV_UNMERGEABLE | MADV_COLD | MADV_COLLAPSE | MADV_HWPOISON
+        | MADV_SOFT_OFFLINE => {
+            return Err(StarryError::OperationNotSupported);
+        }
         _ => return Err(StarryError::InvalidInput),
     }
 
@@ -1297,6 +1119,22 @@ pub fn sys_madvise(
     let aspace_arc = curr.as_thread().proc_data.pin_aspace()?;
     let mut cursor = start_va;
     let mut saw_gap = false;
+
+    if matches!(advice as u32, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
+        let access = if advice as u32 == MADV_POPULATE_WRITE {
+            PopulateAccess::Write
+        } else {
+            PopulateAccess::Read
+        };
+        aspace_arc.populate_advised_range(VirtAddrRange::new(start_va, end), access, || {
+            current
+                .as_thread()
+                .signal()
+                .pending()
+                .has(starry_signal::Signo::SIGKILL)
+        })?;
+        return Ok(0);
+    }
 
     if advice as u32 == MADV_REMOVE {
         while cursor < end {
@@ -1326,21 +1164,24 @@ pub fn sys_madvise(
                 .ok_or(StarryError::InvalidInput)?;
         }
     } else if advice as u32 == MADV_PAGEOUT {
-        // Linux treats PAGEOUT as a best-effort LRU reclaim request.  Starry
-        // currently has a typed eviction path only for disk-backed file-cache
-        // PageObjects: it snapshots rmap, drops cache/aspace locks, clears each
-        // PTE through that address space's receipt, waits for TLB retirement,
-        // and only then releases the clean cache owner.  Anonymous/private and
-        // tmpfs mappings would require swap ownership; report that missing
-        // capability instead of discarding their contents or claiming a no-op
-        // success.
+        // Anonymous compressed swap uses the MM mutation lock. File-cache
+        // rmap eviction must instead run outside it because it pins this MM.
         while cursor < end {
-            let aspace = aspace_arc.lock();
+            let mut aspace = aspace_arc.lock();
             let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
                 saw_gap = true;
                 break;
             };
             saw_gap |= fragment.gap_before;
+            if fragment.is_locked() || fragment.is_special() {
+                return Err(StarryError::InvalidInput);
+            }
+            if fragment.is_private_anonymous() {
+                cursor = aspace.pageout_anonymous_batch(fragment.range)?;
+                drop(aspace);
+                crate::task::yield_now();
+                continue;
+            }
             let fragment_end = fragment.range.end;
             // Rmap-driven eviction pins and mutates the target address space,
             // so never enter it while holding the VMA publication lock.
@@ -1349,21 +1190,43 @@ pub fn sys_madvise(
             cursor = fragment_end;
         }
     } else if advice as u32 == MADV_WILLNEED {
-        // With CONFIG_SWAP disabled Linux returns EBADF for anonymous private
-        // VMAs. File and shmem prefetch require a backend reservation API that
-        // Starry does not yet expose, so keep that capability explicit instead
-        // of pretending that the hint was consumed.
-        let aspace = aspace_arc.lock();
-        let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
-            return Err(StarryError::NoMemory);
-        };
-        if fragment.gap_before {
-            return Err(StarryError::NoMemory);
+        // Compressed anonymous entries restore under the MM lock without disk
+        // I/O. File-backed readahead drops the VMA publication lock before
+        // entering the page cache so backing I/O and rmap trimming never nest
+        // under it.
+        while cursor < end {
+            if current
+                .as_thread()
+                .signal()
+                .pending()
+                .has(starry_signal::Signo::SIGKILL)
+            {
+                break;
+            }
+            let fragment = {
+                let mut aspace = aspace_arc.lock();
+                let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
+                    saw_gap = true;
+                    break;
+                };
+                saw_gap |= fragment.gap_before;
+                if fragment.is_private_anonymous() {
+                    aspace.restore_swapped_range(fragment.range)?;
+                    cursor = fragment.range.end;
+                    continue;
+                }
+                fragment
+            };
+            let fragment_end = fragment.range.end;
+            fragment.willneed(|| {
+                current
+                    .as_thread()
+                    .signal()
+                    .pending()
+                    .has(starry_signal::Signo::SIGKILL)
+            })?;
+            cursor = fragment_end;
         }
-        if fragment.is_private_anonymous() {
-            return Err(StarryError::BadFileDescriptor);
-        }
-        return Err(StarryError::OperationNotSupported);
     } else if matches!(
         advice as u32,
         MADV_NORMAL
@@ -1371,6 +1234,8 @@ pub fn sys_madvise(
             | MADV_SEQUENTIAL
             | MADV_DONTFORK
             | MADV_DOFORK
+            | MADV_WIPEONFORK
+            | MADV_KEEPONFORK
             | MADV_DONTDUMP
             | MADV_DODUMP
     ) {
@@ -1380,6 +1245,8 @@ pub fn sys_madvise(
             MADV_SEQUENTIAL => VmaAdviceUpdate::AccessPattern(VmaAccessPattern::Sequential),
             MADV_DONTFORK => VmaAdviceUpdate::DontFork(true),
             MADV_DOFORK => VmaAdviceUpdate::DontFork(false),
+            MADV_WIPEONFORK => VmaAdviceUpdate::WipeOnFork(true),
+            MADV_KEEPONFORK => VmaAdviceUpdate::WipeOnFork(false),
             MADV_DONTDUMP => VmaAdviceUpdate::DontDump(true),
             MADV_DODUMP => VmaAdviceUpdate::DontDump(false),
             _ => unreachable!(),
@@ -1392,12 +1259,26 @@ pub fn sys_madvise(
                 break;
             };
             saw_gap |= fragment.gap_before;
-            if reject_special && fragment.is_special() {
+            if (reject_special && fragment.is_special())
+                || (advice as u32 == MADV_WIPEONFORK && !fragment.is_private_anonymous())
+            {
                 return Err(StarryError::InvalidInput);
             }
             let fragment_start = fragment.range.start;
             let fragment_len = fragment.range.size();
-            aspace.advise_vma_policy(fragment_start, fragment_len, update)?;
+            aspace
+                .advise_vma_policy(fragment_start, fragment_len, update)
+                .map_err(|error| {
+                    // Linux madvise_behavior translates VMA-update ENOMEM
+                    // to EAGAIN; an unmapped hole is reported separately below.
+                    if matches!(advice as u32, MADV_WIPEONFORK | MADV_KEEPONFORK)
+                        && matches!(error, StarryError::NoMemory)
+                    {
+                        StarryError::WouldBlock
+                    } else {
+                        error
+                    }
+                })?;
             cursor = fragment_start
                 .checked_add(fragment_len)
                 .ok_or(StarryError::InvalidInput)?;
@@ -1594,9 +1475,9 @@ pub fn sys_mlock2(
     aspace.lock_vma_range(start, size, lock_mode, memlock_limit)?;
     if lock_mode == VmaLockMode::Locked {
         // Plain mlock (flags == 0): honor the "fault now" contract by faulting
-        // the whole range in, reporting ENOMEM on any unmapped page. On this
-        // no-swap kernel the faulted pages then stay resident, satisfying mlock's
-        // residency guarantee. `populate_area` is the MAP_POPULATE primitive.
+        // the whole range in, reporting ENOMEM on any unmapped page. Swap
+        // selection excludes locked VMAs, so the faulted pages stay resident.
+        // `populate_area` also restores existing anonymous swap entries.
         aspace.populate_area(start, size, MappingFlags::READ)?;
     }
     Ok(0)
@@ -1624,13 +1505,47 @@ pub fn sys_munlock(
 }
 
 #[cfg(all(test, not(axtest)))]
-fn mmap_capped_device_map_len_rules_hold_for_test() -> bool {
-    // capped_device_map_len: returns min of request and aligned available.
+fn mmap_device_map_len_rules_hold_for_test() -> bool {
+    use crate::mm::device_map_len;
+    #[cfg(feature = "rknpu")]
+    use crate::mm::page_capped_device_map_len;
+    // KPU_CFG_SIZE is 0x800 on the K230. The VMA is page-granular, so the
+    // ordinary MMIO contract must retain the containing 4 KiB page.
     let page_size = PAGE_SIZE_4K;
-    assert_eq!(capped_device_map_len(1000, 4096, page_size).unwrap(), 1000); // request < available
-    assert_eq!(capped_device_map_len(8192, 4096, page_size).unwrap(), 4096); // request > available
-    assert_eq!(capped_device_map_len(0, 8192, page_size).unwrap(), 0); // zero request
-    assert_eq!(capped_device_map_len(5000, 4096, page_size).unwrap(), 4096); // request > available (aligned)
+    assert_eq!(
+        device_map_len(PAGE_SIZE_4K, 0x800, PAGE_SIZE_4K).unwrap(),
+        PAGE_SIZE_4K
+    );
+    assert_eq!(device_map_len(0x800, 0x800, PAGE_SIZE_4K).unwrap(), 0x800);
+
+    #[cfg(feature = "rknpu")]
+    {
+        // Device GEMs expose only fully initialized pages; a partial final
+        // page is not safe to publish because its allocation layout covers
+        // only the requested bytes.
+        assert_eq!(
+            page_capped_device_map_len(1000, 4096, page_size).unwrap(),
+            1000
+        ); // request < available
+        assert_eq!(
+            page_capped_device_map_len(8192, 4096, page_size).unwrap(),
+            4096
+        ); // request > available
+        assert_eq!(page_capped_device_map_len(0, 8192, page_size).unwrap(), 0); // zero request
+        assert_eq!(
+            page_capped_device_map_len(5000, 4096, page_size).unwrap(),
+            4096
+        ); // request > available (aligned)
+        assert_eq!(
+            page_capped_device_map_len(0x2_000, 0x1_001, page_size).unwrap(),
+            0x1_000
+        );
+        assert_eq!(
+            page_capped_device_map_len(0x10_000, 0x9_708, page_size).unwrap(),
+            0x9_000
+        );
+        assert!(page_capped_device_map_len(0x1000, 0x1001, 0).is_err());
+    }
     assert!(checked_align_up(usize::MAX, page_size).is_err());
     true
 }
@@ -1638,7 +1553,7 @@ fn mmap_capped_device_map_len_rules_hold_for_test() -> bool {
 #[cfg(all(test, not(axtest)))]
 mod tests {
     #[test]
-    fn mmap_capped_device_map_len_rules_hold() {
-        assert!(super::mmap_capped_device_map_len_rules_hold_for_test());
+    fn mmap_device_map_len_rules_hold() {
+        assert!(super::mmap_device_map_len_rules_hold_for_test());
     }
 }

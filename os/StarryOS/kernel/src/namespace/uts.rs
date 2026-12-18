@@ -4,7 +4,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::sync::IrqMutex;
+use crate::sync::RawSpinLock;
 
 mod build_info {
     include!(concat!(env!("OUT_DIR"), "/build_info.rs"));
@@ -12,8 +12,8 @@ mod build_info {
 
 /// The initial root UTS namespace, shared by all processes until
 /// they call `unshare(CLONE_NEWUTS)`.
-pub static ROOT_UTS_NS: ax_lazyinit::LazyLock<Arc<IrqMutex<UtNamespace>>> =
-    ax_lazyinit::LazyLock::new(|| Arc::new(IrqMutex::new(UtNamespace::new_root())));
+pub static ROOT_UTS_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<UtNamespace>>> =
+    ax_lazyinit::LazyLock::new(|| Arc::new(RawSpinLock::new(UtNamespace::new_root())));
 
 const fn pad_str(info: &str) -> [c_char; 65] {
     let mut data: [c_char; 65] = [0; 65];
@@ -56,16 +56,28 @@ impl UtNamespace {
     }
 }
 
+const SYSNAME: &str = "Linux";
+const RELEASE: &str = "10.0.0";
+const VERSION: &str = "10.0.0";
+
+/// The fields used by /proc/version are independent of the caller's UTS namespace.
+pub(crate) fn version_banner() -> alloc::string::String {
+    alloc::format!(
+        "{SYSNAME} version {RELEASE} (StarryOS {}) {VERSION}\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// Build a `new_utsname` from a UTS namespace.
 /// The `sysname`, `release`, `version`, and `machine` fields are
 /// system-wide constants; only `nodename` and `domainname` are
 /// per-namespace.
 pub fn build_utsname(ns: &UtNamespace) -> linux_raw_sys::system::new_utsname {
     linux_raw_sys::system::new_utsname {
-        sysname: pad_str("Linux"),
+        sysname: pad_str(SYSNAME),
         nodename: ns.nodename,
-        release: pad_str("10.0.0"),
-        version: pad_str("10.0.0"),
+        release: pad_str(RELEASE),
+        version: pad_str(VERSION),
         machine: pad_str(build_info::ARCH),
         domainname: ns.domainname,
     }

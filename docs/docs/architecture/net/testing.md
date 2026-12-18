@@ -7,6 +7,8 @@ sidebar_label: "测试与限制"
 
 `ax-net` 测试分三层：`net/ax-net` crate 内单元测试覆盖协议栈内部数据结构和路由/绑定语义；StarryOS system 测试覆盖 Linux ABI 观测面；`apps/starry/qemu/dual-net` 覆盖双网口 DHCP、路由和并发数据面。
 
+本文记录现有测试资产与运行条件，不把测试名称、数量或固定输入作为新增测试模板。后续维护统一遵循 [test-quality](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md)：复用或增强通用网络功能证明，参数回读与默认值检查并入实际选路、连接或收发行为，无独立价值时删除。此处资产记录不表示已有测试均完成清理。
+
 ## 1. 测试资产
 
 网络测试按纯数据结构、host-test、StarryOS system case 和双网卡集成场景分层，每层验证不同故障面。下表把测试位置与职责对应起来，选择验证命令时应优先使用能覆盖原始行为边界的最低层测试，再补充跨系统路径。
@@ -15,7 +17,7 @@ sidebar_label: "测试与限制"
 | --- | --- | --- |
 | crate 单元测试 | `net/ax-net/src` 内各 `#[cfg(test)]` 模块 | 验证 `RouteTable`、`NetControl`/`Service`、TCP/UDP 设备绑定、UDP bind 表、TCP listen 表和通用 socket option |
 | host 集成测试 | `net/ax-net/tests/std.rs` | 验证 public 配置/快照、option dispatch、credentials 和 route 数据类型；需要 `host-test` |
-| StarryOS system 测试 | `test-suit/starryos/qemu/system` | 验证 Linux socket syscall、ioctl、AF_PACKET、netlink、procfs 等 ABI |
+| StarryOS system 测试 | `test-suit/starryos/qemu/standard/system` | 验证 Linux socket syscall、ioctl、AF_PACKET、netlink、procfs 等 ABI |
 | dual-net 集成测试 | `apps/starry/qemu/dual-net` | 验证两张 virtio-net、双 DHCP、接口绑定下载和并发数据面 |
 | xtask 结构自检 | `scripts/axbuild/src/rootfs/qemu/tests.rs` | 验证 rootfs 参数补全不重复注入绑定到 `net0` 的自定义网卡（`ensure_disk_boot_net_preserves_custom_network_device_bound_to_net0`） |
 
@@ -134,7 +136,7 @@ TCP 监听表测试位于 `listen_table.rs`，验证 wildcard/具体地址 liste
 
 queue runtime 与统计还有专门覆盖：protocol generation 测试验证同步 flush 不取得第二 ownership；状态机穷举验证 `MISSED`、rearm window 与 `DISABLED` 不可复活；source affinity 测试验证 shared IRQ 同 CPU、独立 source 可分布；源码契约测试确认 queue executor 没有 periodic timeout。Ethernet 的 padding、ARP deferred frame、malformed frame 和 pending buffer 测试继续验证 `/proc/net/dev` 的 L2 长度/error/drop 口径。`net/ax-net/tests/std.rs` 的 6 个 public API 集成测试仅在 `host-test` feature 下构建。
 
-`DeviceBinding` 使用 atomic raw ifindex 保存，这个测试验证 public 语义不会因为内部原子编码而丢失。
+`DeviceBinding` 使用 atomic raw ifindex 保存。独立回读只能说明存储结果；后续应通过绑定后实际选路、连接或收发结果验证能力，按通用功能规则处置已有回读测试。
 
 ### DMA 与批次提交回归
 
@@ -156,19 +158,22 @@ Ethernet 发送回归检查 IPv4/IPv6 组播 MAC、有限广播和子网广播�
 回压后重试时不进入 ARP、不改写 IP payload 或请求 checksum 卸载。
 
 板端验证还需要确认每轮退出前的 `flush()` 真正推动已发布发送、replacement refill
-不会饿死 RX，以及接收端数据正确；显式驱动 checksum 请求需单独验证。Orange Pi 5 Plus 的 iperf3 矩阵
-使用 `apps/starry/iperf3/iperf-bench.sh`，记录构建提交、FIT 与脚本 SHA-256、链路速率、
-每轮 receiver 结果。吞吐数据单独记录，不能替代 token 生命周期与 IRQ 状态机断言。
+不会饿死 RX，以及接收端数据正确；显式驱动 checksum 请求需单独验证。Orange Pi 5 Plus 的 HTTP 流式吞吐矩阵
+使用 `benchmarks/starry/network-throughput/network-bench.sh`，通过 ostool-server 的
+HTTP 网络测试端口 3000 运行单流、双向和多流矩阵；每日任务显式选择
+`--board-config board-orangepi-5-plus.toml`。记录构建提交、FIT 与脚本 SHA-256、链路速率、
+每轮上传及下载的终态、字节数和吞吐量。吞吐数据单独记录，
+不能替代 token 生命周期与 IRQ 状态机断言。
 
 ## 3. StarryOS 系统测试
 
-StarryOS 系统测试在 QEMU 中运行真实用户态程序和 syscall 路径，覆盖单元测试无法观察的 ABI 编解码、fd 生命周期和 proc/netlink 输出。测试分组位于 `test-suit/starryos/qemu/system`，应通过 xtask 入口运行以保持镜像、参数和成功正则一致。
+StarryOS 系统测试在 QEMU 中运行真实用户态程序和 syscall 路径，覆盖单元测试无法观察的 ABI 编解码、fd 生命周期和 proc/netlink 输出。测试分组位于 `test-suit/starryos/qemu/standard/system`，应通过 xtask 入口运行以保持镜像、参数和成功正则一致。
 
-`bugfix-bug-proc-comm-tcp-partial-send` 使用 `O_NONBLOCK`，不设置
-`MSG_DONTWAIT`。准备阶段以 4 KiB 分块填满固定容量的 socket，等待持续背压后，
-最多排空 64 KiB 来重新打开发送窗口，再检查 1 MiB 发送返回正的部分字节数。
-这样保留原 nonblocking 回归的断言，同时避免逐字节填充在仿真 CPU 上耗尽测试时限。
-排空过程同时等待接收数据和发送端可写，适配 Linux 大 loopback 分段的内存回收时机。
+2026-09-14 的 LTP 迁移允许部分覆盖，并在
+`scripts/test/ltp-syscalls/migration.csv` 记录未承接的行为。
+原 `bugfix-bug-proc-comm-tcp-partial-send` 已由 `prctl05` 部分替代，仅承接线程名与
+proc comm 内容一致性；其填满 socket、排空部分接收窗口后检查非阻塞 TCP 短发送的
+断言随原程序清理，不再由该项提供。
 
 ### 3.1 运行方式
 
@@ -193,12 +198,14 @@ Socket 数据面用例从 StarryOS 用户态调用真实 syscall，覆盖连接�
 
 | 测试 | 位置 | 覆盖点 |
 | --- | --- | --- |
-| `syscall-test-socket-dataplane` | `test-suit/starryos/qemu/system/syscall-test-socket-dataplane` | TCP/UDP/raw socket 数据面基础行为 |
-| `bugfix-bug-tcp-send-no-epoll-notify` | `test-suit/starryos/qemu/system/bugfix-bug-tcp-send-no-epoll-notify` | TCP send 后 epoll waiter 唤醒 |
-| `test-tcp-napi-runtime` | `test-suit/starryos/qemu/system/test-tcp-napi-runtime` | blocking/nonblocking connect+accept、send/recv、poll/epoll、peer close、socket wait 的 signal/EINTR |
-| `bugfix-bug-ip-mtu-discover-udp-flush` | `test-suit/starryos/qemu/system/bugfix-bug-ip-mtu-discover-udp-flush` | `IP_MTU_DISCOVER` 读回和 UDP send 后立即 close 的交付 |
-| `syscall-test-so-reuseport` | `test-suit/starryos/qemu/system/syscall-test-so-reuseport` | TCP/UDP `SO_REUSEPORT` 共同绑定边界 |
-| `c-regression-test-icmp-ping-socket` | `test-suit/starryos/qemu/system/c-regression-test-icmp-ping-socket` | IPv4 ICMP ping datagram socket |
+| `syscall-test-socket-dataplane` | `test-suit/starryos/qemu/standard/system/network` | Unix 抽象地址按 socket 类型连接及投递，`sendto`、`recvfrom`、`sendmsg` |
+| LTP `socket01`、`socketpair02` | `test-suit/starryos/qemu/standard/system/ltp` | 套接字创建、类型错误和 Unix socketpair 参数 |
+| LTP `recvmsg02` | `test-suit/starryos/qemu/standard/system/ltp` | IPv6 UDP 的 `recvmsg(MSG_PEEK)` 返回非负值 |
+| LTP `epoll_wait01` | `test-suit/starryos/qemu/standard/system/ltp` | pipe LT 读写就绪、fd 与事件位；不承接原 TCP send 后对端 EPOLLET 通知 |
+| `test-tcp-napi-runtime` | `test-suit/starryos/qemu/standard/system/test-tcp-napi-runtime` | blocking/nonblocking connect+accept、send/recv、poll/epoll、peer close、socket wait 的 signal/EINTR |
+| `bugfix-bug-ip-mtu-discover-udp-flush` | `test-suit/starryos/qemu/standard/system/network` | `IP_MTU_DISCOVER` 读回和 UDP send 后立即 close 的交付 |
+| `syscall-test-so-reuseport` | `test-suit/starryos/qemu/standard/system/network` | TCP/UDP `SO_REUSEPORT` 共同绑定边界 |
+| `c-regression-test-icmp-ping-socket` | `test-suit/starryos/qemu/standard/system/network` | IPv4 ICMP ping datagram socket |
 
 Socket 数据面表覆盖真实 syscall 到 smoltcp 的主路径，但不检查管理接口是否读取同一控制面。下一节通过 ioctl、netlink 与 procfs 补充这些只读和运行期更新视图。
 
@@ -208,15 +215,17 @@ Linux 管理 ABI 用例验证 ioctl、rtnetlink 和 procfs 是否观察到同一
 
 | 测试 | 位置 | 覆盖点 |
 | --- | --- | --- |
-| `bugfix-bug-netlink-getlink` | `test-suit/starryos/qemu/system/bugfix-bug-netlink-getlink` | `RTM_GETLINK`、`SIOCGIFTXQLEN`、link 属性 |
-| `bugfix-bug-netlink-getaddr` | `test-suit/starryos/qemu/system/bugfix-bug-netlink-getaddr` | `RTM_GETADDR`、loopback address、link/address dump |
-| `c-regression-test-netlink-rtnetlink` | `test-suit/starryos/qemu/system/c-regression-test-netlink-rtnetlink` | route dump、IPv4 `RTM_NEWADDR/DELADDR` 及错误映射 |
-| `c-regression-test-socket-device-ioctl` | `test-suit/starryos/qemu/system/c-regression-test-socket-device-ioctl` | 跨 socket family 的 `SIOCGIFNAME`/device ioctl |
-| `syscall-test-netlink-recvmsg` | `test-suit/starryos/qemu/system/syscall-test-netlink-recvmsg` | netlink recvmsg 基础语义 |
-| `bugfix-bug-proc-net-arp` | `test-suit/starryos/qemu/system/bugfix-bug-proc-net-arp` | `/proc/net/arp` 格式和真实 device 字段 |
-| `syscall-test-procstats` | `test-suit/starryos/qemu/system/syscall-test-procstats` | `/proc/net/dev` 列格式与 loopback 真实计数增长 |
+| `bugfix-bug-netlink-getlink` | `test-suit/starryos/qemu/standard/system/network` | `RTM_GETLINK`、`SIOCGIFTXQLEN`、link 属性 |
+| `bugfix-bug-netlink-getaddr` | `test-suit/starryos/qemu/standard/system/network` | `RTM_GETADDR`、loopback address、link/address dump |
+| `c-regression-test-netlink-rtnetlink` | `test-suit/starryos/qemu/standard/system/network` | route dump、IPv4 `RTM_NEWADDR/DELADDR` 及错误映射 |
+| `bugfix-bug-proc-net-arp` | `test-suit/starryos/qemu/standard/system/network` | `/proc/net/arp` 格式和真实 device 字段 |
+| `syscall-test-procstats` | `test-suit/starryos/qemu/standard/system/fs` | `/proc/net/dev` 列格式与 loopback 真实计数增长 |
 
 管理 ABI 表要求多个接口共享 `InterfaceId` 和状态来源，能够捕获结构编码正确但数据源分裂的问题。AF_PACKET 使用二层地址与 frame 语义，因此需要在相同身份基础上另行验证。
+
+原 `syscall-test-netlink-recvmsg` 已部分迁移到 LTP `recvmsg02`，仅检查 IPv6 UDP 的
+`MSG_PEEK` 调用返回非负值。它不保留原 netlink 的消息消费、截断及错误边界；上游
+内容不匹配分支也会报告通过，因此该项不能作为消息内容正确的证明。
 
 ### 3.4 AF_PACKET
 
@@ -224,9 +233,19 @@ AF_PACKET 测试关注接口选择、二层地址和 frame 收发，与普通 `S
 
 | 测试 | 位置 | 覆盖点 |
 | --- | --- | --- |
-| `bugfix-bug-packet-arping` | `test-suit/starryos/qemu/system/bugfix-bug-packet-arping` | `AF_PACKET` bind、`SIOCGIFINDEX`、`RTM_GETLINK` 一致性、模拟 gateway ARP reply |
+| `bugfix-bug-packet-arping` | `test-suit/starryos/qemu/standard/system/network` | `AF_PACKET` bind、`SIOCGIFINDEX`、`RTM_GETLINK` 一致性、模拟 gateway ARP reply |
 
-Unix 辅助数据与 record 语义由 `syscall-test-seqpacket`、`bugfix-unix-passcred`、`bugfix-socket-timestamp`、`test-unix-msg-peek`、`test-unix-scm-rights` 和 `test-unix-cmsg-byte-marks` 覆盖，均位于 `test-suit/starryos/qemu/system/`。
+Unix 辅助数据回归包括 `bugfix-socket-timestamp` 和 `test-unix-scm-rights`，均位于
+`test-suit/starryos/qemu/standard/system/`。原 `test-unix-msg-peek` 和
+`test-unix-cmsg-byte-marks` 迁移到 LTP `recvmsg02`。该用例验证 IPv6 UDP 的
+`MSG_PEEK` 调用返回非负值。原来的 Unix 消息内容、流字节偏移和辅助数据断言随原程序退出。
+原 `bugfix-unix-passcred` 已部分迁移到 LTP `getsockopt02`，只承接 `SO_PEERCRED` 的
+对端 PID 检查；其 `SO_PASSCRED`/`SCM_CREDENTIALS` 自动投递、PID namespace 映射等
+断言未被该用例保留。
+
+原 `syscall-test-seqpacket` 已部分迁移到 LTP `socketpair02`，仅检查 STREAM socketpair
+的 `CLOEXEC`/`NONBLOCK` 标志置位；原 SEQPACKET 的记录边界、截断、PEEK、EOF 和
+`SCM_RIGHTS` 等断言不再由该程序提供。
 
 这些 system 测试验证的是 StarryOS Linux ABI 层是否正确使用 `ax_net::interfaces()`、`InterfaceId`、`arp_entries()` 和 socket facade。它们不替代 `ax-net` crate 单元测试；两者覆盖层级不同。
 
@@ -241,6 +260,52 @@ cargo xtask starry test qemu --arch x86_64 -c qemu-e1000/system
 guest 用例 `test-e1000-napi-runtime` 等待 DHCP，然后 fork 两个进程并发从 QEMU user-network gateway 下载 payload。每个进程必须读取并逐字节校验完整的 4 MiB body；成功标记为 `E1000_NAPI_TEST_PASSED`。这能捕获只完成 DHCP、短包可用但 burst 期间 IRQ 未正确 rearm，或者两个 socket 并发时 queue/protocol generation 停止推进的问题。
 
 rootfs 参数补全按 `-device` 的 `netdev=net0` 连接关系识别已有网卡，而不是维护 virtio/E1000 型号白名单。`ensure_disk_boot_net_preserves_custom_network_device_bound_to_net0` 固定该契约，防止测试配置被额外注入同名默认 NIC 后在 QEMU 启动前失败。
+
+### 3.6 队列诊断出口
+
+`qemu/system/net-queue` 读取 `/sys/kernel/debug/net_queue`：每条记录必须解析出 16 个
+字段，接口名必须同时出现在 `/proc/net/dev`，owner CPU 必须落在在线 CPU 集合内；测试
+镜像的四种 QEMU 配置都挂了网卡，因此找不到非 loopback 接口或找不到任何 group 记录
+都判失败。该用例证明记录格式完整，并在真实内核里走通从 group 建立到 debugfs 输出的
+装配链路。
+
+它不校验身份取值（单网卡下发现序与发布序同为 0，取值不可区分），也不区分多设备下的
+接口归属；身份配对、接口映射与计数口径由 `ax-net` 的 crate 单元测试在构造的运行时上
+验证，渲染列序由 `starry-kernel` 的 `net_queue_tests` 验证。builder 写入身份与
+`init_network` 产出发布序这两处取值目前没有自动证据，只有真实的多设备运行时才能暴露
+错位。
+
+```bash
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/net-queue
+```
+
+四种 QEMU 配置的 virtio-net 环境都报告 `groups=1 interfaces=1`，成功标记为
+`NET_QUEUE_PASSED`。
+
+### 3.7 网络事件出口
+
+`qemu/system/net-events` 读取 `/sys/kernel/debug/tracing/events/net/` 下的六个事件目录：每个事件的
+`id` 必须可读、`format` 必须声明文档化字段；启用后向 QEMU 用户态网络网关发送数据报驱动真实队列轮询与协议
+推进（loopback 流量不经过物理队列，不能用），流量驱动的四个事件（`queue_poll_round`、`tx_submit`、
+`rx_publish`、`proto_yield`）必须在 `trace` 缓冲里出现自洽记录（结果码在取值范围内、工作量不超过预算、
+owner CPU 落在在线集合内、帧长与待办标志取值合法）。四个事件由不同边界产生，因此等待条件是「全部出现或
+有界超时」，而不是只看最早出现的 `queue_poll_round`；关闭、清空缓冲并对同样流量等待同样长的时间后，六个
+事件都不得再出现新记录。
+`queue_rearm` 的非空闲结局与 `queue_backpressure` 需要设备真的竞态或真的忙，QEMU 下不保证触发，
+这两个事件在本用例中只验证可发现、`format` 与关闭后无记录；它们的语义由 `ax-net` 单元测试覆盖
+（rearm 的四种结局、背压的 TX 提交重试、TX 提交链路不可用、RX 补投重试，以及永久拒绝不产生记录）。
+事件的触发与字段契约见[网络事件](events.md)。
+
+```bash
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/net-events
+```
+
+四种 QEMU 配置都在真实流量下读到 `queue_poll_round` 记录并通过，成功标记为 `NET_EVENTS_PASSED`；
+每轮读到的记录数取决于该轮触发了几次队列轮询（观察到 2 至 12 条）。`proto_yield` 的记录数取决于协议
+执行器的预算判定：轻载下每个唤醒周期至多一条。
+
+附着链路的 eBPF 冒烟是独立 app `apps/starry/ebpf/net_queue_poll`：它按 `PERF_TYPE_TRACEPOINT` 附着该
+事件并读回记录，只证明 `load → attach → enable → read` 连通，不定义事件语义。
 
 ## 4. 双网卡集成测试
 
@@ -480,7 +545,7 @@ AF_PACKET、ioctl、netlink 与 procfs 视图不一致通常意味着某个 ABI 
 
 ## 6. 当前限制
 
-测试限制说明哪些结论尚不能从当前自动化覆盖中推出，并把协议功能缺口与测试基础设施缺口分开。新增测试时应优先覆盖确定的最低层状态转换，再补充 QEMU 或物理板卡证据，避免只增加宽泛的成功字符串。
+测试限制说明哪些结论尚不能从当前自动化覆盖中推出，并把协议功能缺口与测试基础设施缺口分开。维护时优先复用或增强已有完整功能验证，仅在缺少独立行为证明时新增；QEMU 或物理板卡用于补充真实运行时证据，不逐参数、内部转换或配置实例拆测。
 
 ### 6.1 测试覆盖限制
 

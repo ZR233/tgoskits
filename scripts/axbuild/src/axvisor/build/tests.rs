@@ -7,144 +7,52 @@ use tempfile::tempdir;
 
 use super::*;
 
-fn write_board(axvisor_dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = axvisor_dir
-        .join("configs/board")
-        .join(format!("{name}.toml"));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, body).unwrap();
-    path
+fn workspace() -> WorkspaceContext {
+    WorkspaceContext::discover(None).unwrap()
 }
 
 fn request(path: PathBuf, arch: &str, target: &str) -> ResolvedAxvisorRequest {
+    let workspace_root = path.parent().unwrap_or_else(|| Path::new("."));
+    let input = crate::build::load_config_input::<AxvisorConfig>(workspace_root, Some(&path), None)
+        .unwrap();
+    request_from_input(input, arch, target, workspace_root.join("os/axvisor"))
+}
+
+fn request_from_input(
+    input: crate::build::ConfigInput<AxvisorConfig>,
+    arch: &str,
+    target: &str,
+    axvisor_dir: PathBuf,
+) -> ResolvedAxvisorRequest {
+    let mut config = input.config;
+    config.common.target = Some(target.to_owned());
+    let runtime_env = ax_config::RuntimeEnv::default();
+    let runtime = ax_config::resolve_runtime(
+        config.common.max_cpu_num,
+        config.common.runtime,
+        &runtime_env,
+    )
+    .unwrap();
     ResolvedAxvisorRequest {
-        package: AXVISOR_PACKAGE.to_string(),
-        axvisor_dir: path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("os/axvisor")),
-        arch: arch.to_string(),
-        target: target.to_string(),
+        package: AXVISOR_PACKAGE.to_owned(),
+        axvisor_dir,
+        arch: arch.to_owned(),
+        target: target.to_owned(),
         smp: None,
         debug: false,
-        build_info_path: path,
+        source: input.source,
+        config,
+        runtime,
+        runtime_env,
+        environment_features: Vec::new(),
         qemu_config: None,
         uboot_config: None,
-        vmconfigs: vec![],
+        vmconfigs: Vec::new(),
     }
 }
 
 #[test]
-fn axvisor_all_architectures_use_rust_std_musl_with_abort_panics() {
-    let cases = [
-        (
-            "x86_64",
-            "x86_64-unknown-none",
-            "x86_64-unknown-linux-musl.json",
-        ),
-        (
-            "aarch64",
-            "aarch64-unknown-none-softfloat",
-            "aarch64-unknown-linux-musl.json",
-        ),
-        (
-            "riscv64",
-            "riscv64gc-unknown-none-elf",
-            "riscv64gc-unknown-linux-musl.json",
-        ),
-        (
-            "loongarch64",
-            "loongarch64-unknown-none-softfloat",
-            "loongarch64-unknown-linux-musl.json",
-        ),
-    ];
-
-    for (arch, target, std_target) in cases {
-        let root = tempdir().unwrap();
-        let config_path = root.path().join(format!(".{arch}-build.toml"));
-        fs::write(&config_path, "features = []\nlog = \"Info\"\n").unwrap();
-
-        let cargo = load_cargo_config(&request(config_path, arch, target)).unwrap();
-        assert!(
-            cargo
-                .target
-                .ends_with(&format!("scripts/targets/std/pie/{std_target}")),
-            "{arch} Axvisor must use its RustStd/musl PIE target"
-        );
-
-        let config: toml::Table =
-            toml::from_str(&fs::read_to_string(cargo.extra_config.unwrap()).unwrap()).unwrap();
-        assert_eq!(
-            config["unstable"]["build-std"].as_array().unwrap(),
-            &vec![
-                toml::Value::String("std".to_string()),
-                toml::Value::String("panic_abort".to_string()),
-            ],
-            "{arch} Axvisor must build real Rust std and panic_abort"
-        );
-        assert_eq!(
-            config["profile"]["release"]["panic"].as_str(),
-            Some("abort"),
-            "{arch} Axvisor release profile must abort on panic"
-        );
-    }
-}
-
-#[test]
-fn resolve_build_info_path_ignores_source_tree_defaults() {
-    let root = tempdir().unwrap();
-    let axvisor_dir = root.path().join("os/axvisor");
-    fs::create_dir_all(&axvisor_dir).unwrap();
-    let bare = axvisor_dir.join("build-aarch64-unknown-none-softfloat.toml");
-    let dotted = axvisor_dir.join(".build-aarch64-unknown-none-softfloat.toml");
-    fs::write(&bare, "").unwrap();
-    fs::write(&dotted, "").unwrap();
-
-    let path =
-        resolve_build_info_path(&axvisor_dir, "aarch64-unknown-none-softfloat", None).unwrap();
-
-    assert_eq!(
-        path,
-        root.path()
-            .join("tmp/axbuild/config/axvisor/build-aarch64-unknown-none-softfloat.toml")
-    );
-}
-
-#[test]
-fn load_cargo_config_writes_default_template_when_missing() {
-    let root = tempdir().unwrap();
-    let path = root
-        .path()
-        .join("os/axvisor/.build-aarch64-unknown-none-softfloat.toml");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    write_board(
-        path.parent().unwrap(),
-        "qemu-aarch64",
-        r#"
-target = "aarch64-unknown-none-softfloat"
-features = []
-log = "Info"
-vm_configs = []
-"#,
-    );
-
-    let cargo = load_cargo_config(&request(
-        path.clone(),
-        "aarch64",
-        "aarch64-unknown-none-softfloat",
-    ))
-    .unwrap();
-
-    assert!(!cargo.features.contains(&"plat-dyn".to_string()));
-    assert!(!cargo.features.contains(&"ax-driver/plat-dyn".to_string()));
-    assert!(!cargo.features.contains(&"ax-std/plat-dyn".to_string()));
-    assert!(!cargo.features.contains(&"axvm/plat-dyn".to_string()));
-    assert!(!cargo.features.contains(&"dyn-plat".to_string()));
-    assert!(path.exists());
-}
-
-#[test]
-fn load_cargo_config_injects_vmconfigs() {
+fn guest_resources_do_not_change_cargo_build_identity() {
     let root = tempdir().unwrap();
     let config_path = root.path().join(".build.toml");
     let vmconfigs = vec![root.path().join("a.toml"), root.path().join("b.toml")];
@@ -154,25 +62,19 @@ fn load_cargo_config_injects_vmconfigs() {
     fs::write(
         &config_path,
         r#"
-features = ["fs"]
+features = []
 log = "Info"
 "#,
     )
     .unwrap();
 
-    let cargo = load_cargo_config(&ResolvedAxvisorRequest {
-        package: AXVISOR_PACKAGE.to_string(),
-        axvisor_dir: root.path().join("os/axvisor"),
-        arch: "aarch64".to_string(),
-        target: "aarch64-unknown-none-softfloat".to_string(),
-        smp: None,
-        debug: false,
-        build_info_path: config_path,
-        qemu_config: None,
-        uboot_config: None,
-        vmconfigs: vmconfigs.clone(),
-    })
-    .unwrap();
+    let mut build_request = request(
+        config_path.clone(),
+        "aarch64",
+        "aarch64-unknown-none-softfloat",
+    );
+    build_request.vmconfigs = vmconfigs.clone();
+    let cargo = load_cargo_config(&build_request, &workspace()).unwrap();
 
     assert_eq!(cargo.package, AXVISOR_PACKAGE);
     assert!(
@@ -188,15 +90,18 @@ log = "Info"
         cargo.env.get("AX_TARGET").map(String::as_str),
         Some("aarch64-unknown-none-softfloat")
     );
-    assert_eq!(
-        cargo.env.get("AXVISOR_VM_CONFIGS").map(String::as_str),
-        Some(
-            std::env::join_paths(&vmconfigs)
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
-        )
+    let mut alternate = request(
+        root.path().join(".build.toml"),
+        "aarch64",
+        "aarch64-unknown-none-softfloat",
     );
+    // Cargo consumes the confirmed request, not a second read of its source.
+    fs::remove_file(root.path().join(".build.toml")).unwrap();
+    alternate.vmconfigs = vec![root.path().join("missing-resource.toml")];
+    let other = load_cargo_config(&alternate, &workspace()).unwrap();
+    assert_eq!(cargo.env, other.env);
+    assert_eq!(cargo.features, other.features);
+    assert_eq!(cargo.args, other.args);
     assert_eq!(
         cargo
             .args
@@ -204,25 +109,13 @@ log = "Info"
             .find_map(|window| (window[0] == "--bin").then_some(window[1].as_str())),
         Some("axvisor")
     );
-}
-
-#[test]
-fn load_cargo_config_does_not_select_an_x86_backend() {
-    let root = tempdir().unwrap();
-    let config_path = root.path().join("build-x86_64.toml");
-    fs::write(
-        &config_path,
-        r#"
-features = []
-log = "Info"
-"#,
-    )
-    .unwrap();
-
-    let cargo = load_cargo_config(&request(config_path, "x86_64", "x86_64-unknown-none")).unwrap();
-
-    assert!(!cargo.features.contains(&"vmx".to_string()));
-    assert!(!cargo.features.contains(&"svm".to_string()));
+    assert!(cargo.features.is_empty());
+    let extra_config = cargo.extra_config.as_ref().expect("std cargo config");
+    assert!(
+        fs::read_to_string(extra_config)
+            .unwrap()
+            .contains("-Zstack-protector=strong")
+    );
 }
 
 #[test]
@@ -241,135 +134,43 @@ log = "Info"
         )
         .unwrap();
 
-        let err =
-            load_cargo_config(&request(config_path, "x86_64", "x86_64-unknown-none")).unwrap_err();
+        let err = load_cargo_config(
+            &request(config_path, "x86_64", "x86_64-unknown-none"),
+            &workspace(),
+        )
+        .unwrap_err();
 
         assert!(err.to_string().contains("selected from CPU capabilities"));
-        assert!(err.to_string().contains(&format!("`{feature}`")));
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<ax_config::ConfigError>(),
+                Some(ax_config::ConfigError::InvalidValue { field, value, .. })
+                    if field == "features" && value == feature
+            )),
+            "{err:#}"
+        );
     }
 }
 
 #[test]
-fn load_target_from_board_config_reads_target() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("qemu-aarch64.toml");
-    fs::write(
-        &path,
-        r#"
-features = []
-log = "Info"
-target = "aarch64-unknown-none-softfloat"
-vm_configs = []
-"#,
-    )
-    .unwrap();
-
-    assert_eq!(
-        load_target_from_build_config(&path).unwrap(),
-        Some("aarch64-unknown-none-softfloat".to_string())
-    );
-}
-
-#[test]
-fn load_target_from_plain_build_config_returns_none() {
-    let root = tempdir().unwrap();
-    let path = root.path().join(".build.toml");
-    fs::write(
-        &path,
-        r#"
-features = ["fs"]
-log = "Info"
-"#,
-    )
-    .unwrap();
-
-    assert_eq!(load_target_from_build_config(&path).unwrap(), None);
-}
-
-#[test]
-fn load_target_from_build_config_rejects_removed_std_field() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("qemu-aarch64.toml");
-    fs::write(
-        &path,
-        r#"
-std = true
-features = []
-log = "Info"
-target = "aarch64-unknown-none-softfloat"
-"#,
-    )
-    .unwrap();
-
-    let err = load_target_from_build_config(&path).unwrap_err();
-
-    assert!(
-        err.to_string().contains("uses removed `std` field"),
-        "{err:#}"
-    );
-}
-
-#[test]
-fn load_target_from_build_config_rejects_arceos_app_c_field() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("qemu-aarch64.toml");
-    fs::write(
-        &path,
-        r#"
-app-c = "c"
-features = []
-log = "Info"
-target = "aarch64-unknown-none-softfloat"
-"#,
-    )
-    .unwrap();
-
-    let err = load_target_from_build_config(&path).unwrap_err();
-
-    assert!(
-        err.to_string().contains("uses ArceOS-only `app-c` field"),
-        "{err:#}"
-    );
-}
-
-#[test]
-fn load_cargo_config_uses_board_defaults_when_default_file_is_missing() {
+fn load_cargo_config_uses_static_preset_without_materializing_a_toml() {
     let root = tempdir().unwrap();
     let path = root
         .path()
         .join("os/axvisor/.build-x86_64-unknown-none.toml");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let board_path = write_board(
-        path.parent().unwrap(),
-        "qemu-x86_64",
-        r#"
-target = "x86_64-unknown-none"
-features = ["fs"]
-log = "Info"
-vm_configs = []
-"#,
+    let input =
+        crate::build::load_config_input::<AxvisorConfig>(root.path(), None, Some("qemu-x86_64"))
+            .unwrap();
+    let request = request_from_input(
+        input,
+        "x86_64",
+        "x86_64-unknown-none",
+        root.path().join("os/axvisor"),
     );
+    let cargo = load_cargo_config(&request, &workspace()).unwrap();
 
-    let cargo = load_cargo_config(&ResolvedAxvisorRequest {
-        package: AXVISOR_PACKAGE.to_string(),
-        axvisor_dir: root.path().join("os/axvisor"),
-        arch: "x86_64".to_string(),
-        target: "x86_64-unknown-none".to_string(),
-        smp: None,
-        debug: false,
-        build_info_path: path.clone(),
-        qemu_config: None,
-        uboot_config: None,
-        vmconfigs: vec![],
-    })
-    .unwrap();
-
-    assert!(path.exists());
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        fs::read_to_string(board_path).unwrap()
-    );
-    assert!(cargo.features.contains(&"fs".to_string()));
+    assert!(!path.exists());
+    assert!(!cargo.features.contains(&"fs".to_string()));
     assert!(!cargo.features.contains(&"vmx".to_string()));
     assert!(!cargo.features.contains(&"plat-dyn".to_string()));
     assert!(!cargo.features.contains(&"ax-std/plat-dyn".to_string()));
@@ -392,59 +193,16 @@ log = "Info"
     )
     .unwrap();
 
-    let err = load_cargo_config(&ResolvedAxvisorRequest {
-        package: AXVISOR_PACKAGE.to_string(),
-        axvisor_dir: root.path().join("os/axvisor"),
-        arch: "loongarch64".to_string(),
-        target: "loongarch64-unknown-none-softfloat".to_string(),
-        smp: None,
-        debug: false,
-        build_info_path: config_path,
-        qemu_config: None,
-        uboot_config: None,
-        vmconfigs: vec![],
-    })
+    let err = load_cargo_config(
+        &request(
+            config_path,
+            "loongarch64",
+            "loongarch64-unknown-none-softfloat",
+        ),
+        &workspace(),
+    )
     .unwrap_err();
 
     assert!(err.to_string().contains("dynamic platform features"));
     assert!(err.to_string().contains("axplat-dyn/efi"));
-}
-
-#[test]
-fn load_cargo_config_applies_stack_protector_from_makefile_features() {
-    let root = tempdir().unwrap();
-    let config_path = root.path().join(".build.toml");
-    fs::write(
-        &config_path,
-        r#"
-features = ["fs"]
-log = "Info"
-"#,
-    )
-    .unwrap();
-
-    let cargo = load_cargo_config_with_makefile_features(
-        &ResolvedAxvisorRequest {
-            package: AXVISOR_PACKAGE.to_string(),
-            axvisor_dir: root.path().join("os/axvisor"),
-            arch: "x86_64".to_string(),
-            target: "x86_64-unknown-none".to_string(),
-            smp: None,
-            debug: false,
-            build_info_path: config_path,
-            qemu_config: None,
-            uboot_config: None,
-            vmconfigs: vec![],
-        },
-        &["stack-protector".to_string()],
-    )
-    .unwrap();
-
-    assert!(
-        cargo
-            .features
-            .contains(&"ax-std/stack-protector".to_string())
-    );
-    let config = fs::read_to_string(cargo.extra_config.unwrap()).unwrap();
-    assert!(config.contains(r#""-Zstack-protector=strong""#));
 }

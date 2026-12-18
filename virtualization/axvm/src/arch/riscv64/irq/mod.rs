@@ -14,19 +14,74 @@
 
 //! RISC-V virtual PLIC interrupt backend.
 
-use std::{collections::BTreeMap, sync::Arc, vec::Vec};
+use std::{
+    boxed::Box,
+    collections::BTreeMap,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    vec::Vec,
+};
 
-use ax_std::os::arceos::sync::IrqSafeMutex;
+use ax_std::os::arceos::sync::RawSpinLock;
+use ax_sync::Mutex;
 use axdevice::*;
 use axdevice_base::*;
 use axvm_types::{GuestPhysAddr, InterruptTriggerMode};
 use riscv_vplic::*;
 
-use crate::{AxVmError, AxVmResult, ax_err, ax_err_type, irq::deferred::DeferredVcpuKick};
+use crate::{
+    AxVmError, AxVmResult, ax_err, ax_err_type,
+    irq::model::{
+        InterruptControllerEndpoint, InterruptControllerOwner, InterruptSourceId, RunEpoch,
+        SourceEvent,
+    },
+    services::{RunSignals, SignalError},
+};
 
 mod physical;
 
-/// Typed VM-local access to vPLIC state and deferred wake lifecycle.
+/// Run-bound vCPU wake target captured for one execution period.
+///
+/// The controller publishes its pending state before calling this binding, so
+/// the binding carries no interrupt identity and never looks up the VM. The
+/// owner installs the run-bound target before IRQ input is enabled and clears
+/// it only after input is quiesced.
+pub(super) struct RunKickBinding {
+    signals: RawSpinLock<Option<Arc<RunSignals>>>,
+}
+
+impl RunKickBinding {
+    fn new() -> Self {
+        Self {
+            signals: RawSpinLock::new(None),
+        }
+    }
+
+    fn bind(&self, signals: Arc<RunSignals>) {
+        *self.signals.lock_irqsave() = Some(signals);
+    }
+
+    fn clear(&self) {
+        *self.signals.lock_irqsave() = None;
+    }
+
+    /// Clones the published target without holding the raw guard across a wake.
+    fn current(&self) -> Option<Arc<RunSignals>> {
+        self.signals.lock_irqsave().as_ref().cloned()
+    }
+
+    /// Wakes one vCPU from task context after controller state is visible.
+    fn kick(&self, vcpu_id: usize) -> Result<(), SignalError> {
+        match self.current() {
+            Some(signals) => signals.kick(vcpu_id),
+            None => Err(SignalError::Closed),
+        }
+    }
+}
+
+/// Typed VM-local access to vPLIC state and run-bound wake lifecycle.
 pub(crate) struct RiscvPlicRuntimeKey;
 
 impl ServiceKey for RiscvPlicRuntimeKey {
@@ -36,19 +91,106 @@ impl ServiceKey for RiscvPlicRuntimeKey {
     const CARDINALITY: ServiceCardinality = ServiceCardinality::Single;
 }
 
+/// Fixed source-state ingress used while the shared controller cannot accept
+/// a run-bound event.
+///
+/// Wired callbacks may run in hard-IRQ context during the stop/activate window,
+/// so they cannot take the vPLIC's sleepable state mutex. Both edge and level
+/// entries retain source state until a task owner drains them. A PLIC exposes a
+/// pending bit per source, so repeated edge raises coalesce while the source is
+/// pending instead of creating a finite software counter that can overflow.
+struct RiscvPlicIngress {
+    edge_pending: Box<[AtomicBool]>,
+    level_state: Box<[AtomicBool]>,
+    level_dirty: Box<[AtomicBool]>,
+}
+
+impl RiscvPlicIngress {
+    fn new() -> Self {
+        let mut edge_pending = Vec::with_capacity(PLIC_NUM_SOURCES);
+        let mut level_state = Vec::with_capacity(PLIC_NUM_SOURCES);
+        let mut level_dirty = Vec::with_capacity(PLIC_NUM_SOURCES);
+        for _ in 0..PLIC_NUM_SOURCES {
+            edge_pending.push(AtomicBool::new(false));
+            level_state.push(AtomicBool::new(false));
+            level_dirty.push(AtomicBool::new(false));
+        }
+        Self {
+            edge_pending: edge_pending.into_boxed_slice(),
+            level_state: level_state.into_boxed_slice(),
+            level_dirty: level_dirty.into_boxed_slice(),
+        }
+    }
+
+    fn record_edge(&self, source: usize) -> bool {
+        let Some(pending) = self.edge_pending.get(source) else {
+            return false;
+        };
+        pending.store(true, Ordering::Release);
+        true
+    }
+
+    fn record_level(&self, source: usize, asserted: bool) -> bool {
+        let (Some(state), Some(dirty)) =
+            (self.level_state.get(source), self.level_dirty.get(source))
+        else {
+            return false;
+        };
+        state.store(asserted, Ordering::Release);
+        dirty.store(true, Ordering::Release);
+        true
+    }
+
+    fn clear(&self) {
+        for pending in &*self.edge_pending {
+            pending.store(false, Ordering::Release);
+        }
+        for dirty in &*self.level_dirty {
+            dirty.store(false, Ordering::Release);
+        }
+        for state in &*self.level_state {
+            state.store(false, Ordering::Release);
+        }
+    }
+
+    fn drain(&self) -> Vec<(usize, bool, Option<bool>)> {
+        let mut changes = Vec::new();
+        for source in 1..self.edge_pending.len() {
+            let edge_pending = self.edge_pending[source].swap(false, Ordering::AcqRel);
+            let level = self.level_dirty[source]
+                .swap(false, Ordering::AcqRel)
+                .then(|| self.level_state[source].load(Ordering::Acquire));
+            if edge_pending || level.is_some() {
+                changes.push((source, edge_pending, level));
+            }
+        }
+        changes
+    }
+}
+
 /// VM-owned RISC-V interrupt-controller runtime.
 ///
 /// `VPlicGlobal` is the sole owner of pending, active, enable, priority,
-/// threshold, and level state. The deferred kick bitmap carries only the
-/// identity of vCPUs that must re-evaluate that state.
+/// threshold, and level state. A wake carries only the identity of a vCPU that
+/// must rederive its VSEIP from that state and is published through the
+/// run-bound target captured at activation. `apply_source` and the vPLIC MMIO
+/// adapter are task-context operations because they may take the sleepable
+/// vPLIC state mutex; wired and physical IRQ callbacks use `RiscvPlicIngress`
+/// until the owner task drains them.
 pub(crate) struct RiscvPlicRuntime {
-    vm_id: usize,
     vplic: Arc<VPlicGlobal>,
+    ingress: Arc<RiscvPlicIngress>,
     sink: Arc<RiscvPlicWiredSink>,
-    inputs: IrqSafeMutex<BTreeMap<usize, (InterruptTriggerMode, WiredIrqInput)>>,
-    kick: Arc<DeferredVcpuKick>,
+    /// Task-side registration table. Hard IRQ paths use the fixed physical
+    /// ingress and never acquire this sleepable mutex.
+    inputs: Mutex<BTreeMap<usize, (InterruptTriggerMode, WiredIrqInput)>>,
+    kick: Arc<RunKickBinding>,
     physical: Arc<physical::PhysicalIrqBridge>,
     vcpu_count: usize,
+    /// True only while the physical bridge is admitted to publish this run.
+    run_active: AtomicBool,
+    /// Distinguishes initial pre-run wiring from callbacks after a retired run.
+    has_activated: AtomicBool,
 }
 
 impl RiscvPlicRuntime {
@@ -66,17 +208,14 @@ impl RiscvPlicRuntime {
             return ax_err!(
                 Unsupported,
                 std::format!(
-                    "RISC-V VM has {vcpu_count} vCPUs, but deferred IRQ wake supports at most {}",
+                    "RISC-V VM has {vcpu_count} vCPUs, but the run-bound wake bitmap supports at \
+                     most {}",
                     usize::BITS
                 )
             );
         }
-        let kick = DeferredVcpuKick::new(vm_id);
-        let sink = Arc::new(RiscvPlicWiredSink {
-            vplic: vplic.clone(),
-            kick: kick.clone(),
-            vcpu_count,
-        });
+        let kick = Arc::new(RunKickBinding::new());
+        let ingress = Arc::new(RiscvPlicIngress::new());
         let physical = physical::PhysicalIrqBridge::new(
             vm_id,
             vplic.clone(),
@@ -85,44 +224,164 @@ impl RiscvPlicRuntime {
             physical_irqs,
             physical_target_cpu,
         )?;
-        Ok(Arc::new(Self {
-            vm_id,
+        Ok(Arc::new_cyclic(|runtime| Self {
             vplic,
-            sink,
-            inputs: IrqSafeMutex::new(BTreeMap::new()),
+            ingress: ingress.clone(),
+            sink: Arc::new(RiscvPlicWiredSink {
+                runtime: runtime.clone(),
+                ingress: ingress.clone(),
+            }),
+            inputs: Mutex::new(BTreeMap::new()),
             kick,
             physical,
             vcpu_count,
+            run_active: AtomicBool::new(false),
+            has_activated: AtomicBool::new(false),
         }))
     }
 
-    pub(crate) fn activate(self: &Arc<Self>) -> AxVmResult {
-        self.kick.start()?;
+    /// Publishes the run-bound wake target and enables physical IRQ input.
+    ///
+    /// The target is installed before IRQ input is enabled, so the first
+    /// controller publication can never observe a stale run.
+    pub(crate) fn activate(self: &Arc<Self>, signals: Arc<RunSignals>) -> AxVmResult {
+        self.kick.bind(signals);
+        if let Err(error) = self.drain_deferred_ingress() {
+            self.kick.clear();
+            return Err(error);
+        }
+        self.run_active.store(true, Ordering::Release);
         if let Err(error) = self.physical.start() {
-            return match self.kick.stop() {
-                Ok(()) => Err(error),
-                Err(rollback) => Err(AxVmError::lifecycle_rollback(
-                    "activate RISC-V PLIC runtime",
-                    error,
-                    rollback,
-                )),
-            };
+            self.run_active.store(false, Ordering::Release);
+            self.ingress.clear();
+            self.kick.clear();
+            return Err(error);
+        }
+        self.has_activated.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Applies fixed source state at activation and after owner events.
+    ///
+    /// The ingress is only touched from task context here. A full controller
+    /// mailbox already contains the other sources, so an owner event provides a
+    /// deterministic drain point without growing the mailbox or blocking an
+    /// IRQ callback on the vPLIC mutex.
+    fn drain_deferred_ingress(&self) -> AxVmResult {
+        let changes = self.ingress.drain();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        for (source, edge_pending, level) in changes {
+            if edge_pending {
+                self.vplic.set_pending(source).map_err(|error| {
+                    AxVmError::interrupt("drain RISC-V vPLIC edge ingress", error)
+                })?;
+            }
+            if let Some(asserted) = level {
+                self.vplic
+                    .set_irq_line_level(source, asserted)
+                    .map_err(|error| {
+                        AxVmError::interrupt("drain RISC-V vPLIC level ingress", error)
+                    })?;
+            }
+        }
+        for vcpu_id in 0..self.vcpu_count {
+            if let Err(error) = self.kick.kick(vcpu_id) {
+                trace!("RISC-V vPLIC deferred ingress could not wake vCPU {vcpu_id}: {error:?}");
+            }
         }
         Ok(())
     }
 
     pub(crate) fn deactivate(&self) -> AxVmResult {
         let physical = self.physical.stop();
-        let kick = self.kick.stop();
-        match (physical, kick) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(error), Err(rollback)) => Err(AxVmError::lifecycle_rollback(
-                "deactivate RISC-V PLIC runtime",
-                error,
-                rollback,
-            )),
+        if physical.is_ok() {
+            // Physical input is quiesced before the run binding and fixed
+            // source state are retired. A callback after this point belongs to
+            // no run and must not be replayed by the next activation.
+            self.run_active.store(false, Ordering::Release);
+            self.ingress.clear();
+            self.kick.clear();
         }
+        physical
+    }
+
+    /// Extracts the narrow delivery capability carried by an entry or exit.
+    ///
+    /// The returned port reaches only the VM-local vPLIC controller, never the
+    /// physical IRQ bridge, run services, or the sleeping registration locks,
+    /// so a hardware entry can rederive VSEIP without acquiring a sleepable
+    /// lock or querying the complete VM.
+    pub(crate) fn delivery_port(&self) -> VplicDeliveryPort {
+        VplicDeliveryPort {
+            vplic: Arc::clone(&self.vplic),
+            vcpu_count: self.vcpu_count,
+        }
+    }
+
+    fn current_epoch(&self) -> Option<RunEpoch> {
+        self.kick.current().map(|signals| signals.epoch())
+    }
+
+    fn publish_source_event(&self, event: SourceEvent) -> Result<(), SignalError> {
+        let Some(signals) = self.kick.current() else {
+            return Err(SignalError::Closed);
+        };
+        let epoch = match event {
+            SourceEvent::Pulse { epoch, .. }
+            | SourceEvent::Level { epoch, .. }
+            | SourceEvent::Eoi { epoch, .. } => epoch,
+        };
+        if signals.epoch() != epoch {
+            return Err(SignalError::StaleInstance);
+        }
+        signals.publish_controller_event(event)
+    }
+
+    fn validate_source(&self, source: InterruptSourceId) -> AxVmResult<usize> {
+        let controller = <Self as VirtualInterruptController>::id(self);
+        if source.controller != controller {
+            return ax_err!(
+                InvalidInput,
+                std::format!(
+                    "RISC-V vPLIC event targets controller {:?}, expected {:?}",
+                    source.controller,
+                    controller
+                )
+            );
+        }
+        let source_id = usize::try_from(source.source).map_err(|_| {
+            AxVmError::invalid_input("submit RISC-V vPLIC event", "source does not fit usize")
+        })?;
+        if source_id == 0 || source_id >= PLIC_NUM_SOURCES {
+            return ax_err!(
+                InvalidInput,
+                std::format!("RISC-V vPLIC source {source_id} is outside 1..{PLIC_NUM_SOURCES}")
+            );
+        }
+        Ok(source_id)
+    }
+}
+
+/// Narrow read-only vPLIC delivery capability owned by an entry and its exits.
+///
+/// It exposes only the two controller-derived queries the RISC-V adapter needs
+/// and owns nothing but the immutable vPLIC controller plus the fixed vCPU
+/// count, so no sleeping lock is reachable through it.
+#[derive(Clone)]
+pub(crate) struct VplicDeliveryPort {
+    vplic: Arc<VPlicGlobal>,
+    vcpu_count: usize,
+}
+
+impl VplicDeliveryPort {
+    /// Returns whether `addr` belongs to this VM's vPLIC register window.
+    pub(crate) fn contains_guest_addr(&self, addr: GuestPhysAddr) -> bool {
+        let base = self.vplic.addr.as_usize();
+        let end = base.saturating_add(self.vplic.size);
+        let addr = addr.as_usize();
+        addr >= base && addr < end
     }
 
     /// Returns the controller-derived VSEIP state for one vCPU.
@@ -141,20 +400,17 @@ impl RiscvPlicRuntime {
             .and_then(|context| context.checked_add(1))
             .ok_or_else(|| ax_err_type!(InvalidInput, "RISC-V vPLIC context ID overflow"))?;
         self.vplic
-            .context_has_deliverable_irq(context_id)
+            .context_deliverable(context_id)
             .map_err(|error| AxVmError::interrupt("derive RISC-V VSEIP state", error))
-    }
-
-    #[cfg(test)]
-    fn take_pending_kicks_for_test(&self) -> usize {
-        self.kick.take_pending_for_test()
     }
 }
 
 impl Drop for RiscvPlicRuntime {
     fn drop(&mut self) {
         let _ = self.physical.stop();
-        let _ = self.kick.stop();
+        self.run_active.store(false, Ordering::Release);
+        self.ingress.clear();
+        self.kick.clear();
     }
 }
 
@@ -172,7 +428,7 @@ impl VirtualInterruptController for RiscvPlicRuntime {
         if source == 0 || source >= PLIC_NUM_SOURCES {
             return Err(IrqError::InvalidInput {
                 endpoint: InterruptEndpoint::Wired {
-                    controller: self.id(),
+                    controller: <Self as VirtualInterruptController>::id(self),
                     input,
                 },
                 operation: "open RISC-V vPLIC input",
@@ -187,7 +443,7 @@ impl VirtualInterruptController for RiscvPlicRuntime {
             if *registered_trigger != trigger {
                 return Err(IrqError::InvalidInput {
                     endpoint: InterruptEndpoint::Wired {
-                        controller: self.id(),
+                        controller: <Self as VirtualInterruptController>::id(self),
                         input,
                     },
                     operation: "open RISC-V vPLIC input",
@@ -200,16 +456,140 @@ impl VirtualInterruptController for RiscvPlicRuntime {
         }
 
         let sink: Arc<dyn WiredIrqSink> = self.sink.clone();
-        let registered = WiredIrqInput::new(self.id(), input, trigger, sink);
+        let registered = WiredIrqInput::new(
+            <Self as VirtualInterruptController>::id(self),
+            input,
+            trigger,
+            sink,
+        );
         inputs.insert(source, (trigger, registered.clone()));
         Ok(registered)
     }
 }
 
+impl InterruptControllerEndpoint for RiscvPlicRuntime {
+    type Error = AxVmError;
+
+    fn id(&self) -> InterruptControllerId {
+        <Self as VirtualInterruptController>::id(self)
+    }
+
+    fn wired_input(
+        &self,
+        input: ControllerInputId,
+        trigger: InterruptTriggerMode,
+    ) -> IrqResult<WiredIrqInput> {
+        <Self as VirtualInterruptController>::wired_input(self, input, trigger)
+    }
+
+    fn submit(&self, event: SourceEvent) -> AxVmResult {
+        let epoch = match event {
+            SourceEvent::Pulse { epoch, .. }
+            | SourceEvent::Level { epoch, .. }
+            | SourceEvent::Eoi { epoch, .. } => epoch,
+        };
+        let Some(current) = self.current_epoch() else {
+            return Err(AxVmError::StaleRun {
+                expected: epoch.run(),
+                current: None,
+            });
+        };
+        if epoch != current {
+            return Err(AxVmError::StaleRun {
+                expected: epoch.run(),
+                current: Some(current.run()),
+            });
+        }
+        match self
+            .kick
+            .current()
+            .ok_or_else(|| AxVmError::interrupt("submit RISC-V interrupt", "no active run"))?
+            .publish_controller_event(event)
+        {
+            Ok(()) | Err(SignalError::Closed) => Ok(()),
+            Err(error) => Err(AxVmError::interrupt("queue RISC-V interrupt event", error)),
+        }
+    }
+}
+
+impl InterruptControllerOwner for RiscvPlicRuntime {
+    type Error = AxVmError;
+
+    fn apply_source(&self, event: SourceEvent) -> AxVmResult {
+        let epoch = match event {
+            SourceEvent::Pulse { epoch, .. }
+            | SourceEvent::Level { epoch, .. }
+            | SourceEvent::Eoi { epoch, .. } => epoch,
+        };
+        let Some(current) = self.current_epoch() else {
+            // The run binding is cleared before late controller mailbox
+            // events are necessarily consumed. Their epoch is retired and
+            // cannot affect a successor run.
+            return Ok(());
+        };
+        if epoch != current {
+            return Err(AxVmError::StaleRun {
+                expected: epoch.run(),
+                current: Some(current.run()),
+            });
+        }
+
+        match event {
+            SourceEvent::Pulse { source, .. } => {
+                let source_id = self.validate_source(source)?;
+                self.vplic
+                    .set_pending(source_id)
+                    .map_err(|error| AxVmError::interrupt("pulse RISC-V vPLIC input", error))?;
+            }
+            SourceEvent::Level {
+                source, asserted, ..
+            } => {
+                let source_id = self.validate_source(source)?;
+                self.vplic
+                    .set_irq_line_level(source_id, asserted)
+                    .map_err(|error| AxVmError::interrupt("set RISC-V vPLIC line level", error))?;
+            }
+            SourceEvent::Eoi { token, .. } => {
+                if token.target.run != epoch.run {
+                    return Err(AxVmError::invalid_input(
+                        "complete RISC-V vPLIC source",
+                        "delivery token belongs to a different VM run",
+                    ));
+                }
+                if token.target.vcpu_id >= self.vcpu_count {
+                    return Err(AxVmError::invalid_input(
+                        "complete RISC-V vPLIC source",
+                        "delivery token targets an unknown vCPU",
+                    ));
+                }
+                let source_id = self.validate_source(token.source)?;
+                self.vplic
+                    .complete_source(source_id)
+                    .map_err(|error| AxVmError::interrupt("complete RISC-V vPLIC source", error))?;
+            }
+        }
+
+        // A source that arrived while the mailbox was full is coalesced in the
+        // fixed ingress. Drain it after the accepted event has been applied;
+        // the queue cannot contain the same source when it reported capacity,
+        // so this preserves per-source ordering without allocating a counter.
+        self.drain_deferred_ingress()?;
+
+        // Canonical PLIC state is published before waking any vCPU. The wake
+        // path only carries the target identity and never acquires the PLIC
+        // mutex from an IRQ/raw guard.
+        for vcpu_id in 0..self.vcpu_count {
+            if let Err(error) = self.kick.kick(vcpu_id) {
+                trace!("RISC-V vPLIC event could not wake vCPU {vcpu_id}: {error:?}");
+            }
+        }
+        Ok(())
+    }
+}
+
 struct RiscvPlicWiredSink {
-    vplic: Arc<VPlicGlobal>,
-    kick: Arc<DeferredVcpuKick>,
-    vcpu_count: usize,
+    runtime: Weak<RiscvPlicRuntime>,
+    ingress: Arc<RiscvPlicIngress>,
 }
 
 impl RiscvPlicWiredSink {
@@ -232,29 +612,118 @@ impl RiscvPlicWiredSink {
         }
     }
 
-    fn publish_vcpu_kicks(&self, input: ControllerInputId) -> IrqResult {
-        for vcpu_id in 0..self.vcpu_count {
-            self.kick.publish_from_irq(vcpu_id).map_err(|error| {
-                Self::backend_error(input, "publish deferred RISC-V vCPU kick", error)
-            })?;
+    fn defer_level(
+        &self,
+        input: ControllerInputId,
+        asserted: bool,
+        operation: &'static str,
+    ) -> IrqResult {
+        if self.ingress.record_level(input.value(), asserted) {
+            Ok(())
+        } else {
+            Err(Self::backend_error(
+                input,
+                operation,
+                "source is outside the fixed ingress",
+            ))
         }
-        Ok(())
+    }
+
+    fn defer_edge(&self, input: ControllerInputId, operation: &'static str) -> IrqResult {
+        if self.ingress.record_edge(input.value()) {
+            Ok(())
+        } else {
+            Err(Self::backend_error(
+                input,
+                operation,
+                "source is outside the fixed ingress",
+            ))
+        }
     }
 }
 
 impl WiredIrqSink for RiscvPlicWiredSink {
     fn set_level(&self, input: ControllerInputId, asserted: bool) -> IrqResult {
-        self.vplic
-            .set_irq_line_level(input.value(), asserted)
-            .map_err(|error| Self::backend_error(input, "set RISC-V vPLIC line level", error))?;
-        self.publish_vcpu_kicks(input)
+        let runtime = self.runtime.upgrade().ok_or_else(|| {
+            Self::backend_error(input, "set RISC-V vPLIC line level", "controller is closed")
+        })?;
+        let Some(epoch) = runtime.current_epoch() else {
+            if runtime.has_activated.load(Ordering::Acquire)
+                && !runtime.run_active.load(Ordering::Acquire)
+            {
+                // The physical bridge has already been quiesced. This callback
+                // belongs to the retired run and is intentionally discarded;
+                // retaining it would allow a successor run to inherit it.
+                return Ok(());
+            }
+            return self.defer_level(input, asserted, "set RISC-V vPLIC line level");
+        };
+        let event = SourceEvent::Level {
+            epoch,
+            source: InterruptSourceId::new(
+                <RiscvPlicRuntime as VirtualInterruptController>::id(runtime.as_ref()),
+                input.value() as u32,
+                None,
+            ),
+            asserted,
+        };
+        match runtime.publish_source_event(event) {
+            Ok(()) => Ok(()),
+            Err(SignalError::Capacity) => {
+                self.defer_level(input, asserted, "set RISC-V vPLIC line level")
+            }
+            Err(SignalError::Closed | SignalError::StaleInstance) => {
+                // The run binding changed or closed after the epoch snapshot.
+                // This callback belongs to the retired run; retaining it in a
+                // run-independent slot would let it cross the epoch boundary.
+                Ok(())
+            }
+            Err(error) => Err(Self::backend_error(
+                input,
+                "set RISC-V vPLIC line level",
+                error,
+            )),
+        }
     }
 
     fn pulse(&self, input: ControllerInputId) -> IrqResult {
-        self.vplic
-            .set_pending(input.value())
-            .map_err(|error| Self::backend_error(input, "pulse RISC-V vPLIC input", error))?;
-        self.publish_vcpu_kicks(input)
+        let runtime = self.runtime.upgrade().ok_or_else(|| {
+            Self::backend_error(input, "pulse RISC-V vPLIC input", "controller is closed")
+        })?;
+        let Some(epoch) = runtime.current_epoch() else {
+            if runtime.has_activated.load(Ordering::Acquire)
+                && !runtime.run_active.load(Ordering::Acquire)
+            {
+                // The physical bridge has already been quiesced. This callback
+                // belongs to the retired run and is intentionally discarded;
+                // retaining it would allow a successor run to inherit it.
+                return Ok(());
+            }
+            return self.defer_edge(input, "pulse RISC-V vPLIC input");
+        };
+        let event = SourceEvent::Pulse {
+            epoch,
+            source: InterruptSourceId::new(
+                <RiscvPlicRuntime as VirtualInterruptController>::id(runtime.as_ref()),
+                input.value() as u32,
+                None,
+            ),
+        };
+        match runtime.publish_source_event(event) {
+            Ok(()) => Ok(()),
+            Err(SignalError::Capacity) => self.defer_edge(input, "pulse RISC-V vPLIC input"),
+            Err(SignalError::Closed | SignalError::StaleInstance) => {
+                // The run binding changed or closed after the epoch snapshot.
+                // This callback belongs to the retired run; retaining it in a
+                // run-independent slot would let it cross the epoch boundary.
+                Ok(())
+            }
+            Err(error) => Err(Self::backend_error(
+                input,
+                "pulse RISC-V vPLIC input",
+                error,
+            )),
+        }
     }
 }
 
@@ -287,16 +756,16 @@ impl Device for RiscvPlicDevice {
                 addr: access.address(),
             });
         }
-        let value = self
-            .runtime
+        // The vPLIC remains the sole owner of pending, active, enable,
+        // priority, and threshold state. The accessing vCPU rederives VSEIP
+        // from this controller on its next bound guest entry.
+        self.runtime
             .vplic
             .read_register(
                 GuestPhysAddr::from_usize(access.address() as usize),
                 access.width(),
             )
-            .map(|value| value as u64)?;
-        self.publish_vseip(access)?;
-        Ok(value)
+            .map(|value| value as u64)
     }
 
     fn write(
@@ -318,35 +787,7 @@ impl Device for RiscvPlicDevice {
         if let Some(completion) = completion {
             self.runtime.physical.complete_source(completion.source());
         }
-        self.publish_vseip(access)?;
         Ok(())
-    }
-}
-
-impl RiscvPlicDevice {
-    fn publish_vseip(&self, access: &DeviceAccess) -> DeviceResult {
-        let vcpu_id = access.source_vcpu().as_usize();
-        let asserted = self
-            .runtime
-            .vcpu_has_deliverable_irq(vcpu_id)
-            .map_err(vplic_device_error)?;
-        let vm = crate::get_vm_by_id(self.runtime.vm_id).ok_or_else(|| DeviceError::Backend {
-            operation: "publish vPLIC VSEIP after device access",
-            detail: std::format!("VM[{}] is not registered", self.runtime.vm_id),
-        })?;
-        let vcpu = vm.vcpu(vcpu_id).ok_or_else(|| DeviceError::Backend {
-            operation: "publish vPLIC VSEIP after device access",
-            detail: std::format!("RISC-V vCPU {vcpu_id} is not registered"),
-        })?;
-        vcpu.get_arch_vcpu().set_vseip_level(asserted);
-        Ok(())
-    }
-}
-
-fn vplic_device_error(error: AxVmError) -> DeviceError {
-    DeviceError::Backend {
-        operation: "publish vPLIC VSEIP after device access",
-        detail: std::format!("{error}"),
     }
 }
 
@@ -416,7 +857,10 @@ impl DeviceModel for RiscvPlicFactory {
         let mut bundle = DeviceBundle::from_registration(DeviceRegistration::Device(device))
             .with_service::<RiscvPlicRuntimeKey>(runtime.clone())?;
         bundle.push(DeviceRegistration::InterruptController(
-            ControllerRegistration::new(runtime.id(), controller),
+            ControllerRegistration::new(
+                <RiscvPlicRuntime as VirtualInterruptController>::id(&runtime),
+                controller,
+            ),
         ));
         Ok(bundle)
     }
@@ -496,39 +940,126 @@ mod tests {
         let runtime = runtime();
         let input = ControllerInputId::new(10);
 
-        let first = runtime
-            .wired_input(input, InterruptTriggerMode::LevelTriggered)
-            .unwrap();
-        let second = runtime
-            .wired_input(input, InterruptTriggerMode::LevelTriggered)
-            .unwrap();
+        let first = InterruptControllerEndpoint::wired_input(
+            &*runtime,
+            input,
+            InterruptTriggerMode::LevelTriggered,
+        )
+        .unwrap();
+        let second = InterruptControllerEndpoint::wired_input(
+            &*runtime,
+            input,
+            InterruptTriggerMode::LevelTriggered,
+        )
+        .unwrap();
 
         assert_eq!(first.input(), second.input());
         assert!(
-            runtime
-                .wired_input(input, InterruptTriggerMode::EdgeTriggered)
-                .is_err()
+            InterruptControllerEndpoint::wired_input(
+                &*runtime,
+                input,
+                InterruptTriggerMode::EdgeTriggered,
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn level_transition_updates_controller_state_and_only_publishes_vcpu_bits() {
+    fn level_transition_is_deferred_without_a_bound_run() {
         let runtime = runtime();
-        let line = runtime
-            .wired_input(
-                ControllerInputId::new(10),
-                InterruptTriggerMode::LevelTriggered,
-            )
-            .unwrap()
-            .connect()
-            .unwrap();
+        let line = InterruptControllerEndpoint::wired_input(
+            &*runtime,
+            ControllerInputId::new(10),
+            InterruptTriggerMode::LevelTriggered,
+        )
+        .unwrap()
+        .connect()
+        .unwrap();
 
+        // A callback without a bound run must not take the task-only state
+        // mutex. The next task owner drains the fixed ingress instead.
         line.assert().unwrap();
+        assert!(!runtime.vplic.is_pending(10).unwrap());
+        runtime.drain_deferred_ingress().unwrap();
         assert!(runtime.vplic.is_pending(10).unwrap());
-        assert_eq!(runtime.take_pending_kicks_for_test(), 0b11);
 
         line.deassert().unwrap();
+        runtime.drain_deferred_ingress().unwrap();
         assert!(!runtime.vplic.is_pending(10).unwrap());
-        assert_eq!(runtime.take_pending_kicks_for_test(), 0b11);
+    }
+
+    #[test]
+    fn edge_pulses_share_the_pre_run_pending_state() {
+        let runtime = runtime();
+        let line = InterruptControllerEndpoint::wired_input(
+            &*runtime,
+            ControllerInputId::new(10),
+            InterruptTriggerMode::EdgeTriggered,
+        )
+        .unwrap()
+        .connect()
+        .unwrap();
+
+        line.pulse().unwrap();
+        line.pulse().unwrap();
+        assert!(runtime.ingress.edge_pending[10].load(Ordering::Acquire));
+        runtime.drain_deferred_ingress().unwrap();
+        assert!(!runtime.ingress.edge_pending[10].load(Ordering::Acquire));
+        assert!(runtime.vplic.is_pending(10).unwrap());
+    }
+
+    #[test]
+    fn wired_edge_is_deferred_when_the_active_ingress_is_full() {
+        let runtime = runtime();
+        let line = InterruptControllerEndpoint::wired_input(
+            &*runtime,
+            ControllerInputId::new(100),
+            InterruptTriggerMode::EdgeTriggered,
+        )
+        .unwrap()
+        .connect()
+        .unwrap();
+        let signals = RunSignals::new(crate::RunId::new(crate::VmKey::new(7, 1), 1), 1).unwrap();
+        runtime.kick.bind(signals.clone());
+
+        for source in 1..=64 {
+            signals
+                .publish_controller_event(SourceEvent::Pulse {
+                    epoch: signals.epoch(),
+                    source: InterruptSourceId::new(InterruptControllerId::new(0), source, None),
+                })
+                .unwrap();
+        }
+
+        line.pulse().unwrap();
+        assert!(runtime.ingress.edge_pending[100].load(Ordering::Acquire));
+        InterruptControllerOwner::apply_source(
+            &*runtime,
+            SourceEvent::Pulse {
+                epoch: signals.epoch(),
+                source: InterruptSourceId::new(InterruptControllerId::new(0), 200, None),
+            },
+        )
+        .unwrap();
+        runtime.kick.clear();
+        assert!(!runtime.ingress.edge_pending[100].load(Ordering::Acquire));
+        assert!(runtime.vplic.is_pending(100).unwrap());
+    }
+
+    #[test]
+    fn retired_run_drops_new_wired_input() {
+        let runtime = runtime();
+        runtime.has_activated.store(true, Ordering::Release);
+        let line = InterruptControllerEndpoint::wired_input(
+            &*runtime,
+            ControllerInputId::new(10),
+            InterruptTriggerMode::EdgeTriggered,
+        )
+        .unwrap()
+        .connect()
+        .unwrap();
+
+        line.pulse().unwrap();
+        assert!(!runtime.ingress.edge_pending[10].load(Ordering::Acquire));
     }
 }

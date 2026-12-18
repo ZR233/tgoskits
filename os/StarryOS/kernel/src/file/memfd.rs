@@ -25,14 +25,14 @@
 use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use ax_fs_ng::vfs::FileFlags;
-use ax_io::{IoBuf, SeekFrom, prelude::*};
-use ax_memory_addr::{MemoryAddr, VirtAddr};
+use ax_fs_ng::{file::FileCursor, vfs::FileFlags};
+use ax_io::IoBuf;
+use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_down_4k};
 use ax_runtime::hal::paging::MappingFlags;
 use axfs_ng_vfs::FileRangeOperation;
 use axpoll::{IoEvents, Pollable};
 
-use super::{File, FileLike, IoDst, IoSrc, Kstat, get_file_like};
+use super::{File, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
     mm::{
@@ -97,6 +97,52 @@ impl Memfd {
             name,
             truncate_mtx: Mutex::new(()),
         })
+    }
+
+    /// Shared seal checks for ordinary writes and a transfer's locked output.
+    pub(crate) fn write_with_cursor(
+        &self,
+        src: &mut IoSrc,
+        writer: &mut FileCursor<'_>,
+    ) -> StarryResult<usize> {
+        // Hold `truncate_mtx` across the seal read and the write so a
+        // concurrent `add_seals(F_SEAL_GROW)` cannot publish in between
+        // and let an unsealed write grow the file after the seal was
+        // supposed to land. `add_seals` also takes this lock when
+        // publishing.
+        let _guard = self.truncate_mtx.lock();
+        let seals = self.get_seals();
+        if seals & F_SEAL_ANY_WRITE != 0 {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        if seals & F_SEAL_GROW == 0 {
+            return self.inner.write_with_cursor(src, Some(writer));
+        }
+        // A nonempty append would grow the file. Otherwise the bounded
+        // write_at below uses the cursor regardless of later flag changes.
+        if self.append() {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        // Linux shmem_write_begin rejects the first page write that would
+        // extend the inode. Earlier pages remain committed. A request fitting
+        // entirely within the last partial page is still valid.
+        let len = self.inner.inner().backend()?.location().len()? as usize;
+        let pos = writer.position() as usize;
+        let want = if src.remaining() <= len.saturating_sub(pos) {
+            src.remaining()
+        } else {
+            align_down_4k(len).saturating_sub(pos)
+        };
+        if want == 0 {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        self.inner.inner().access(FileFlags::WRITE)?;
+        let mut buf = alloc::vec![0u8; want];
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        Ok(writer.write_at_current(&buf[..n])?)
     }
 
     pub fn inner(&self) -> &Arc<File> {
@@ -382,12 +428,9 @@ pub(crate) fn prepare_aspace_unmap_deltas(
         return Vec::new();
     };
     let mut deltas = Vec::new();
-    for area in aspace.shared_file_vmas() {
+    for area in aspace.shared_file_vmas_in(VirtAddrRange::new(ustart, uend)) {
         let a0 = area.range.start;
         let a1 = area.range.end;
-        if a1 <= ustart || a0 >= uend {
-            continue;
-        }
         let Some(memfd) = memfd_from_shared_writable_area(&area) else {
             continue;
         };
@@ -418,10 +461,7 @@ pub(crate) fn collect_metas_touching_mprotect_range(
         return Vec::new();
     };
     let mut memfds = Vec::new();
-    for area in aspace.shared_file_vmas() {
-        if area.range.end <= ustart || area.range.start >= uend {
-            continue;
-        }
+    for area in aspace.shared_file_vmas_in(VirtAddrRange::new(ustart, uend)) {
         let Some(memfd) = memfd_from_shared_file(&area.file) else {
             continue;
         };
@@ -456,8 +496,25 @@ pub(crate) fn resync_shared_writable_counts_after_mprotect(
     }
 }
 
+/// Prepares the writable count for a fresh, non-overlapping mapping.
+/// The caller applies it only after publishing the new VMA.
+pub(crate) fn prepare_new_mapping_delta(
+    mm_id: AddressSpaceId,
+    flags: MappingFlags,
+    backend: &MappingOperation,
+) -> Option<SharedWritableDelta> {
+    if !flags.contains(MappingFlags::WRITE) {
+        return None;
+    }
+    memfd_from_file_backend(backend).map(|memfd| SharedWritableDelta {
+        memfd,
+        mm_id,
+        delta: 1,
+    })
+}
+
 /// Computes the old/new writable-count transition for a metadata replacement
-/// without publishing it.  The caller owns the commit ordering.
+/// without publishing it. The caller owns the commit ordering.
 pub(crate) fn prepare_aspace_replace_deltas(
     aspace: &AddrSpace,
     ustart: VirtAddr,
@@ -469,10 +526,7 @@ pub(crate) fn prepare_aspace_replace_deltas(
     let Some(uend) = ustart.checked_add(ulen) else {
         return deltas;
     };
-    for old in aspace.shared_file_vmas() {
-        if old.range.end <= ustart || old.range.start >= uend {
-            continue;
-        }
+    for old in aspace.shared_file_vmas_in(VirtAddrRange::new(ustart, uend)) {
         if let Some(memfd) = memfd_from_shared_file(&old.file)
             && old.rights.contains(MappingFlags::WRITE)
         {
@@ -483,19 +537,23 @@ pub(crate) fn prepare_aspace_replace_deltas(
             });
         }
     }
-    if let Some(memfd) = memfd_from_file_backend(new_backend)
-        && new_flags.contains(MappingFlags::WRITE)
+    if let Some(delta) =
+        prepare_new_mapping_delta(aspace.address_space_id(), new_flags, new_backend)
     {
-        deltas.push(SharedWritableDelta {
-            memfd,
-            mm_id: aspace.address_space_id(),
-            delta: 1,
-        });
+        deltas.push(delta);
     }
     deltas
 }
 
 impl FileLike for Memfd {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.inner.statfs_identity()
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        self.inner.validate_write_access()
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         self.inner.read(dst)
     }
@@ -511,55 +569,14 @@ impl FileLike for Memfd {
         if src.remaining() == 0 {
             return Ok(0);
         }
-        // Hold `truncate_mtx` across the seal read and the write so a
-        // concurrent `add_seals(F_SEAL_GROW)` cannot publish in between
-        // and let an unsealed write grow the file after the seal was
-        // supposed to land. `add_seals` also takes this lock when
-        // publishing.
-        let _guard = self.truncate_mtx.lock();
-        let seals = self.get_seals();
-        if seals & F_SEAL_ANY_WRITE != 0 {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        if seals & F_SEAL_GROW == 0 {
-            return self.inner.write(src);
-        }
-        // F_SEAL_GROW Linux semantics, verified against
-        // memfd_create + F_ADD_SEALS(F_SEAL_GROW) on a stock host:
-        //   - cross-EOF write/writev short-writes the bytes that fit
-        //     before EOF and reports that partial count.
-        //   - write starting at or past EOF returns -1 EPERM and
-        //     leaves the file untouched.
-        // The previous "write-then-rollback" approach modified in-EOF
-        // bytes before reporting failure and lost the partial-write
-        // semantics. Drain only the in-range bytes into a buffer and
-        // route them through `write_at` at the current cursor; then
-        // advance the inner cursor manually so the next sequential
-        // write picks up correctly.
-        let cur_len = self.inner.inner().backend()?.location().len()?;
-        let cursor = self.inner.inner().seek(SeekFrom::Current(0))?;
-        if cursor >= cur_len {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        let max_writable = (cur_len - cursor) as usize;
-        let want = src.remaining().min(max_writable);
-        if want == 0 {
-            return Ok(0);
-        }
-        let f = self.inner.inner().access(FileFlags::WRITE)?;
-        let mut buf = alloc::vec![0u8; want];
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            return Ok(0);
-        }
-        let written = f.write_at(&buf[..n], cursor)?;
-        if written > 0 {
-            // Advance the inner cursor to match the sequential
-            // semantics expected by the caller (write(2) leaves the
-            // cursor positioned after the last byte written).
-            let _ = self.inner.inner().seek(SeekFrom::Current(written as i64));
-        }
-        Ok(written)
+        // Position(s) always precede truncate_mtx. Neither sealing nor
+        // truncation may take the cursor in the reverse order.
+        let mut writer = self
+            .inner
+            .inner()
+            .lock_cursor()
+            .ok_or(StarryError::InvalidInput)?;
+        self.write_with_cursor(src, &mut writer)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
@@ -595,12 +612,28 @@ impl FileLike for Memfd {
         self.inner.open_flags()
     }
 
+    fn append(&self) -> bool {
+        self.inner.append()
+    }
+
+    fn set_append(&self, append: bool) -> StarryResult {
+        self.inner.set_append(append)
+    }
+
     fn nonblocking(&self) -> bool {
         self.inner.nonblocking()
     }
 
     fn set_nonblocking(&self, non_blocking: bool) -> StarryResult {
         self.inner.set_nonblocking(non_blocking)
+    }
+
+    fn owner(&self) -> StarryResult<i32> {
+        self.inner.owner()
+    }
+
+    fn set_owner(&self, owner: i32) -> StarryResult {
+        self.inner.set_owner(owner)
     }
 
     fn from_fd(fd: core::ffi::c_int) -> StarryResult<Arc<Self>>

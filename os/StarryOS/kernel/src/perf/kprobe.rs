@@ -2,7 +2,7 @@
 //! callback ids it has attached to the probe, so `Drop` can detach.
 //!
 //! Ported from `Starry-OS/StarryOS:ebpf-kmod` (`kernel/src/perf/kprobe.rs`).
-//! Symbol resolution goes through the real in-kernel `.kallsyms` blob
+//! Symbol resolution goes through the target AXBT map
 //! (`crate::pseudofs::proc::KALLSYMS`), the same table `/proc/kallsyms` reads.
 
 use alloc::{sync::Arc, vec::Vec};
@@ -28,10 +28,11 @@ const KRETPROBE_MAX_ACTIVE: u32 = 10;
 use crate::{
     file::FileLike,
     kprobe::{
-        KernelKprobe, KernelKretprobe, KernelRawMutex, KprobeAuxiliary, UprobeTargetLease,
-        register_kprobe, register_kretprobe, unregister_kprobe, unregister_kretprobe,
+        KernelKprobe, KernelKretprobe, KprobeAuxiliary, UprobeTargetLease, register_kprobe,
+        register_kretprobe, unregister_kprobe, unregister_kretprobe,
     },
     perf::{PerfEventOps, bpf::OwnedEbpfVm},
+    sync::RawSpinLockIrqSaveBackend,
     uprobe::{KernelUprobe, unregister_uprobe},
 };
 
@@ -50,7 +51,9 @@ pub enum ProbeTy {
 pub struct ProbePerfEvent {
     _args: PerfProbeArgs,
     probe: ProbeTy,
-    callback_list: Vec<u32>,
+    // Kept here so that the callbacks are released after unregistration has
+    // waited for the trap handlers that may be running them.
+    callback_list: Vec<(u32, Arc<KprobePerfCallBack>)>,
     _uprobe_target: Option<UprobeTargetLease>,
 }
 
@@ -78,7 +81,7 @@ impl ProbePerfEvent {
 
 impl Drop for ProbePerfEvent {
     fn drop(&mut self) {
-        for cid in &self.callback_list {
+        for (cid, _) in &self.callback_list {
             match self.probe {
                 ProbeTy::Kprobe(ref k) => k.unregister_event_callback(*cid),
                 ProbeTy::Kretprobe(ref k) => k.unregister_event_callback(*cid),
@@ -147,11 +150,11 @@ impl PerfEventOps for ProbePerfEvent {
 
         let callback = Arc::new(KprobePerfCallBack::new(vm));
         match self.probe {
-            ProbeTy::Kprobe(ref k) => k.register_event_callback(id, callback),
-            ProbeTy::Kretprobe(ref k) => k.register_event_callback(id, callback),
-            ProbeTy::Uprobe(ref u) => u.register_event_callback(id, callback),
+            ProbeTy::Kprobe(ref k) => k.register_event_callback(id, callback.clone()),
+            ProbeTy::Kretprobe(ref k) => k.register_event_callback(id, callback.clone()),
+            ProbeTy::Uprobe(ref u) => u.register_event_callback(id, callback.clone()),
         }
-        self.callback_list.push(id);
+        self.callback_list.push((id, callback));
         Ok(())
     }
 }
@@ -159,6 +162,7 @@ impl PerfEventOps for ProbePerfEvent {
 /// Callback handed to the `kprobe` crate. When the probe fires, the crate
 /// invokes `call(&mut pt_regs)` which we hand to the embedded rbpf VM as
 /// its single-pointer context argument.
+#[derive(Debug)]
 pub struct KprobePerfCallBack {
     /// `execute_with_ptregs` runs off `&self`, so the VM can be invoked
     /// directly from the immutable `call(&self, ..)` path — no interior
@@ -181,7 +185,7 @@ impl CallBackFunc for KprobePerfCallBack {
 }
 
 fn lookup_symbol_addr(symbol: &str) -> StarryResult<usize> {
-    // Resolve against the real in-kernel `.kallsyms` blob (the same table
+    // Resolve against the target map (the same table
     // `/proc/kallsyms` is built from) rather than a separate stub.
     crate::pseudofs::proc::KALLSYMS
         .get()
@@ -204,11 +208,11 @@ fn perf_probe_arg_to_kprobe_builder(
 
 fn perf_probe_arg_to_kretprobe_builder(
     args: &PerfProbeArgs,
-) -> StarryResult<KretprobeBuilder<KernelRawMutex>> {
+) -> StarryResult<KretprobeBuilder<RawSpinLockIrqSaveBackend>> {
     let symbol = &args.name;
     let addr = lookup_symbol_addr(symbol)?;
     Ok(
-        KretprobeBuilder::<KernelRawMutex>::new(KRETPROBE_MAX_ACTIVE)
+        KretprobeBuilder::<RawSpinLockIrqSaveBackend>::new(KRETPROBE_MAX_ACTIVE)
             .with_symbol(symbol.clone())
             .with_symbol_addr(addr),
     )
@@ -220,11 +224,11 @@ pub fn perf_event_open_kprobe(args: PerfProbeArgs) -> StarryResult<ProbePerfEven
     let probe = match args.config {
         PerfProbeConfig::Raw(PROBE_CONFIG_ENTRY) => {
             let builder = perf_probe_arg_to_kprobe_builder(&args)?;
-            ProbeTy::Kprobe(register_kprobe(builder))
+            ProbeTy::Kprobe(register_kprobe(builder)?)
         }
         PerfProbeConfig::Raw(PROBE_CONFIG_RETURN) => {
             let builder = perf_probe_arg_to_kretprobe_builder(&args)?;
-            ProbeTy::Kretprobe(register_kretprobe(builder))
+            ProbeTy::Kretprobe(register_kretprobe(builder)?)
         }
         _ => return Err(StarryError::InvalidInput),
     };

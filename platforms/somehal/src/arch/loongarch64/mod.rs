@@ -1,3 +1,5 @@
+//! LoongArch platform integration for CPU-local and external interrupt domains.
+
 use loongArch64::iocsr::{iocsr_read_w, iocsr_write_w};
 use rdif_intc::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger};
 
@@ -13,6 +15,7 @@ mod pch_pic;
 
 use crate::irq_routing::{RawIrq, classify_cpu_irq, cpu_local_hwirq_is_runtime_irq};
 
+/// LoongArch platform operations used by the generic IRQ framework.
 pub struct Plat;
 
 const IOCSR_IPI_STATUS: usize = 0x1000;
@@ -67,6 +70,7 @@ fn resolve_acpi_gsi(gsi: u32) -> Result<IrqId, IrqError> {
 fn resolve_acpi_route(route: AcpiGsiRoute) -> Result<IrqId, IrqError> {
     match route.controller {
         AcpiGsiController::PchPic => pch_pic::resolve_acpi_route(&route),
+        AcpiGsiController::LioPic => liointc::resolve_acpi_route(&route),
         AcpiGsiController::IoApic => Err(IrqError::Unsupported),
     }
 }
@@ -78,6 +82,7 @@ fn route_to_rdif(route: irq_framework::AcpiGsiRoute) -> AcpiGsiRoute {
         controller: match route.controller {
             irq_framework::AcpiGsiController::IoApic => rdif_intc::AcpiGsiController::IoApic,
             irq_framework::AcpiGsiController::PchPic => rdif_intc::AcpiGsiController::PchPic,
+            irq_framework::AcpiGsiController::LioPic => rdif_intc::AcpiGsiController::LioPic,
         },
         controller_id: route.controller_id,
         controller_address: route.controller_address,
@@ -198,7 +203,9 @@ impl PlatOp for Plat {
                     warn!("EIOINTC vector {external:?} arrived before domain publication");
                     return None;
                 };
-                Some(ActiveIrq::new(irq, Completion::EioIntc { irq: external }))
+                // EIOINTC claim already acknowledged this latched event. A
+                // deferred clear could discard a new event during dispatch.
+                Some(ActiveIrq::new(irq, Completion::None))
             }
             RawIrq::Unknown => {
                 warn!("unrouted LoongArch CPU interrupt line {raw}");
@@ -246,9 +253,7 @@ impl PlatOp for Plat {
         // The blocking command waits for transport acceptance, not for prior
         // shared-memory stores. Complete those stores before ringing the IOCSR
         // doorbell so the target cannot observe a stale payload.
-        unsafe {
-            core::arch::asm!("dbar 0", options(nostack));
-        }
+        ax_cpu::barrier::data_fence();
         iocsr_write_w(IOCSR_IPI_SEND, command);
         Ok(())
     }
@@ -256,14 +261,10 @@ impl PlatOp for Plat {
 
 enum Completion {
     None,
-    EioIntc {
-        irq: loongarch_intc_driver::EioVector,
-    },
-    LioIntc {
-        irq: IrqId,
-    },
+    LioIntc { irq: IrqId },
 }
 
+/// An acknowledged LoongArch interrupt that completes controller state on drop.
 pub struct ActiveIrq {
     irq: IrqId,
     completion: Completion,
@@ -274,6 +275,7 @@ impl ActiveIrq {
         Self { irq, completion }
     }
 
+    /// Returns the framework IRQ identifier of this active interrupt.
     pub fn id(&self) -> IrqId {
         self.irq
     }
@@ -283,7 +285,6 @@ impl Drop for ActiveIrq {
     fn drop(&mut self) {
         match self.completion {
             Completion::None => {}
-            Completion::EioIntc { irq } => eiointc::complete_irq(irq),
             Completion::LioIntc { irq } => liointc::complete_irq(irq),
         }
     }

@@ -1,0 +1,15 @@
+# Remote board run config for the manual Linux guest checks.
+#
+# The guest starts with AxVisor. Empty check steps and failure patterns leave
+# the serial terminal available for the manual checks in ../README.md.
+#
+# No server/port here. Board service addresses belong to the run environment and
+# come from `cargo xtask board config` or the --server/--port flags.
+#
+# The value must match a board type registered on the board service; the
+# ball-picking robot board is registered under this name.
+board_type = "BallPick-Robot"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"
+
+shell_check_steps = []
+fail_regex = []

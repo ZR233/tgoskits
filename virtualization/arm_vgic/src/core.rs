@@ -2,7 +2,7 @@
 
 use alloc::{collections::BTreeMap, sync::Arc};
 
-use ax_sync::{RawSpinLockGuard, SpinLock};
+use ax_sync::Mutex;
 use axdevice_base::{
     ControllerInputId, InterruptControllerId, InterruptEndpoint, InterruptTrigger, IrqError,
     IrqResult, ItsId, LpiId as EndpointLpiId, MessageInterruptController, MessageInterruptSink,
@@ -12,16 +12,16 @@ use axdevice_base::{
 use axvm_types::AccessWidth;
 
 use crate::{
-    ArmVgicConfig, EventId, GicV3Backend, GicV3VcpuBinding, GicV3VcpuWake, GicVcpuId, GuestMemory,
-    HostGicVersion, IntId, ItsDeviceId, LpiId, PhysicalIrqId, SpiId, TriggerMode, VgicController,
-    VgicError, VgicResult,
+    ArmVgicConfig, EventId, GicV3Backend, GicV3Native, GicV3VcpuWake, GicVcpuId, GuestMemory,
+    HostGicVersion, ItsDeviceId, LpiId, PhysicalIrqId, SpiId, TriggerMode, VcpuInterruptBinding,
+    VgicController, VgicError, VgicResult,
 };
 
 /// The single canonical virtual interrupt-controller state owner for one VM.
 pub struct VgicCore {
     config: ArmVgicConfig,
     controller: VgicController,
-    inputs: SpinLock<BTreeMap<ControllerInputId, WiredIrqInput>>,
+    inputs: Mutex<BTreeMap<ControllerInputId, WiredIrqInput>>,
     sink: Arc<VgicWiredSink>,
     message_sink: Arc<VgicMessageSink>,
 }
@@ -41,10 +41,11 @@ impl VgicCore {
         validate_backend_capabilities(&config, backend.capabilities())?;
         let id = config.controller_id();
         let controller = VgicController::new_from_arm_config(&config, backend, guest_memory)?;
+        let native = controller.native_port();
         Ok(Self {
             config,
             sink: Arc::new(VgicWiredSink {
-                controller: controller.clone(),
+                controller: native,
                 id,
             }),
             message_sink: Arc::new(VgicMessageSink {
@@ -52,14 +53,14 @@ impl VgicCore {
                 id,
             }),
             controller,
-            inputs: SpinLock::new(BTreeMap::new()),
+            inputs: Mutex::new(BTreeMap::new()),
         })
     }
 
-    fn inputs(&self) -> RawSpinLockGuard<'_, BTreeMap<ControllerInputId, WiredIrqInput>> {
-        // SAFETY: input opening is serialized by the VM device graph and
-        // excludes same-vCPU re-entry.
-        unsafe { self.inputs.lock_raw() }
+    fn inputs(&self) -> ax_sync::MutexGuard<'_, BTreeMap<ControllerInputId, WiredIrqInput>> {
+        // Input resolution is device-graph task work, so the resolver uses a
+        // sleepable mutex and never runs under a native raw lock.
+        self.inputs.lock()
     }
 
     /// Returns the immutable configuration used for construction and firmware.
@@ -130,7 +131,7 @@ impl VgicCore {
         &self,
         vcpu: usize,
         wake: Arc<dyn GicV3VcpuWake>,
-    ) -> VgicResult<GicV3VcpuBinding> {
+    ) -> VgicResult<VcpuInterruptBinding> {
         let affinity = self
             .config
             .vcpu_affinities()
@@ -211,29 +212,7 @@ impl VgicCore {
 
     /// Injects one private or shared interrupt through canonical state.
     pub fn inject(&self, vcpu: usize, intid: u32, trigger: InterruptTrigger) -> VgicResult {
-        match IntId::new(intid)? {
-            IntId::Sgi(sgi) => {
-                self.controller
-                    .send_sgi(GicVcpuId::new(vcpu), sgi, crate::SgiTarget::SelfOnly)
-            }
-            IntId::Ppi(ppi) => match trigger {
-                InterruptTrigger::EdgeTriggered => {
-                    self.controller.pulse_ppi(GicVcpuId::new(vcpu), ppi)
-                }
-                InterruptTrigger::LevelTriggered => {
-                    self.controller
-                        .set_ppi_level(GicVcpuId::new(vcpu), ppi, true)
-                }
-            },
-            IntId::Spi(spi) => match trigger {
-                InterruptTrigger::EdgeTriggered => self.controller.pulse_spi(spi),
-                InterruptTrigger::LevelTriggered => self.controller.set_spi_level(spi, true),
-            },
-            IntId::Lpi(_) => Err(crate::VgicError::Unsupported {
-                operation: "inject wired interrupt",
-                detail: "LPIs must be delivered through an ITS endpoint".into(),
-            }),
-        }
+        self.controller.native_port().inject(vcpu, intid, trigger)
     }
 
     fn open_input(
@@ -377,7 +356,7 @@ impl MessageInterruptController for VgicCore {
 }
 
 struct VgicWiredSink {
-    controller: VgicController,
+    controller: GicV3Native,
     id: InterruptControllerId,
 }
 
@@ -413,6 +392,59 @@ impl MessageInterruptSink for VgicMessageSink {
                 EventId::new(message.event().value()),
             )
             .map_err(|error| msi_backend_error(self.id, message, "signal MSI", error))
+    }
+
+    fn signal_table(&self, message: MsiMessage, address: u64, data: u32) -> IrqResult {
+        // Guest encoding for a GICv3 ITS MSI (DT `msi-map` path): the write
+        // address is the ITS instance's GITS_TRANSLATER register and the
+        // write data is the EventID. GITS_TRANSLATER sits at offset 0x40 of
+        // the ITS frame's second 64 KiB page, i.e. frame base + 0x10040 (Arm
+        // GICv3 IHI 0069, ITS register map; Linux programs the same address
+        // via GITS_TRANSLATER in drivers/irqchip/irq-gic-v3-its.c). The
+        // device layer only forwards what the guest wrote into the MSI-X
+        // table; anything else is refused without injecting.
+        const GITS_TRANSLATER_OFFSET: u64 = 0x1_0040;
+        let endpoint = InterruptEndpoint::Message {
+            controller: self.id,
+            its: message.its(),
+            device: message.device(),
+            event: message.event(),
+            lpi: message.lpi(),
+        };
+        let expected_address =
+            self.controller
+                .config()
+                .its_instances()
+                .iter()
+                .find_map(|(its, region)| {
+                    if *its != message.its() {
+                        return None;
+                    }
+                    let address = region.base().checked_add(GITS_TRANSLATER_OFFSET)?;
+                    region
+                        .contains(address, core::mem::size_of::<u32>())
+                        .then_some(address)
+                });
+        let expected_data = message.event().value();
+        let Some(expected_address) = expected_address else {
+            return Err(IrqError::MessageEncodingMismatch {
+                endpoint,
+                expected_address: 0,
+                expected_data,
+                actual_address: address,
+                actual_data: data,
+            });
+        };
+        if address != expected_address || data != expected_data {
+            return Err(IrqError::MessageEncodingMismatch {
+                endpoint,
+                expected_address,
+                expected_data,
+                actual_address: address,
+                actual_data: data,
+            });
+        }
+        self.signal(message)
     }
 }
 

@@ -1,10 +1,8 @@
 //! Checked RD and SGI frame register access.
 
-use alloc::vec::Vec;
-
 use axvm_types::AccessWidth;
 
-use super::RedistributorState;
+use super::{QueuedDelivery, VcpuInterruptState, stage_delivery};
 use crate::{
     IntId, InterruptRecord, Priority, RegisterRegion, TriggerMode, VgicError, VgicResult,
     controller::ControllerConfig as GicV3Config,
@@ -16,7 +14,7 @@ use crate::{
     },
 };
 
-impl RedistributorState {
+impl VcpuInterruptState {
     pub(crate) fn read_private_register(
         &self,
         offset: u64,
@@ -32,8 +30,9 @@ impl RedistributorState {
         width: AccessWidth,
         value: u64,
         config: &GicV3Config,
-    ) -> VgicResult<Vec<IntId>> {
-        self.write_sgi_frame(offset, width, value, config)
+        cpu_interface_loaded: bool,
+    ) -> VgicResult<bool> {
+        self.write_sgi_frame(offset, width, value, config, cpu_interface_loaded)
     }
 
     pub(crate) fn read(
@@ -55,12 +54,19 @@ impl RedistributorState {
         width: AccessWidth,
         value: u64,
         config: &GicV3Config,
-    ) -> VgicResult<Vec<IntId>> {
+        cpu_interface_loaded: bool,
+    ) -> VgicResult<bool> {
         validate_access(offset, width, config, "write")?;
         if offset < GICR_SGI_BASE {
             return self.write_rd_frame(offset, width, value, config);
         }
-        self.write_sgi_frame(offset - GICR_SGI_BASE, width, value, config)
+        self.write_sgi_frame(
+            offset - GICR_SGI_BASE,
+            width,
+            value,
+            config,
+            cpu_interface_loaded,
+        )
     }
 
     fn read_rd_frame(
@@ -111,23 +117,49 @@ impl RedistributorState {
         width: AccessWidth,
         value: u64,
         config: &GicV3Config,
-    ) -> VgicResult<Vec<IntId>> {
+    ) -> VgicResult<bool> {
         if component_id(offset, GicComponent::Redistributor).is_some() {
             require_width(offset, width, AccessWidth::Dword, "write")?;
-            return Ok(Vec::new());
+            return Ok(false);
         }
-        let mut candidates = Vec::new();
+        let mut staged = false;
         match offset {
             GICR_CTLR => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
                 if !config.exposes_guest_lpis() {
-                    return Ok(candidates);
+                    return Ok(false);
                 }
                 self.lpis_enabled = value & 1 != 0;
-                for interrupt in self.lpis.values_mut() {
-                    interrupt.set_enabled(self.lpis_enabled);
-                    if interrupt.deliverable() {
-                        candidates.push(interrupt.intid());
+                for index in 0..self.lpis.len() {
+                    let (lpi, handle) = &self.lpis[index];
+                    let lpi = *lpi;
+                    let mut record = handle.lock_irqsave();
+                    if self.lpis_enabled
+                        && record.target == self.vcpu
+                        && record.interrupt.deliverable()
+                    {
+                        stage_delivery(
+                            &mut self.deliveries,
+                            &mut self.cpu_interface,
+                            self.vcpu,
+                            QueuedDelivery::software(IntId::Lpi(lpi), TriggerMode::Edge),
+                            record.interrupt.priority(),
+                        )?;
+                        record.owner = Some(self.vcpu);
+                        staged = true;
+                    } else if !self.lpis_enabled && record.owner == Some(self.vcpu) {
+                        let intid = IntId::Lpi(lpi);
+                        if self
+                            .deliveries
+                            .get(intid)
+                            .is_some_and(QueuedDelivery::is_pending_non_active)
+                        {
+                            self.deliveries.remove(intid);
+                            record.interrupt.cancel_inflight();
+                            record.owner = None;
+                        }
+                        // A live LR is checked against EnableLPIs at fold.
+                        staged = true;
                     }
                 }
             }
@@ -148,7 +180,7 @@ impl RedistributorState {
             }
             _ => {}
         }
-        Ok(candidates)
+        Ok(staged)
     }
 
     fn read_sgi_frame(
@@ -189,34 +221,59 @@ impl RedistributorState {
         width: AccessWidth,
         value: u64,
         config: &GicV3Config,
-    ) -> VgicResult<Vec<IntId>> {
+        cpu_interface_loaded: bool,
+    ) -> VgicResult<bool> {
         let owned = u64::from(config.guest_private_interrupt_mask());
-        let mut candidates = Vec::new();
+        let mut staged = false;
         match offset {
             GICD_IGROUPR => require_width(offset, width, AccessWidth::Dword, "write")?,
             GICD_ISENABLER => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                candidates = self.write_private_flags(value & owned, PrivateFlag::Enable)?;
+                staged = self.write_private_flags(
+                    value & owned,
+                    PrivateFlag::Enable,
+                    cpu_interface_loaded,
+                )?;
             }
             GICD_ICENABLER => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                self.write_private_flags(value & owned, PrivateFlag::Disable)?;
+                self.write_private_flags(
+                    value & owned,
+                    PrivateFlag::Disable,
+                    cpu_interface_loaded,
+                )?;
             }
             GICD_ISPENDR => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                candidates = self.write_private_flags(value & owned, PrivateFlag::SetPending)?;
+                staged = self.write_private_flags(
+                    value & owned,
+                    PrivateFlag::SetPending,
+                    cpu_interface_loaded,
+                )?;
             }
             GICD_ICPENDR => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                self.write_private_flags(value & owned, PrivateFlag::ClearPending)?;
+                self.write_private_flags(
+                    value & owned,
+                    PrivateFlag::ClearPending,
+                    cpu_interface_loaded,
+                )?;
             }
             GICD_ISACTIVER => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                self.write_private_flags(value & owned, PrivateFlag::SetActive)?;
+                staged = self.write_private_flags(
+                    value & owned,
+                    PrivateFlag::SetActive,
+                    cpu_interface_loaded,
+                )?;
             }
             GICD_ICACTIVER => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                candidates = self.write_private_flags(value & owned, PrivateFlag::Complete)?;
+                staged = self.write_private_flags(
+                    value & owned,
+                    PrivateFlag::Complete,
+                    cpu_interface_loaded,
+                )?;
             }
             _ if (GICD_IPRIORITYR..GICD_IPRIORITYR + 32).contains(&offset) => {
                 self.write_priorities(offset, width, value, config)?;
@@ -227,7 +284,7 @@ impl RedistributorState {
             }
             _ => {}
         }
-        Ok(candidates)
+        Ok(staged)
     }
 
     fn typer(&self, config: &GicV3Config) -> u64 {
@@ -255,23 +312,33 @@ impl RedistributorState {
         &mut self,
         value: u64,
         operation: PrivateFlag,
-    ) -> VgicResult<Vec<IntId>> {
-        let mut candidates = Vec::new();
+        cpu_interface_loaded: bool,
+    ) -> VgicResult<bool> {
+        let mut staged = false;
         for bit in 0..32usize {
             if value & (1 << bit) == 0 {
                 continue;
             }
             let intid = IntId::new(bit as u32)?;
             operation.apply(&mut self.private_interrupts[bit]);
-            if matches!(operation, PrivateFlag::ClearPending) && self.clear_pending_delivery(intid)
+            if matches!(operation, PrivateFlag::ClearPending)
+                && self.withdraw_pending_delivery(intid, cpu_interface_loaded)
             {
                 self.private_interrupts[bit].cancel_inflight();
             }
             if self.private_interrupts[bit].deliverable() {
-                candidates.push(intid);
+                let trigger = self.private_interrupts[bit].trigger();
+                stage_delivery(
+                    &mut self.deliveries,
+                    &mut self.cpu_interface,
+                    self.vcpu,
+                    QueuedDelivery::software(intid, trigger),
+                    self.private_interrupts[bit].priority(),
+                )?;
+                staged = true;
             }
         }
-        Ok(candidates)
+        Ok(staged)
     }
 
     fn read_priorities(
@@ -305,8 +372,10 @@ impl RedistributorState {
         for byte in 0..width.size() {
             let raw = first + byte;
             if config.guest_private_interrupt_mask() & (1 << raw) != 0 {
-                self.private_interrupts[raw]
-                    .set_priority(Priority::new((value >> (byte * 8)) as u8));
+                let priority = Priority::new((value >> (byte * 8)) as u8);
+                let intid = self.private_interrupts[raw].intid();
+                self.private_interrupts[raw].set_priority(priority);
+                self.update_pending_priority(intid, priority);
             }
         }
         Ok(())
@@ -390,7 +459,7 @@ fn validate_access(
             operation,
             offset,
             width,
-            detail: "access is unaligned or outside the Redistributor frame".into(),
+            reason: "access is unaligned or outside the Redistributor frame",
         });
     }
     Ok(())
@@ -407,7 +476,7 @@ fn validate_priority_access(
             operation,
             offset: GICR_SGI_BASE + offset,
             width,
-            detail: "priority access crosses the private interrupt array".into(),
+            reason: "priority access crosses the private interrupt array",
         });
     }
     Ok(())
@@ -425,7 +494,7 @@ fn require_width(
             operation,
             offset,
             width: actual,
-            detail: alloc::format!("register requires {expected:?}"),
+            reason: crate::width_requirement(expected),
         });
     }
     Ok(())

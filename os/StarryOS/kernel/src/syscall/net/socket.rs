@@ -1,16 +1,13 @@
 use alloc::boxed::Box;
 
-use ax_fs_ng::vfs::current_fs_context;
-#[cfg(feature = "vsock")]
-use ax_net::vsock::VsockSocket;
 use ax_net::{
     Shutdown, Socket as SocketInner, SocketAddrEx, SocketOps,
     raw::{IpProtocol, IpVersion, RawSocket},
     tcp::TcpSocket,
     udp::UdpSocket,
-    unix::{DgramTransport, StreamTransport, UnixSocket, UnixSocketAddr},
+    unix::{DgramTransport, StreamTransport, UnixSocket},
+    vsock::VsockSocket,
 };
-use axfs_ng_vfs::{MetadataUpdate, NodeType};
 use linux_raw_sys::{
     general::{O_CLOEXEC, O_NONBLOCK},
     net::{
@@ -64,6 +61,10 @@ pub fn sys_socket(
         return socket.add_to_fd_table(cloexec).map(|fd| fd as isize);
     }
 
+    if domain == AF_UNIX {
+        validate_unix_protocol(proto)?;
+    }
+
     let unix_credentials = Socket::current_unix_credentials();
     let ip_domain = if domain == AF_INET || domain == AF_INET6 {
         domain
@@ -113,7 +114,6 @@ pub fn sys_socket(
             let cloexec = raw_ty & O_CLOEXEC != 0;
             return add_file_like(socket as _, cloexec).map(|fd| fd as isize);
         }
-        #[cfg(feature = "vsock")]
         (AF_VSOCK, SOCK_STREAM) => VsockSocket::new().into(),
         (AF_INET, SOCK_RAW) => {
             if proto != IPPROTO_ICMP as u32 {
@@ -175,30 +175,7 @@ pub fn sys_bind(
     }
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
-    let unix_path = match &addr {
-        SocketAddrEx::Unix(UnixSocketAddr::Path(path)) => Some(path.clone()),
-        _ => None,
-    };
-    let cred = current.as_thread().cred();
-
     socket.bind(addr)?;
-
-    if let Some(path) = unix_path
-        && let Err(err) = current_fs_context()
-            .lock()
-            .resolve_no_follow(path.as_ref())
-            .and_then(|loc| {
-                if loc.metadata()?.node_type == NodeType::Socket {
-                    loc.update_metadata(MetadataUpdate {
-                        owner: Some((cred.fsuid, cred.fsgid)),
-                        ..Default::default()
-                    })?;
-                }
-                Ok(())
-            })
-    {
-        warn!("failed to update AF_UNIX socket owner for {path}: {err:?}");
-    }
 
     Ok(0)
 }
@@ -224,11 +201,12 @@ pub fn sys_connect(
 pub fn sys_listen(fd: i32, backlog: i32) -> StarryResult<isize> {
     debug!("sys_listen <= fd: {fd}, backlog: {backlog}");
 
-    if backlog < 0 && backlog != -1 {
-        return Err(StarryError::InvalidInput);
-    }
-
-    Socket::from_fd(fd)?.listen(backlog as usize)?;
+    let socket = Socket::from_fd(fd)?;
+    // The listen table owns LISTEN_QUEUE_SIZE and clamps both negative and
+    // oversized values. Use an above-limit sentinel so every negative backlog
+    // takes the same clamp path as a positive oversized request.
+    let backlog = usize::try_from(backlog).unwrap_or(usize::MAX);
+    socket.listen(backlog)?;
 
     Ok(0)
 }
@@ -299,45 +277,79 @@ pub fn sys_socketpair(
     fds: UserPtr<[i32; 2]>,
 ) -> StarryResult<isize> {
     debug!("sys_socketpair <= domain: {domain}, ty: {raw_ty}, proto: {proto}");
-    let ty = raw_ty & 0xFF;
-
-    if domain != AF_UNIX {
-        return Err(StarryError::from(Errno::EAFNOSUPPORT));
+    if raw_ty & !(SOCK_TYPE_MASK | SOCK_FLAGS_MASK) != 0 {
+        return Err(StarryError::InvalidInput);
     }
-
-    let credentials = Socket::current_unix_credentials();
-    let (sock1, sock2) = match ty {
-        SOCK_STREAM => {
-            let (sock1, sock2) = StreamTransport::new_pair(credentials);
-            (UnixSocket::new(sock1), UnixSocket::new(sock2))
-        }
-        SOCK_DGRAM => {
-            let (sock1, sock2) = DgramTransport::new_pair(credentials);
-            (UnixSocket::new(sock1), UnixSocket::new(sock2))
-        }
-        SOCK_SEQPACKET => {
-            let (sock1, sock2) = DgramTransport::new_pair_seqpacket(credentials);
-            (UnixSocket::new(sock1), UnixSocket::new(sock2))
-        }
-        _ => {
-            warn!("Unsupported socketpair type: {ty}");
-            return Err(StarryError::from(Errno::ESOCKTNOSUPPORT));
-        }
-    };
-    let sock1 = Socket::new(sock1.into(), AF_UNIX);
-    let sock2 = Socket::new(sock2.into(), AF_UNIX);
-
-    if raw_ty & O_NONBLOCK != 0 {
-        sock1.set_nonblocking(true)?;
-        sock2.set_nonblocking(true)?;
-    }
+    let ty = raw_ty & SOCK_TYPE_MASK;
     let cloexec = raw_ty & O_CLOEXEC != 0;
+    let [first, second] = crate::file::prepare_file_pair(
+        |numbers| {
+            // Linux publishes each number separately before socket creation.
+            // A fault on the second output preserves the first user write.
+            let output = fds.cast::<i32>();
+            output.write(current, numbers[0])?;
+            UserPtr::from(output.as_ptr().wrapping_add(1)).write(current, numbers[1])
+        },
+        || {
+            if domain != AF_UNIX {
+                return Err(StarryError::from(Errno::EAFNOSUPPORT));
+            }
+            if ty >= SOCK_MAX {
+                return Err(StarryError::InvalidInput);
+            }
+            validate_unix_protocol(proto)?;
 
-    let first = crate::file::prepare_file_like(alloc::sync::Arc::new(sock1), cloexec)?;
-    let second = crate::file::prepare_file_like(alloc::sync::Arc::new(sock2), cloexec)?;
-    // Both fd slots stay reserved until the complete user result is visible.
-    fds.write(current, [first.fd(), second.fd()])?;
+            let credentials = Socket::current_unix_credentials();
+            let (sock1, sock2) = match ty {
+                SOCK_STREAM => {
+                    let (sock1, sock2) = StreamTransport::new_pair(credentials);
+                    (
+                        UnixSocket::new_connected(sock1),
+                        UnixSocket::new_connected(sock2),
+                    )
+                }
+                SOCK_DGRAM => {
+                    let (sock1, sock2) = DgramTransport::new_pair(credentials);
+                    (
+                        UnixSocket::new_connected(sock1),
+                        UnixSocket::new_connected(sock2),
+                    )
+                }
+                SOCK_SEQPACKET => {
+                    let (sock1, sock2) = DgramTransport::new_pair_seqpacket(credentials);
+                    (
+                        UnixSocket::new_connected(sock1),
+                        UnixSocket::new_connected(sock2),
+                    )
+                }
+                _ => {
+                    warn!("Unsupported socketpair type: {ty}");
+                    return Err(StarryError::from(Errno::ESOCKTNOSUPPORT));
+                }
+            };
+            let sock1 = Socket::new(sock1.into(), AF_UNIX);
+            let sock2 = Socket::new(sock2.into(), AF_UNIX);
+
+            if raw_ty & O_NONBLOCK != 0 {
+                sock1.set_nonblocking(true)?;
+                sock2.set_nonblocking(true)?;
+            }
+            Ok([
+                alloc::sync::Arc::try_new(sock1).map_err(|_| StarryError::NoMemory)?,
+                alloc::sync::Arc::try_new(sock2).map_err(|_| StarryError::NoMemory)?,
+            ])
+        },
+        cloexec,
+    )?;
     first.install();
     second.install();
     Ok(0)
+}
+
+fn validate_unix_protocol(protocol: u32) -> StarryResult<()> {
+    // Linux accepts PF_UNIX as a legacy protocol number in addition to zero.
+    if protocol != 0 && protocol != AF_UNIX {
+        return Err(StarryError::from(Errno::EPROTONOSUPPORT));
+    }
+    Ok(())
 }

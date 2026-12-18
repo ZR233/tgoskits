@@ -33,18 +33,49 @@ impl CpuLocal {
 
     pub(crate) fn is_quiescent_for_offline(&self) -> bool {
         let run_queue = self.remote.lock_run_queue(RunQueueGuardSource::Lifecycle);
+        // Inspect the complete task/kernel timer base under one guard.
+        // Re-entering it through the remote check would self-lock when a
+        // kernel timer keeps the active-base snapshot set.
         let deadlines = self
             .remote
-            .read_deadline_base(DeadlineBaseGuardSource::Lifecycle);
+            .read_active_deadline_base(DeadlineBaseGuardSource::Lifecycle);
         (run_queue.current_thread().is_none() || run_queue.current_thread() == run_queue.idle())
             && run_queue.nr_running() == 0
             && run_queue.deadline_members_are_empty()
-            && deadlines.queue.is_empty()
-            && deadlines.expired_count == 0
-            && !deadlines.has_claimed_task_expiration()
-            && !deadlines.softirq_activated
+            && deadlines
+                .as_ref()
+                .is_none_or(|base| !base.has_active_work())
             && self.dispatch.switch_handoff.is_none()
             && self.remote.is_quiescent_for_offline()
+    }
+
+    /// A published timer event or its runnable fixed worker can still drain
+    /// after the scheduler request bit has been consumed by the idle owner.
+    pub(crate) fn ktimer_owner_work_pending_for_offline(&self) -> bool {
+        if !self.remote.ktimer_is_quiescent_for_offline() {
+            return true;
+        }
+        let run_queue = self.remote.lock_run_queue(RunQueueGuardSource::Lifecycle);
+        run_queue.current_thread() == run_queue.idle()
+            && run_queue.nr_running() == 1
+            && self
+                .remote
+                .ktimer_worker()
+                .is_some_and(|worker| run_queue.queued_thread(worker).is_some())
+    }
+
+    /// Returns whether owner-managed state still needs one more idle pass.
+    ///
+    /// A CPU can be otherwise empty while an idle-balance claim, the polling
+    /// boundary, or a switch handoff is still being retired. Those states are
+    /// progress conditions: the owner must keep the CPU in `Inactive` and
+    /// service them before the final offline check. Permanent runnable-task or
+    /// deadline ownership is checked separately by `is_quiescent_for_offline`.
+    pub(crate) fn owner_work_pending_for_offline(&self) -> bool {
+        self.ktimer_owner_work_pending_for_offline()
+            || !self.remote.idle_pull_is_quiescent()
+            || self.remote.is_idle_polling()
+            || self.dispatch.switch_handoff.is_some()
     }
 
     /// Publishes a sticky reschedule request from task or IRQ context.

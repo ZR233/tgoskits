@@ -17,16 +17,16 @@ use kbpf_basic::{
 use crate::{
     StarryError, StarryResult,
     ebpf::transform::{EbpfKernelAuxiliary, PerCpuImpl},
-    file::{FileLike, Kstat},
-    kprobe::KernelRawMutex,
-    pseudofs::DeviceMmap,
+    file::{FileLike, Kstat, StatfsIdentity},
+    mm::SharedMapping,
+    sync::RawSpinLockIrqSaveBackend,
 };
 
 /// File-like handle for a BPF map. Holds the `UnifiedMap` (the kbpf-basic
 /// abstraction over array / hash / lru / queue / perf-array maps) and a
 /// `PollSet` so `poll(2)`-based maps (e.g. ringbuf) can wake waiters.
 pub struct BpfMap {
-    unified_map: Arc<UnifiedMap<KernelRawMutex>>,
+    unified_map: Arc<UnifiedMap<RawSpinLockIrqSaveBackend>>,
     poll_ready: Arc<PollSetWrapper>,
 }
 
@@ -38,7 +38,10 @@ impl core::fmt::Debug for BpfMap {
 
 impl BpfMap {
     /// Wrap a freshly-created `UnifiedMap` in the kernel file-like layer.
-    pub fn new(unified_map: UnifiedMap<KernelRawMutex>, poll_ready: Arc<PollSetWrapper>) -> Self {
+    pub fn new(
+        unified_map: UnifiedMap<RawSpinLockIrqSaveBackend>,
+        poll_ready: Arc<PollSetWrapper>,
+    ) -> Self {
         BpfMap {
             unified_map: Arc::new(unified_map),
             poll_ready,
@@ -46,7 +49,7 @@ impl BpfMap {
     }
 
     /// Lock and access the underlying `UnifiedMap`.
-    pub fn unified_map(&self) -> &UnifiedMap<KernelRawMutex> {
+    pub fn unified_map(&self) -> &UnifiedMap<RawSpinLockIrqSaveBackend> {
         self.unified_map.as_ref()
     }
 }
@@ -86,6 +89,16 @@ impl Pollable for BpfMap {
 }
 
 impl FileLike for BpfMap {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        Err(StarryError::Unsupported)
+    }
+
     fn read(&self, _dst: &mut crate::file::IoDst) -> StarryResult<usize> {
         Err(StarryError::Unsupported)
     }
@@ -102,7 +115,7 @@ impl FileLike for BpfMap {
         "anon_inode:[bpf_map]".into()
     }
 
-    fn device_mmap(&self, offset: u64, length: u64) -> StarryResult<crate::pseudofs::DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
         // for ringbuf maps, userland calls mmap on the map fd to get a pointer to the ringbuf;
         // the kernel must support this. For other map types, mmap is not meaningful and Linux rejects it with EINVAL.
         if !offset.is_multiple_of(PAGE_SIZE_4K as u64)
@@ -121,7 +134,7 @@ impl FileLike for BpfMap {
             .collect::<Vec<_>>();
 
         let retain: Arc<dyn core::any::Any + Send + Sync> = self.unified_map.clone();
-        Ok(DeviceMmap::PhysicalPages(phy_addrs, Some(retain)))
+        Ok(Some(SharedMapping::pages(phy_addrs, Some(retain))))
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "axfs-ng-vfs"
-version = "0.7.1"
+version = "0.8.1"
 edition.workspace = true
 authors = ["Mivik <mivikq@gmail.com>", "朝倉水希 <asakuramizu111@gmail.com>"]
 description = "Virtual filesystem layer for ArceOS"
@@ -11,20 +11,18 @@ license = "Apache-2.0"
 [features]
 default = []
 host-test = ["ax-sync/host-test"]
-lockdep = []
 
 [dependencies]
 ax-sync = { workspace = true, features = ["sleep"] }
-axpoll.workspace = true
-bitflags = "2.10"
-cfg-if = "1"
-hashbrown = "0.16"
-inherit-methods-macro = "0.1"
-log = "0.4"
+bitflags.workspace = true
+hashbrown.workspace = true
+inherit-methods-macro.workspace = true
 smallvec = "1.15"
+slab.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+ax-crate-interface.workspace = true
 ax-sync = { workspace = true, features = ["host-test"] }
 
 [[test]]

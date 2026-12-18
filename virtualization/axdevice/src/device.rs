@@ -37,12 +37,49 @@ pub trait StopAccessPort: Send + Sync {
     fn request_vm_stop(&self, device_id: DeviceId, reason: &str) -> DeviceManagerResult;
 }
 
+/// Runtime backend that wakes a VM so a device's deferred work is polled.
+///
+/// A device worker uses this after publishing its completion level state; the
+/// port only schedules a pollable pass on the owning runtime and never moves
+/// guest memory or device state through itself. The `device_id` identifies the
+/// device whose work became ready.
+pub trait WorkAccessPort: Send + Sync {
+    /// Requests that the owning runtime polls deferred work for `device_id`.
+    fn notify_work(&self, device_id: DeviceId) -> DeviceManagerResult;
+}
+
+/// Run-scoped capability for normalized guest CPU-frequency hints.
+///
+/// Implementations must enqueue or merge the request without calling a host
+/// clock, regulator, or firmware driver from the MMIO access path. The
+/// execution owner supplies the VM/run identity through the port instance.
+pub trait GuestCpuFreqPort: Send + Sync {
+    /// Publishes one vCPU's normalized performance request.
+    fn set_performance(
+        &self,
+        device_id: DeviceId,
+        vcpu_id: DeviceVcpuId,
+        domain: u32,
+        performance: u32,
+    ) -> DeviceManagerResult;
+
+    /// Returns the last host-confirmed normalized performance value.
+    fn current_performance(
+        &self,
+        device_id: DeviceId,
+        vcpu_id: DeviceVcpuId,
+        domain: u32,
+    ) -> DeviceManagerResult<u32>;
+}
+
 /// VM runtime capabilities injected into one sealed [`DeviceRuntime`].
 #[derive(Clone, Default)]
 pub struct RuntimeAccessPorts {
     timer: Option<Arc<dyn TimerAccessPort>>,
     wake: Option<Arc<dyn WakeAccessPort>>,
     stop: Option<Arc<dyn StopAccessPort>>,
+    work: Option<Arc<dyn WorkAccessPort>>,
+    cpufreq: Option<Arc<dyn GuestCpuFreqPort>>,
 }
 
 impl RuntimeAccessPorts {
@@ -52,6 +89,8 @@ impl RuntimeAccessPorts {
             timer: None,
             wake: None,
             stop: None,
+            work: None,
+            cpufreq: None,
         }
     }
 
@@ -71,6 +110,28 @@ impl RuntimeAccessPorts {
     pub fn with_stop(mut self, stop: Arc<dyn StopAccessPort>) -> Self {
         self.stop = Some(stop);
         self
+    }
+
+    /// Adds a deferred-work notification port.
+    pub fn with_work(mut self, work: Arc<dyn WorkAccessPort>) -> Self {
+        self.work = Some(work);
+        self
+    }
+
+    /// Adds a run-scoped guest CPU-frequency hint port.
+    pub fn with_cpufreq(mut self, cpufreq: Arc<dyn GuestCpuFreqPort>) -> Self {
+        self.cpufreq = Some(cpufreq);
+        self
+    }
+
+    /// Returns the deferred-work notification port, if one is attached.
+    pub fn work(&self) -> Option<Arc<dyn WorkAccessPort>> {
+        self.work.clone()
+    }
+
+    /// Returns the run-scoped guest CPU-frequency hint port, if attached.
+    pub fn cpufreq(&self) -> Option<Arc<dyn GuestCpuFreqPort>> {
+        self.cpufreq.clone()
     }
 }
 
@@ -148,7 +209,7 @@ pub struct DeviceRuntime {
     /// Devices that require periodic polling.
     pollable_devices: Vec<Arc<dyn PollableDeviceOps>>,
     /// Devices whose periodic progress requires scoped guest-memory DMA.
-    dma_pollable_devices: Vec<(DeviceId, Arc<dyn DmaPollableDeviceOps>, DmaGrant)>,
+    dma_pollable_devices: Vec<DmaPollableRuntimeDevice>,
     /// Optional lifecycle capabilities in contribution registration order.
     lifecycle_devices: Vec<Arc<dyn DeviceLifecycle>>,
     /// Typed capabilities contributed during VM preparation.
@@ -168,21 +229,137 @@ pub struct DeviceRuntime {
     stop_grants: Vec<(DeviceId, StopGrant)>,
     /// VM runtime access ports used after grant verification.
     access_ports: RuntimeAccessPorts,
+    /// Routed endpoint grants minted by successful PCI endpoint binding.
+    routed_grants: Vec<RoutedDeviceGrant>,
     /// Whether this runtime topology has been frozen after VM preparation.
     sealed: bool,
     pci_roots: BTreeMap<DeviceNodeId, Arc<PciRootBinding>>,
     pci_binding_leases: Vec<crate::pci::PciBindingLease>,
+    /// Direct stage-2 mappings committed by bound endpoints, kept for the
+    /// VM address-space build to reserve the mapped GPA ranges.
+    direct_mappings: Vec<(DeviceNodeId, crate::DirectMapping)>,
+}
+
+struct DmaPollableRuntimeDevice {
+    device_id: DeviceId,
+    pollable: Arc<dyn DmaPollableDeviceOps>,
+    grant: DmaGrant,
+    pci_binding: Option<Arc<PciRootBinding>>,
 }
 
 /// Stack-scoped metadata for one routed device access.
 struct RuntimeDeviceContext<'runtime, 'memory> {
     device_id: DeviceId,
+    routed_context: RoutedContextKind,
     memory: Option<&'memory mut dyn GuestMemoryAccess>,
     dma_grants: &'runtime [(DeviceId, DmaGrant)],
     timer_grants: &'runtime [(DeviceId, TimerGrant)],
     wake_grants: &'runtime [(DeviceId, WakeGrant)],
     stop_grants: &'runtime [(DeviceId, StopGrant)],
+    routed_grants: &'runtime [RoutedDeviceGrant],
     access_ports: &'runtime RuntimeAccessPorts,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RoutedContextKind {
+    Root,
+    Nested,
+}
+
+struct RuntimeRegistrationCheckpoint {
+    devices_len: usize,
+    dma_grants_len: usize,
+    timer_grants_len: usize,
+    wake_grants_len: usize,
+    stop_grants_len: usize,
+    pollable_devices_len: usize,
+    dma_pollable_devices_len: usize,
+    lifecycle_devices_len: usize,
+    routed_grants_len: usize,
+    pci_binding_leases_len: usize,
+    services_len: usize,
+    planned: PlannedRuntimeCheckpoint,
+}
+
+struct RuntimeRegistrationTransaction<'runtime> {
+    runtime: &'runtime mut DeviceRuntime,
+    checkpoint: RuntimeRegistrationCheckpoint,
+    root_node: DeviceNodeId,
+    root_inserted: bool,
+    committed: bool,
+}
+
+impl<'runtime> RuntimeRegistrationTransaction<'runtime> {
+    fn new(runtime: &'runtime mut DeviceRuntime, root_node: DeviceNodeId) -> Self {
+        let checkpoint = RuntimeRegistrationCheckpoint {
+            devices_len: runtime.devices.len(),
+            dma_grants_len: runtime.dma_grants.len(),
+            timer_grants_len: runtime.timer_grants.len(),
+            wake_grants_len: runtime.wake_grants.len(),
+            stop_grants_len: runtime.stop_grants.len(),
+            pollable_devices_len: runtime.pollable_devices.len(),
+            dma_pollable_devices_len: runtime.dma_pollable_devices.len(),
+            lifecycle_devices_len: runtime.lifecycle_devices.len(),
+            routed_grants_len: runtime.routed_grants.len(),
+            pci_binding_leases_len: runtime.pci_binding_leases.len(),
+            services_len: runtime.services.len(),
+            planned: runtime.planned.checkpoint(),
+        };
+        Self {
+            runtime,
+            checkpoint,
+            root_node,
+            root_inserted: false,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RuntimeRegistrationTransaction<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.runtime
+            .pci_binding_leases
+            .truncate(self.checkpoint.pci_binding_leases_len);
+        self.runtime
+            .routed_grants
+            .truncate(self.checkpoint.routed_grants_len);
+        if self.root_inserted {
+            self.runtime.pci_roots.remove(&self.root_node);
+        }
+        self.runtime.truncate_devices(self.checkpoint.devices_len);
+        self.runtime
+            .dma_grants
+            .truncate(self.checkpoint.dma_grants_len);
+        self.runtime
+            .timer_grants
+            .truncate(self.checkpoint.timer_grants_len);
+        self.runtime
+            .wake_grants
+            .truncate(self.checkpoint.wake_grants_len);
+        self.runtime
+            .stop_grants
+            .truncate(self.checkpoint.stop_grants_len);
+        self.runtime
+            .pollable_devices
+            .truncate(self.checkpoint.pollable_devices_len);
+        self.runtime
+            .dma_pollable_devices
+            .truncate(self.checkpoint.dma_pollable_devices_len);
+        self.runtime
+            .lifecycle_devices
+            .truncate(self.checkpoint.lifecycle_devices_len);
+        self.runtime.services.truncate(self.checkpoint.services_len);
+        self.runtime
+            .planned
+            .rollback(self.checkpoint.planned.clone());
+    }
 }
 
 impl RuntimeDeviceContext<'_, '_> {
@@ -191,11 +368,94 @@ impl RuntimeDeviceContext<'_, '_> {
             *device_id == self.device_id && matches_token(registered)
         })
     }
+
+    fn has_routed_grant(&self, grant: &RoutedDeviceGrant) -> bool {
+        self.routed_grants.iter().any(|registered| {
+            registered.binding_generation() == grant.binding_generation()
+                && registered.device_id() == grant.device_id()
+                && registered.same_token(grant)
+                && grant.admission_is_open()
+        })
+    }
 }
 
 impl DeviceContext for RuntimeDeviceContext<'_, '_> {
     fn device_id(&self) -> DeviceId {
         self.device_id
+    }
+
+    fn set_cpu_freq_hint(
+        &mut self,
+        vcpu_id: DeviceVcpuId,
+        domain: u32,
+        performance: u32,
+    ) -> DeviceResult {
+        let port = self
+            .access_ports
+            .cpufreq()
+            .ok_or_else(|| DeviceError::Unsupported {
+                operation: "set guest CPU frequency hint",
+                detail: "no CPU frequency port is attached to this VM runtime".into(),
+            })?;
+        port.set_performance(self.device_id, vcpu_id, domain, performance)
+            .map_err(DeviceError::from)
+    }
+
+    fn current_cpu_freq_performance(
+        &mut self,
+        vcpu_id: DeviceVcpuId,
+        domain: u32,
+    ) -> DeviceResult<u32> {
+        let port = self
+            .access_ports
+            .cpufreq()
+            .ok_or_else(|| DeviceError::Unsupported {
+                operation: "read guest CPU frequency performance",
+                detail: "no CPU frequency port is attached to this VM runtime".into(),
+            })?;
+        port.current_performance(self.device_id, vcpu_id, domain)
+            .map_err(DeviceError::from)
+    }
+
+    fn with_routed_device(
+        &mut self,
+        grant: &RoutedDeviceGrant,
+        callback: &mut dyn FnMut(&mut dyn DeviceContext) -> DeviceResult,
+    ) -> DeviceResult {
+        if self.routed_context == RoutedContextKind::Nested {
+            return Err(DeviceError::Unsupported {
+                operation: "enter routed device context",
+                detail: "routed device contexts are single-hop capabilities".into(),
+            });
+        }
+        if !self.has_routed_grant(grant) {
+            return Err(DeviceError::Unsupported {
+                operation: "enter routed device context",
+                detail: "device has no matching routed-device grant".into(),
+            });
+        }
+        let transfers_memory = grant.dma_enabled();
+        let memory = if transfers_memory {
+            self.memory.take()
+        } else {
+            None
+        };
+        let mut nested = RuntimeDeviceContext {
+            device_id: grant.device_id(),
+            routed_context: RoutedContextKind::Nested,
+            memory,
+            dma_grants: self.dma_grants,
+            timer_grants: self.timer_grants,
+            wake_grants: self.wake_grants,
+            stop_grants: self.stop_grants,
+            routed_grants: self.routed_grants,
+            access_ports: self.access_ports,
+        };
+        let result = callback(&mut nested);
+        if transfers_memory {
+            self.memory = nested.memory;
+        }
+        result
     }
 
     fn read_guest_memory(
@@ -317,14 +577,31 @@ impl DeviceRuntime {
             wake_grants: Vec::new(),
             stop_grants: Vec::new(),
             access_ports: RuntimeAccessPorts::new(),
+            routed_grants: Vec::new(),
             sealed: false,
             pci_roots: BTreeMap::new(),
             pci_binding_leases: Vec::new(),
+            direct_mappings: Vec::new(),
         }
+    }
+
+    /// Direct stage-2 mappings committed by bound PCI endpoints, in
+    /// registration order.
+    pub fn direct_mappings(&self) -> &[(DeviceNodeId, crate::DirectMapping)] {
+        &self.direct_mappings
     }
 
     pub(crate) fn attach_access_ports(&mut self, access_ports: RuntimeAccessPorts) {
         self.access_ports = access_ports;
+    }
+
+    /// Returns the runtime's deferred-work notification port, if attached.
+    ///
+    /// The builder copies this into each graph-node build context so a device
+    /// model can bind its worker to the owning run without the static
+    /// instantiation context carrying any run identity.
+    pub(crate) fn work_port(&self) -> Option<Arc<dyn WorkAccessPort>> {
+        self.access_ports.work()
     }
 
     pub(crate) const fn interrupt_registry(&self) -> &crate::interrupt::InterruptRegistry {
@@ -423,7 +700,7 @@ impl DeviceRuntime {
             if self
                 .dma_pollable_devices
                 .iter()
-                .map(|(_, existing, _)| existing)
+                .map(|registered| &registered.pollable)
                 .chain(
                     bundle.dma_pollable[..index]
                         .iter()
@@ -490,8 +767,11 @@ impl DeviceRuntime {
                 bundle
                     .dma_pollable
                     .into_iter()
-                    .map(|(index, pollable, grant)| {
-                        (DeviceId::new((saved_len + index) as u32), pollable, grant)
+                    .map(|(index, pollable, grant)| DmaPollableRuntimeDevice {
+                        device_id: DeviceId::new((saved_len + index) as u32),
+                        pollable,
+                        grant,
+                        pci_binding: None,
                     }),
             );
         self.lifecycle_devices.extend(bundle.lifecycle);
@@ -506,7 +786,7 @@ impl DeviceRuntime {
     /// owner and topology match the resolved node; endpoint bundles must bind
     /// their resolved function through a dependency-hosted root. The binding
     /// lease is retained by the runtime and its `Drop` unwinds the provisional
-    /// route (invalidate generation -> withdraw root route -> release the
+    /// route (withdraw root route -> invalidate admission -> release the
     /// endpoint reference), so any failure leaves no residue.
     pub(crate) fn register_graph_bundle(
         &mut self,
@@ -562,6 +842,15 @@ impl DeviceRuntime {
                         ),
                     });
                 }
+                if !function.function.resources().is_empty() {
+                    return Err(DeviceManagerError::InvalidConfig {
+                        operation: "register PCI endpoint bundle",
+                        detail: alloc::format!(
+                            "endpoint {} must not publish ordinary device resources",
+                            node.id()
+                        ),
+                    });
+                }
                 let binding = self.pci_roots.get(&endpoint.host).ok_or_else(|| {
                     DeviceManagerError::ResourceNotFound {
                         operation: "register PCI endpoint bundle",
@@ -569,7 +858,15 @@ impl DeviceRuntime {
                     }
                 })?;
                 let device = DeviceId::new((self.devices.len() + function.device_index) as u32);
-                Some(binding.bind(&endpoint.function_node, device, function.function.clone())?)
+                // Keep all endpoint metadata local until ordinary device,
+                // DMA, service, and planned-resource registration succeeds.
+                // The root route is deliberately published last below.
+                Some((
+                    binding.clone(),
+                    endpoint.function_node.clone(),
+                    device,
+                    function.function.clone(),
+                ))
             }
             (Some(_), None) => {
                 return Err(DeviceManagerError::InvalidConfig {
@@ -592,13 +889,36 @@ impl DeviceRuntime {
             (None, None) => None,
         };
 
-        self.register_bundle_inner(bundle)?;
+        let mut transaction = RuntimeRegistrationTransaction::new(self, node.id().clone());
+        transaction.runtime.register_bundle_inner(bundle)?;
         if let Some(root) = root {
-            self.pci_roots.insert(node.id().clone(), root);
+            transaction
+                .runtime
+                .pci_roots
+                .insert(node.id().clone(), root);
+            transaction.root_inserted = true;
         }
-        if let Some(endpoint) = endpoint {
-            self.pci_binding_leases.push(endpoint);
+        if let Some((binding, function_id, device, function)) = endpoint {
+            let endpoint = binding.bind_registered(
+                &function_id,
+                device,
+                function.clone(),
+                &mut transaction.runtime.routed_grants,
+            )?;
+            for mapping in function.direct_mappings() {
+                transaction
+                    .runtime
+                    .direct_mappings
+                    .push((node.id().clone(), mapping));
+            }
+            for registered in &mut transaction.runtime.dma_pollable_devices {
+                if registered.device_id == device {
+                    registered.pci_binding = Some(binding.clone());
+                }
+            }
+            transaction.runtime.pci_binding_leases.push(endpoint);
         }
+        transaction.commit();
         Ok(())
     }
 
@@ -911,6 +1231,15 @@ impl DeviceRuntime {
         self.devices.len()
     }
 
+    /// Returns the guest-memory grant registered for a device in host tests.
+    #[cfg(feature = "host-test")]
+    pub fn dma_grant_for_test(&self, device_id: DeviceId) -> Option<DmaGrant> {
+        self.dma_grants
+            .iter()
+            .find(|(registered_id, _)| *registered_id == device_id)
+            .map(|(_, grant)| grant.clone())
+    }
+
     // ─── Iterator helpers ───────────────────────────────────────────
     //
     // NOTE: With the unified Device trait, [`devices()`] is the canonical
@@ -922,6 +1251,11 @@ impl DeviceRuntime {
         self.pollable_devices.iter()
     }
 
+    /// Reports whether periodic polling needs a scoped guest-memory access.
+    pub fn has_dma_pollable_devices(&self) -> bool {
+        !self.dma_pollable_devices.is_empty()
+    }
+
     /// Polls asynchronous DMA devices with a guest-memory port scoped to each
     /// individual callback.
     pub fn poll_dma_devices(
@@ -930,17 +1264,28 @@ impl DeviceRuntime {
         memory: &mut dyn GuestMemoryAccess,
         mut observe: impl FnMut(DeviceManagerResult),
     ) {
-        for (device_id, pollable, grant) in &self.dma_pollable_devices {
-            let mut context = RuntimeDeviceContext {
-                device_id: *device_id,
-                memory: Some(&mut *memory),
-                dma_grants: &self.dma_grants,
-                timer_grants: &self.timer_grants,
-                wake_grants: &self.wake_grants,
-                stop_grants: &self.stop_grants,
-                access_ports: &self.access_ports,
+        for registered in &self.dma_pollable_devices {
+            let mut poll = || {
+                let mut context = RuntimeDeviceContext {
+                    device_id: registered.device_id,
+                    routed_context: RoutedContextKind::Root,
+                    memory: Some(&mut *memory),
+                    dma_grants: &self.dma_grants,
+                    timer_grants: &self.timer_grants,
+                    wake_grants: &self.wake_grants,
+                    stop_grants: &self.stop_grants,
+                    routed_grants: &self.routed_grants,
+                    access_ports: &self.access_ports,
+                };
+                registered
+                    .pollable
+                    .poll_dma(now_ns, &mut context, &registered.grant)
             };
-            observe(pollable.poll_dma(now_ns, &mut context, grant));
+            let result = match &registered.pci_binding {
+                Some(binding) => binding.with_endpoint_irq_permit(registered.device_id, &mut poll),
+                None => poll(),
+            };
+            observe(result);
         }
     }
 
@@ -966,6 +1311,11 @@ impl DeviceRuntime {
     }
 
     /// Resets lifecycle-capable devices in registration order.
+    ///
+    /// A reset is expected to succeed for every device that was sealed into
+    /// this runtime; a failure is reported to the caller rather than masked.
+    /// Reset is best-effort terminated on the first error because a partially
+    /// reset topology cannot be reopened safely.
     pub fn reset_lifecycle_devices(&self) -> DeviceManagerResult {
         for lifecycle in &self.lifecycle_devices {
             lifecycle.reset()?;
@@ -974,19 +1324,102 @@ impl DeviceRuntime {
     }
 
     /// Suspends lifecycle-capable devices in reverse registration order.
+    ///
+    /// Devices are suspended from the leaf-most contribution backwards so a
+    /// dependent device observes its dependencies still running. If a device
+    /// cannot quiesce, every device already suspended in this pass is resumed
+    /// in the opposite order before the error is returned.
     pub fn suspend_lifecycle_devices(&self) -> DeviceManagerResult {
+        let mut suspended: Vec<&Arc<dyn DeviceLifecycle>> = Vec::new();
         for lifecycle in self.lifecycle_devices.iter().rev() {
-            lifecycle.suspend()?;
+            match lifecycle.suspend() {
+                Ok(()) => suspended.push(lifecycle),
+                Err(suspend_error) => {
+                    let mut rollback_error = None;
+                    for resumed in suspended.iter().rev() {
+                        if let Err(rollback) = resumed.resume() {
+                            warn!("lifecycle suspend rollback could not resume device: {rollback}");
+                            if rollback_error.is_none() {
+                                rollback_error = Some(rollback);
+                            }
+                        }
+                    }
+                    // A failed compensation leaves devices in an unknown,
+                    // possibly still-suspended state; report it explicitly
+                    // instead of pretending the lifecycle is running.
+                    return Err(match rollback_error {
+                        Some(rollback_error) => DeviceManagerError::InvalidState {
+                            operation: "roll back device suspend",
+                            detail: alloc::format!(
+                                "device suspend failed with {suspend_error}; compensating resume \
+                                 failed with {rollback_error}, so the device lifecycle is not \
+                                 running"
+                            ),
+                        },
+                        None => suspend_error,
+                    });
+                }
+            }
         }
         Ok(())
     }
 
     /// Resumes lifecycle-capable devices in registration order.
+    ///
+    /// Devices are resumed from the root-most contribution forwards so a
+    /// dependent device always resumes after the dependency it needs. If a
+    /// device cannot resume, every device already resumed in this pass is
+    /// suspended again in the opposite order before the error is returned.
     pub fn resume_lifecycle_devices(&self) -> DeviceManagerResult {
+        let mut resumed: Vec<&Arc<dyn DeviceLifecycle>> = Vec::new();
         for lifecycle in &self.lifecycle_devices {
-            lifecycle.resume()?;
+            match lifecycle.resume() {
+                Ok(()) => resumed.push(lifecycle),
+                Err(resume_error) => {
+                    let mut rollback_error = None;
+                    for suspended in resumed.iter().rev() {
+                        if let Err(rollback) = suspended.suspend() {
+                            warn!("lifecycle resume rollback could not suspend device: {rollback}");
+                            if rollback_error.is_none() {
+                                rollback_error = Some(rollback);
+                            }
+                        }
+                    }
+                    // A failed compensation may leave devices resumed while the
+                    // runtime is not running; report it explicitly.
+                    return Err(match rollback_error {
+                        Some(rollback_error) => DeviceManagerError::InvalidState {
+                            operation: "roll back device resume",
+                            detail: alloc::format!(
+                                "device resume failed with {resume_error}; compensating suspend \
+                                 failed with {rollback_error}, so the device lifecycle state is \
+                                 not the entry state"
+                            ),
+                        },
+                        None => resume_error,
+                    });
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Stops lifecycle-capable devices in reverse registration order.
+    ///
+    /// Stop is terminal: it closes the runtime's device set and joins every
+    /// device worker. Every device is still asked to stop even when one device
+    /// reports a failure, so the first error is returned only after the whole
+    /// set has been given a chance to release its workers.
+    pub fn stop_lifecycle_devices(&self) -> DeviceManagerResult {
+        let mut first_error = None;
+        for lifecycle in self.lifecycle_devices.iter().rev() {
+            if let Err(error) = lifecycle.stop()
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     // ─── Hot-path dispatch ──────────────────────────────────────────
@@ -1060,13 +1493,27 @@ impl DeviceRuntime {
     ) -> RuntimeDeviceContext<'runtime, 'memory> {
         RuntimeDeviceContext {
             device_id: DeviceId::new(index as u32),
+            routed_context: RoutedContextKind::Root,
             memory,
             dma_grants: &self.dma_grants,
             timer_grants: &self.timer_grants,
             wake_grants: &self.wake_grants,
             stop_grants: &self.stop_grants,
+            routed_grants: &self.routed_grants,
             access_ports: &self.access_ports,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_routed_grant_for_test<T>(
+        &mut self,
+        index: usize,
+        grant: RoutedDeviceGrant,
+        callback: impl FnOnce(&mut dyn DeviceContext) -> T,
+    ) -> T {
+        self.routed_grants.push(grant);
+        let mut context = self.context_for(index, None);
+        callback(&mut context)
     }
 }
 
@@ -1118,8 +1565,9 @@ mod tests {
 
     use axdevice_base::{
         AccessWidth, BusKind, Device, DeviceAccess, DeviceContext, DeviceError, DeviceId,
-        DeviceRegistry, DeviceVcpuId, DmaGrant, GuestMemoryAccess, InvalidResourceReason,
-        RegistryError, Resource, StopGrant, TimerGrant, WakeGrant,
+        DeviceRegistry, DeviceResult, DeviceVcpuId, DmaGrant, GuestMemoryAccess,
+        InvalidResourceReason, NoopDeviceContext, RegistryError, Resource, RoutedAdmissionEpoch,
+        RoutedBindingGeneration, RoutedDeviceGrant, StopGrant, TimerGrant, WakeGrant,
     };
     use axvm_types::GuestPhysAddr;
 
@@ -1127,14 +1575,397 @@ mod tests {
         DeviceRuntime, RuntimeAccessPorts, StopAccessPort, TimerAccessPort, WakeAccessPort,
     };
     use crate::{
-        DeviceBundle, DeviceLifecycle, DeviceManagerError, DeviceManagerResult, DeviceRegistration,
-        DmaPollableDeviceOps, ServiceCardinality, ServiceKey,
+        ConfigOffset, DeviceBundle, DeviceLifecycle, DeviceManagerError, DeviceManagerResult,
+        DeviceNodeId, DeviceRegistration, DmaPollableDeviceOps, PciBarIndex, PciClass,
+        PciEndpointContext, PciEndpointIdentity, PciFunction, PciMemoryBar, PciRootBinding,
+        PciRootState, PciTopologyBuilder, ServiceCardinality, ServiceKey,
     };
 
     struct D {
         resources: alloc::vec::Vec<Resource>,
         n: &'static str,
     }
+
+    struct TestMemory {
+        reads: usize,
+        writes: usize,
+    }
+
+    impl GuestMemoryAccess for TestMemory {
+        fn read(&mut self, _addr: GuestPhysAddr, data: &mut [u8]) -> DeviceResult {
+            self.reads += 1;
+            data.fill(0x5a);
+            Ok(())
+        }
+
+        fn write(&mut self, _addr: GuestPhysAddr, _data: &[u8]) -> DeviceResult {
+            self.writes += 1;
+            Ok(())
+        }
+    }
+
+    struct RoutedDmaEndpoint {
+        grant: DmaGrant,
+        expected_device: DeviceId,
+        writes: AtomicUsize,
+    }
+
+    impl Device for RoutedDmaEndpoint {
+        fn name(&self) -> &str {
+            "routed-dma-endpoint"
+        }
+
+        fn resources(&self) -> &[Resource] {
+            &[]
+        }
+
+        fn read(
+            &self,
+            _access: &DeviceAccess,
+            _context: &mut dyn DeviceContext,
+        ) -> DeviceResult<u64> {
+            Ok(0)
+        }
+
+        fn write(
+            &self,
+            _access: &DeviceAccess,
+            _value: u64,
+            _context: &mut dyn DeviceContext,
+        ) -> DeviceResult {
+            Ok(())
+        }
+    }
+
+    impl PciFunction for RoutedDmaEndpoint {
+        fn reset(&self, _command: crate::PciCommandState) -> DeviceResult {
+            Ok(())
+        }
+
+        fn read_bar(
+            &self,
+            _access: crate::PciBarAccess,
+            _context: &mut dyn PciEndpointContext,
+        ) -> DeviceResult<u64> {
+            Ok(0)
+        }
+
+        fn write_bar(
+            &self,
+            _access: crate::PciBarAccess,
+            _value: u64,
+            context: &mut dyn PciEndpointContext,
+        ) -> DeviceResult {
+            assert_eq!(context.device_id(), self.expected_device);
+            let mut input = [0u8; 1];
+            context.read_guest_memory(
+                &self.grant,
+                GuestPhysAddr::from_usize(0x1000),
+                &mut input,
+            )?;
+            context.write_guest_memory(&self.grant, GuestPhysAddr::from_usize(0x2000), &input)?;
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn routed_context_rechecks_target_grants_and_preserves_memory_lifetime() {
+        let mut runtime = DeviceRuntime::empty();
+        let target = DeviceId::new(7);
+        let dma = DmaGrant::new();
+        let routed = RoutedDeviceGrant::new(
+            target,
+            RoutedBindingGeneration::new(1),
+            RoutedAdmissionEpoch::new(1),
+            true,
+        );
+        runtime.routed_grants.push(routed.clone());
+        runtime.dma_grants.push((target, dma.clone()));
+        let mut memory = TestMemory {
+            reads: 0,
+            writes: 0,
+        };
+        let mut context = runtime.context_for(0, Some(&mut memory));
+        let mut bytes = [0; 2];
+        let mut callback = |nested: &mut dyn DeviceContext| {
+            let mut nested_callback = |_next: &mut dyn DeviceContext| Ok(());
+            assert!(matches!(
+                nested.with_routed_device(&routed, &mut nested_callback),
+                Err(DeviceError::Unsupported { .. })
+            ));
+            nested.read_guest_memory(&dma, GuestPhysAddr::from_usize(0x1000), &mut bytes)
+        };
+        context.with_routed_device(&routed, &mut callback).unwrap();
+        assert_eq!(bytes, [0x5a; 2]);
+        assert_eq!(memory.reads, 1);
+    }
+
+    #[test]
+    fn routed_context_keeps_an_admitted_grant_alive_until_scope_drop() {
+        let mut runtime = DeviceRuntime::empty();
+        let target = DeviceId::new(7);
+        let ordinary = RoutedDeviceGrant::new(
+            target,
+            RoutedBindingGeneration::new(1),
+            RoutedAdmissionEpoch::new(1),
+            true,
+        );
+        runtime.routed_grants.push(ordinary.clone());
+        let (admitted, scope) = ordinary
+            .clone()
+            .admit()
+            .expect("open ordinary grant can be admitted");
+        let retained = admitted.clone();
+        ordinary.close_admission();
+        assert!(ordinary.clone().admit().is_none());
+        let dma_disabled = admitted.with_dma_enabled(false);
+        let next_epoch = admitted.with_admission_epoch(RoutedAdmissionEpoch::new(2));
+        assert!(!dma_disabled.dma_enabled());
+        assert!(dma_disabled.admission_is_open());
+        assert!(!next_epoch.admission_is_open());
+
+        let mut context = runtime.context_for(0, None);
+        let mut callback = |_nested: &mut dyn DeviceContext| Ok(());
+        context
+            .with_routed_device(&admitted, &mut callback)
+            .expect("an already admitted callback survives global close");
+        assert!(matches!(
+            context.with_routed_device(&ordinary, &mut callback),
+            Err(DeviceError::Unsupported { .. })
+        ));
+
+        drop(scope);
+        assert!(matches!(
+            context.with_routed_device(&retained, &mut callback),
+            Err(DeviceError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn routed_context_denies_dma_when_the_root_bme_snapshot_is_clear() {
+        let mut runtime = DeviceRuntime::empty();
+        let target = DeviceId::new(7);
+        let dma = DmaGrant::new();
+        let routed = RoutedDeviceGrant::new(
+            target,
+            RoutedBindingGeneration::new(1),
+            RoutedAdmissionEpoch::new(1),
+            false,
+        );
+        runtime.routed_grants.push(routed.clone());
+        runtime.dma_grants.push((DeviceId::new(0), dma.clone()));
+        runtime.dma_grants.push((target, dma.clone()));
+        let mut memory = TestMemory {
+            reads: 0,
+            writes: 0,
+        };
+        let bytes = {
+            let mut context = runtime.context_for(0, Some(&mut memory));
+            let mut bytes = [0; 2];
+            let mut callback = |nested: &mut dyn DeviceContext| {
+                nested.read_guest_memory(&dma, GuestPhysAddr::from_usize(0x1000), &mut bytes)
+            };
+            assert!(matches!(
+                context.with_routed_device(&routed, &mut callback),
+                Err(DeviceError::Unsupported { .. })
+            ));
+            // Denying DMA for the nested route must not consume the outer
+            // context's ordinary guest-memory port.
+            context
+                .read_guest_memory(&dma, GuestPhysAddr::from_usize(0x1000), &mut bytes)
+                .unwrap();
+            bytes
+        };
+        assert_eq!(bytes, [0x5a; 2]);
+        assert_eq!(memory.reads, 1);
+    }
+
+    #[test]
+    fn noop_context_explicitly_denies_routed_entry() {
+        let mut context = NoopDeviceContext::new(DeviceId::new(0));
+        let grant = RoutedDeviceGrant::new(
+            DeviceId::new(1),
+            RoutedBindingGeneration::new(1),
+            RoutedAdmissionEpoch::new(1),
+            true,
+        );
+        let mut callback = |_nested: &mut dyn DeviceContext| Ok(());
+        assert!(matches!(
+            context.with_routed_device(&grant, &mut callback),
+            Err(DeviceError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn bar_dispatch_enters_endpoint_context_with_bidirectional_dma() {
+        let function_id = DeviceNodeId::new("routed-dma-function").unwrap();
+        let function_spec = crate::PciFunctionSpec::new(
+            function_id.clone(),
+            PciEndpointIdentity::new(0x1af4, 0x1042, PciClass::new(0xff, 0, 0)),
+        )
+        .with_bar(PciMemoryBar::new(PciBarIndex::new(0).unwrap(), 0x100).unwrap())
+        .unwrap();
+        let mut topology_builder = PciTopologyBuilder::new();
+        topology_builder.add_function(function_spec).unwrap();
+        let topology = Arc::new(topology_builder.resolve(0x4000..0x8000).unwrap());
+        let function = topology.function(&function_id).unwrap();
+        let bar = function.bar(PciBarIndex::new(0).unwrap()).unwrap();
+        let bdf = function.bdf();
+        let bar_address = bar.address();
+        let root = Arc::new(PciRootState::new(Arc::clone(&topology)));
+        let binding = Arc::new(PciRootBinding::new(
+            DeviceNodeId::new("routed-dma-host").unwrap(),
+            root.clone(),
+        ));
+        let target = DeviceId::new(7);
+        let dma = DmaGrant::new();
+        let endpoint = Arc::new(RoutedDmaEndpoint {
+            grant: dma.clone(),
+            expected_device: target,
+            writes: AtomicUsize::new(0),
+        });
+        let mut runtime = DeviceRuntime::empty();
+        runtime.dma_grants.push((target, dma));
+        let _binding_lease = binding
+            .bind_registered(
+                &function_id,
+                target,
+                endpoint.clone(),
+                &mut runtime.routed_grants,
+            )
+            .unwrap();
+
+        root.write_config(
+            bdf,
+            ConfigOffset::new(4).unwrap(),
+            AccessWidth::Word,
+            0x0002,
+        )
+        .unwrap();
+        let mut memory = TestMemory {
+            reads: 0,
+            writes: 0,
+        };
+        {
+            let mut context = runtime.context_for(0, Some(&mut memory));
+            assert!(matches!(
+                binding.write_bar_with_context(bar_address, AccessWidth::Byte, 0x10, &mut context,),
+                Err(DeviceError::Unsupported { .. })
+            ));
+        }
+        assert_eq!(memory.reads, 0);
+        assert_eq!(memory.writes, 0);
+
+        root.write_config(
+            bdf,
+            ConfigOffset::new(4).unwrap(),
+            AccessWidth::Word,
+            0x0006,
+        )
+        .unwrap();
+        {
+            let mut context = runtime.context_for(0, Some(&mut memory));
+            binding
+                .write_bar_with_context(bar_address, AccessWidth::Byte, 0x10, &mut context)
+                .unwrap();
+        }
+        assert_eq!(memory.reads, 1);
+        assert_eq!(memory.writes, 1);
+        assert_eq!(endpoint.writes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn reset_reopens_runtime_dispatch_with_a_fresh_epoch() {
+        let function_id = DeviceNodeId::new("reset-routed-dma-function").unwrap();
+        let function_spec = crate::PciFunctionSpec::new(
+            function_id.clone(),
+            PciEndpointIdentity::new(0x1af4, 0x1042, PciClass::new(0xff, 0, 0)),
+        )
+        .with_bar(PciMemoryBar::new(PciBarIndex::new(0).unwrap(), 0x100).unwrap())
+        .unwrap();
+        let mut topology_builder = PciTopologyBuilder::new();
+        topology_builder.add_function(function_spec).unwrap();
+        let topology = Arc::new(topology_builder.resolve(0x4000..0x8000).unwrap());
+        let function = topology.function(&function_id).unwrap();
+        let bar_address = function
+            .bar(PciBarIndex::new(0).unwrap())
+            .unwrap()
+            .address();
+        let bdf = function.bdf();
+        let root = Arc::new(PciRootState::new(Arc::clone(&topology)));
+        let binding = Arc::new(PciRootBinding::new(
+            DeviceNodeId::new("reset-routed-dma-host").unwrap(),
+            root.clone(),
+        ));
+        let target = DeviceId::new(7);
+        let dma = DmaGrant::new();
+        let endpoint = Arc::new(RoutedDmaEndpoint {
+            grant: dma.clone(),
+            expected_device: target,
+            writes: AtomicUsize::new(0),
+        });
+        let mut runtime = DeviceRuntime::empty();
+        runtime.dma_grants.push((target, dma));
+        let _binding_lease = binding
+            .bind_registered(
+                &function_id,
+                target,
+                endpoint.clone(),
+                &mut runtime.routed_grants,
+            )
+            .unwrap();
+        let old_grant = runtime.routed_grants[0].clone();
+
+        root.write_config(
+            bdf,
+            ConfigOffset::new(4).unwrap(),
+            AccessWidth::Word,
+            0x0006,
+        )
+        .unwrap();
+        let mut memory = TestMemory {
+            reads: 0,
+            writes: 0,
+        };
+        {
+            let mut context = runtime.context_for(0, Some(&mut memory));
+            binding
+                .write_bar_with_context(bar_address, AccessWidth::Byte, 0x10, &mut context)
+                .unwrap();
+        }
+        assert_eq!(endpoint.writes.load(Ordering::Relaxed), 1);
+
+        binding.reset_lifecycle().unwrap();
+        assert!(!old_grant.admission_is_open());
+
+        let mut stale_context = runtime.context_for(0, Some(&mut memory));
+        let mut stale_callback = |_nested: &mut dyn DeviceContext| Ok(());
+        assert!(matches!(
+            stale_context.with_routed_device(&old_grant, &mut stale_callback),
+            Err(DeviceError::Unsupported { .. })
+        ));
+
+        // Reset restores the root command register too, so the fresh route
+        // must be exercised through the normal config and BAR dispatch path.
+        root.write_config(
+            bdf,
+            ConfigOffset::new(4).unwrap(),
+            AccessWidth::Word,
+            0x0006,
+        )
+        .unwrap();
+        {
+            let mut context = runtime.context_for(0, Some(&mut memory));
+            binding
+                .write_bar_with_context(bar_address, AccessWidth::Byte, 0x20, &mut context)
+                .unwrap();
+        }
+        assert_eq!(endpoint.writes.load(Ordering::Relaxed), 2);
+        assert_eq!(memory.reads, 2);
+        assert_eq!(memory.writes, 2);
+    }
+
     impl D {
         fn new_mmio(a: u64, s: u64, n: &'static str) -> Self {
             Self {
@@ -1256,6 +2087,10 @@ mod tests {
         }
 
         fn end_of_interrupt(&self, _vector: u8) -> Option<x86_vlapic::IoApicEoi> {
+            None
+        }
+
+        fn end_of_interrupt_for_gsi(&self, _gsi: usize) -> Option<x86_vlapic::IoApicEoi> {
             None
         }
     }
@@ -1437,6 +2272,48 @@ mod tests {
         reset_calls: AtomicUsize,
         suspend_calls: AtomicUsize,
         resume_calls: AtomicUsize,
+        stop_calls: AtomicUsize,
+    }
+
+    struct FailingSuspendLifecycle {
+        suspend_calls: AtomicUsize,
+        resume_calls: AtomicUsize,
+        fail: bool,
+        resume_fails: bool,
+    }
+
+    impl DeviceLifecycle for FailingSuspendLifecycle {
+        fn reset(&self) -> DeviceManagerResult {
+            Ok(())
+        }
+
+        fn suspend(&self) -> DeviceManagerResult {
+            self.suspend_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail {
+                Err(DeviceManagerError::InvalidState {
+                    operation: "suspend test lifecycle",
+                    detail: "injected suspend failure".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn resume(&self) -> DeviceManagerResult {
+            self.resume_calls.fetch_add(1, Ordering::Relaxed);
+            if self.resume_fails {
+                Err(DeviceManagerError::InvalidState {
+                    operation: "resume test lifecycle",
+                    detail: "injected resume failure".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn stop(&self) -> DeviceManagerResult {
+            Ok(())
+        }
     }
 
     impl DeviceLifecycle for CountingLifecycle {
@@ -1452,6 +2329,11 @@ mod tests {
 
         fn resume(&self) -> DeviceManagerResult {
             self.resume_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn stop(&self) -> DeviceManagerResult {
+            self.stop_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }
@@ -2082,6 +2964,7 @@ mod tests {
             reset_calls: AtomicUsize::new(0),
             suspend_calls: AtomicUsize::new(0),
             resume_calls: AtomicUsize::new(0),
+            stop_calls: AtomicUsize::new(0),
         });
         let bundle = DeviceBundle::new().with_lifecycle(lifecycle.clone());
         let mut devices = DeviceRuntime::empty();
@@ -2090,9 +2973,81 @@ mod tests {
         devices.reset_lifecycle_devices().unwrap();
         devices.suspend_lifecycle_devices().unwrap();
         devices.resume_lifecycle_devices().unwrap();
+        devices.stop_lifecycle_devices().unwrap();
 
         assert_eq!(lifecycle.reset_calls.load(Ordering::Relaxed), 1);
         assert_eq!(lifecycle.suspend_calls.load(Ordering::Relaxed), 1);
         assert_eq!(lifecycle.resume_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(lifecycle.stop_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn suspend_failure_rolls_back_devices_already_suspended() {
+        let healthy = Arc::new(FailingSuspendLifecycle {
+            suspend_calls: AtomicUsize::new(0),
+            resume_calls: AtomicUsize::new(0),
+            fail: false,
+            resume_fails: false,
+        });
+        let broken = Arc::new(FailingSuspendLifecycle {
+            suspend_calls: AtomicUsize::new(0),
+            resume_calls: AtomicUsize::new(0),
+            fail: true,
+            resume_fails: false,
+        });
+        let mut devices = DeviceRuntime::empty();
+        devices
+            .register_bundle(
+                DeviceBundle::new()
+                    .with_lifecycle(broken.clone())
+                    .with_lifecycle(healthy.clone()),
+            )
+            .unwrap();
+
+        // Suspend runs in reverse registration order, so the healthy device is
+        // suspended before the broken one fails and must be resumed again.
+        assert!(devices.suspend_lifecycle_devices().is_err());
+        assert_eq!(healthy.suspend_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(healthy.resume_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(broken.suspend_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(broken.resume_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn suspend_rollback_failure_is_reported_not_masked() {
+        let healthy = Arc::new(FailingSuspendLifecycle {
+            suspend_calls: AtomicUsize::new(0),
+            resume_calls: AtomicUsize::new(0),
+            fail: false,
+            resume_fails: true,
+        });
+        let broken = Arc::new(FailingSuspendLifecycle {
+            suspend_calls: AtomicUsize::new(0),
+            resume_calls: AtomicUsize::new(0),
+            fail: true,
+            resume_fails: false,
+        });
+        let mut devices = DeviceRuntime::empty();
+        devices
+            .register_bundle(
+                DeviceBundle::new()
+                    .with_lifecycle(broken.clone())
+                    .with_lifecycle(healthy.clone()),
+            )
+            .unwrap();
+
+        // The healthy device is suspended first, then the broken device fails
+        // and the compensating resume also fails. The error must describe the
+        // failed compensation instead of pretending the lifecycle is running.
+        let error = devices.suspend_lifecycle_devices().unwrap_err();
+        assert!(matches!(
+            error,
+            DeviceManagerError::InvalidState { operation, .. }
+                if operation == "roll back device suspend"
+        ));
+        assert_eq!(healthy.suspend_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(healthy.resume_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(broken.suspend_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(broken.resume_calls.load(Ordering::Relaxed), 0);
     }
 }

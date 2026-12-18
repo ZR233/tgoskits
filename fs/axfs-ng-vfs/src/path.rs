@@ -1,36 +1,61 @@
+//! UTF-8 path slices, owned paths, and component iteration.
+
 use alloc::{borrow::ToOwned, string::String, sync::Arc};
 use core::{borrow::Borrow, fmt, ops::Deref};
 
 use crate::{VfsError, VfsResult};
 
+/// Name of the current directory component.
 pub const DOT: &str = ".";
+/// Name of the parent directory component.
 pub const DOTDOT: &str = "..";
 
+/// Maximum length in bytes of a single path component.
 pub const MAX_NAME_LEN: usize = 255;
 
-pub(crate) fn verify_entry_name(name: &str) -> VfsResult<()> {
-    let is_reserved = name == DOT || name == DOTDOT;
-    if name.is_empty() || is_reserved || name.contains('/') || name.contains('\0') {
-        return Err(VfsError::InvalidInput);
+/// A single, ordinary directory entry name.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ValidatedName<'a>(&'a str);
+
+impl<'a> ValidatedName<'a> {
+    /// Validates a name before it reaches a directory backend.
+    pub fn parse(name: &'a str) -> VfsResult<Self> {
+        let is_reserved = name == DOT || name == DOTDOT;
+        if name.is_empty() || is_reserved || name.contains('/') || name.contains('\0') {
+            return Err(VfsError::InvalidInput);
+        }
+        if name.len() > MAX_NAME_LEN {
+            return Err(VfsError::NameTooLong);
+        }
+        Ok(Self(name))
     }
-    if name.len() > MAX_NAME_LEN {
-        return Err(VfsError::NameTooLong);
+
+    /// Returns the validated name in its original spelling.
+    pub const fn as_str(self) -> &'a str {
+        self.0
     }
-    Ok(())
 }
 
 /// A single component of a [`Path`].
 ///
-/// This corresponds to [`std::path::Component`].
+/// This corresponds to [`std::path::Component`](https://doc.rust-lang.org/std/path/enum.Component.html).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub enum Component<'a> {
+    /// The root directory marker, `/`.
     RootDir,
+    /// The current directory component, `.`.
     CurDir,
+    /// The parent directory component, `..`.
     ParentDir,
-    Normal(&'a str),
+    /// A non-special path component.
+    Normal(
+        /// The component's original text.
+        &'a str,
+    ),
 }
 
 impl<'a> Component<'a> {
+    /// Returns the textual spelling of this component.
     pub fn as_str(&self) -> &'a str {
         match self {
             Component::RootDir => "/",
@@ -143,7 +168,7 @@ impl<'a> DoubleEndedIterator for Components<'a> {
 
 /// A slice of path (akin to [`str`]).
 ///
-/// Different from [`std::path::Path`], this type is always
+/// Different from [`std::path::Path`](https://doc.rust-lang.org/std/path/struct.Path.html), this type is always
 /// UTF-8 encoded.
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Path {
@@ -151,14 +176,17 @@ pub struct Path {
 }
 
 impl Path {
+    /// Wraps a UTF-8 string slice as a borrowed path without allocating.
     pub fn new<S: AsRef<str> + ?Sized>(s: &S) -> &Path {
         unsafe { &*(s.as_ref() as *const str as *const Path) }
     }
 
+    /// Returns the path as a borrowed UTF-8 string.
     pub fn as_str(&self) -> &str {
         &self.inner
     }
 
+    /// Returns the UTF-8 bytes of the path.
     pub fn as_bytes(&self) -> &[u8] {
         self.inner.as_bytes()
     }
@@ -171,6 +199,18 @@ impl Path {
     /// otherwise-lost signal.
     pub fn has_trailing_slash(&self) -> bool {
         self.inner.len() > 1 && self.inner.ends_with('/')
+    }
+
+    /// Directory work left after iterating this path's components.
+    pub fn directory_requirement(&self) -> PathDirectoryRequirement {
+        let text = self.as_str().trim_end_matches('/');
+        if text == "." || text.ends_with("/.") {
+            PathDirectoryRequirement::Search
+        } else if self.has_trailing_slash() {
+            PathDirectoryRequirement::Directory
+        } else {
+            PathDirectoryRequirement::None
+        }
     }
 
     /// Produces an iterator over the [`Components`] of the path.
@@ -237,6 +277,18 @@ impl Path {
     }
 }
 
+/// What an ending that was normalized by component iteration still requires.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathDirectoryRequirement {
+    /// No extra work at the end of the component sequence.
+    #[default]
+    None,
+    /// A trailing slash requires a directory.
+    Directory,
+    /// A final dot also requires searching that directory.
+    Search,
+}
+
 impl fmt::Display for Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.inner.fmt(f)
@@ -295,7 +347,7 @@ impl_as_ref!(str, String);
 
 /// An owned, mutable [`Path`] (akin to [`String`]).
 ///
-/// Different from [`std::path::PathBuf`], this type is always
+/// Different from [`std::path::PathBuf`](https://doc.rust-lang.org/std/path/struct.PathBuf.html), this type is always
 /// UTF-8 encoded.
 #[derive(Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PathBuf {
@@ -303,12 +355,17 @@ pub struct PathBuf {
 }
 
 impl PathBuf {
+    /// Creates an empty owned path.
     pub const fn new() -> Self {
         Self {
             inner: String::new(),
         }
     }
 
+    /// Removes the final component and returns whether a parent path existed.
+    ///
+    /// Returns `false` when no parent path remains, such as for an empty path
+    /// or a root path.
     pub fn pop(&mut self) -> bool {
         match self.parent().map(|p| p.as_str().len()) {
             Some(len) => {
@@ -319,6 +376,11 @@ impl PathBuf {
         }
     }
 
+    /// Appends `path` to this buffer.
+    ///
+    /// An empty path is ignored, an absolute path replaces the current value,
+    /// and a `/` separator is inserted when needed. Components are not
+    /// normalized.
     pub fn push(&mut self, path: impl AsRef<Path>) {
         self._push(path.as_ref());
     }
@@ -420,21 +482,24 @@ mod test {
     }
 
     #[test]
-    fn verify_entry_name_rejects_invalid_components() {
+    fn validated_name_rejects_invalid_components() {
         for name in ["", DOT, DOTDOT, "a/b", "a\0b"] {
-            assert_eq!(verify_entry_name(name), Err(VfsError::InvalidInput));
+            assert_eq!(ValidatedName::parse(name), Err(VfsError::InvalidInput));
         }
     }
 
     #[test]
-    fn verify_entry_name_rejects_overlong_component() {
+    fn validated_name_rejects_overlong_component() {
         let name = "a".repeat(MAX_NAME_LEN + 1);
 
-        assert_eq!(verify_entry_name(&name), Err(VfsError::NameTooLong));
+        assert_eq!(ValidatedName::parse(&name), Err(VfsError::NameTooLong));
     }
 
     #[test]
-    fn verify_entry_name_accepts_regular_component() {
-        assert_eq!(verify_entry_name("file"), Ok(()));
+    fn validated_name_accepts_regular_component() {
+        assert_eq!(
+            ValidatedName::parse("file").map(ValidatedName::as_str),
+            Ok("file")
+        );
     }
 }

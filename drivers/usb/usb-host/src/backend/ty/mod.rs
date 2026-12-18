@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::{any::Any, fmt::Debug};
 
 #[cfg(kmod)]
-use ax_sync::SpinLock;
+use ax_sync::RawSpinLock;
 use futures::future::BoxFuture;
 use usb_if::descriptor::{ConfigurationDescriptor, DeviceDescriptor};
 
@@ -17,11 +17,22 @@ pub mod ep;
 #[cfg(any(kmod, umod))]
 pub mod transfer;
 
+/// Event reported after the controller interrupt handler drains a work batch.
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// No pending controller event was available.
     Nothing,
-    PortChange { port: u8 },
-    TransferActivity { count: usize },
+    /// A root-hub port changed state.
+    PortChange {
+        /// Changed port identifier, or `0` when the backend reports an aggregate change.
+        port: u8,
+    },
+    /// Endpoint transfers completed or reported completion status.
+    TransferActivity {
+        /// Number of coalesced completion notifications represented by this event.
+        count: usize,
+    },
+    /// The controller stopped or reported no actionable port or transfer event.
     Stopped,
 }
 
@@ -39,7 +50,7 @@ pub(crate) struct ControllerIrqState {
 #[cfg(kmod)]
 struct ControllerIrqStateInner {
     enabled: AtomicBool,
-    control: SpinLock<()>,
+    control: RawSpinLock<()>,
 }
 
 #[cfg(kmod)]
@@ -48,7 +59,7 @@ impl ControllerIrqState {
         Self {
             inner: Arc::new(ControllerIrqStateInner {
                 enabled: AtomicBool::new(enabled),
-                control: SpinLock::new(()),
+                control: RawSpinLock::new(()),
             }),
         }
     }

@@ -20,7 +20,7 @@ args = [
     "-device",
     "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
     "-drive",
-    "id=disk0,if=none,format=raw,file=${workspace}/tmp/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
     "-device",
     "virtio-net-pci,netdev=net0",
     "-netdev",
@@ -29,9 +29,6 @@ args = [
 ]
 uefi = true
 to_bin = true
-shell_prefix = "root@starry:"
-shell_init_cmd = "/usr/bin/test_doom.sh"
-success_regex = ["DOOMGENERIC_TEST_PASSED"]
 fail_regex = [
     "(?i)\\bpanic(?:ked)?\\b",
     "(?i)page fault",
@@ -39,3 +36,13 @@ fail_regex = [
     "DOOMGENERIC_TEST_FAILED",
 ]
 timeout = 180
+
+# The framework sizes the image for the overlay tree itself; keep room for
+# guest-side logs and temporary files after injection.
+[rootfs_preparation]
+min_free_mib = 256
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/test_doom.sh"
+success_regex = ["DOOMGENERIC_TEST_PASSED"]

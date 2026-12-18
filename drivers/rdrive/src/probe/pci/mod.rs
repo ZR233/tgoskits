@@ -1,12 +1,18 @@
-use alloc::{collections::btree_set::BTreeSet, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, btree_set::BTreeSet},
+    format,
+    sync::Arc,
+    vec::Vec,
+};
 use core::ops::{Deref, DerefMut};
 
 use ::pcie::*;
 pub use ::pcie::{Endpoint, PciCapability, PciIntxRoute, PcieGeneric};
 use ax_lazyinit::OnceLock;
-use ax_sync::SpinLock as Mutex;
+use ax_sync::RawSpinLock;
 use mmio_api::{MapError, MmioOp};
-pub use rdif_pcie::{DriverGeneric, PciAddress, PciMem32, PciMem64, PcieController};
+use rdif_iommu::{Iommu, IommuDomain, StreamId};
+pub use rdif_pcie::{DriverGeneric, PciAddress, PciIommuMap, PciMem32, PciMem64, PcieController};
 
 use crate::{
     Descriptor, Device, PlatformDevice, ProbeError, get_list,
@@ -14,10 +20,38 @@ use crate::{
     register::{DriverRegister, ProbeKind},
 };
 
-static PCIE: OnceLock<Mutex<Vec<PcieEnumterator>>> = OnceLock::new();
+#[cfg(test)]
+mod tests;
 
+static PCIE: OnceLock<RawSpinLock<Vec<PcieEnumterator>>> = OnceLock::new();
+static BOUND_IOMMU_DOMAINS: OnceLock<RawSpinLock<BTreeMap<PciAddress, Arc<dyn IommuDomain>>>> =
+    OnceLock::new();
+
+fn bound_domains() -> &'static RawSpinLock<BTreeMap<PciAddress, Arc<dyn IommuDomain>>> {
+    BOUND_IOMMU_DOMAINS.call_once(|| RawSpinLock::new(BTreeMap::new()))
+}
+
+/// Return the domain bound before this endpoint's PCI probe callback ran.
+/// This uses a lock separate from PCI enumeration, so DMA setup in the callback
+/// can safely clone the domain while enumeration still owns its lock.
+pub fn bound_iommu_domain(address: PciAddress) -> Option<Arc<dyn IommuDomain>> {
+    bound_domains().lock().get(&address).cloned()
+}
+
+/// Callback invoked for each enumerated PCI endpoint.
+///
+/// The callback receives a [`ProbePci`] context that exposes endpoint metadata
+/// and allows the driver to take ownership of the endpoint.
 pub type FnOnProbe = fn(ProbePci<'_>) -> Result<(), OnProbeError>;
 
+/// Creates a generic PCIe controller over an MMIO configuration window.
+///
+/// `mmio_base` and `mmio_size` identify the configuration space window, and
+/// `mmio_op` supplies the architecture-specific MMIO access operations.
+///
+/// # Errors
+///
+/// Returns [`MapError`] if the configuration window cannot be mapped.
 pub fn new_driver_generic(
     mmio_base: usize,
     mmio_size: usize,
@@ -28,7 +62,7 @@ pub fn new_driver_generic(
     )?))
 }
 
-fn pcie() -> &'static Mutex<Vec<PcieEnumterator>> {
+fn pcie() -> &'static RawSpinLock<Vec<PcieEnumterator>> {
     PCIE.call_once(|| {
         let ctrl_ls = get_list::<PcieController>();
         let mut vec = Vec::new();
@@ -38,7 +72,7 @@ fn pcie() -> &'static Mutex<Vec<PcieEnumterator>> {
                 probed: BTreeSet::new(),
             });
         }
-        Mutex::new(vec)
+        RawSpinLock::new(vec)
     })
 }
 pub(crate) fn probe_with(
@@ -52,6 +86,10 @@ pub(crate) fn probe_with(
     Ok(())
 }
 
+/// Optionally owned PCI endpoint passed to a probe callback.
+///
+/// The wrapper allows a probe to keep borrowing the endpoint while matching,
+/// or transfer ownership to the driver with [`EndpointRc::take`].
 pub struct EndpointRc(Option<Endpoint>);
 
 impl EndpointRc {
@@ -59,18 +97,40 @@ impl EndpointRc {
         Self(Some(ep))
     }
 
+    /// Takes ownership of the endpoint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the endpoint was already taken.
     pub fn take(&mut self) -> Endpoint {
         self.0.take().unwrap()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// IOMMU route discovered for a PCI endpoint.
+pub struct PciIommuRoute {
+    /// Device ID of the registered IOMMU provider.
+    pub provider: crate::DeviceId,
+    /// IOMMU stream ID associated with the endpoint's requester ID.
+    pub stream_id: StreamId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Firmware and routing metadata for one enumerated PCI endpoint.
 pub struct PciInfo {
+    /// Segment, bus, device, and function address of the endpoint.
     pub address: PciAddress,
+    /// PCI interrupt pin encoded by the endpoint (INTA through INTD).
     pub interrupt_pin: u8,
+    /// Legacy interrupt line value programmed by firmware.
     pub interrupt_line: u8,
+    /// Firmware-provided INTx route to the root controller, when available.
     pub intx_route: Option<PciIntxRoute>,
+    /// Whether the PCI controller advertises coherent DMA.
     pub dma_coherent: bool,
+    /// IOMMU provider and stream ID assigned to this endpoint, when routed.
+    pub iommu: Option<PciIommuRoute>,
 }
 
 impl PciInfo {
@@ -78,6 +138,7 @@ impl PciInfo {
         endpoint: &EndpointRc,
         intx_route: Option<PciIntxRoute>,
         dma_coherent: bool,
+        iommu: Option<PciIommuRoute>,
     ) -> Self {
         Self {
             address: endpoint.address(),
@@ -85,10 +146,12 @@ impl PciInfo {
             interrupt_line: endpoint.interrupt_line(),
             intx_route,
             dma_coherent,
+            iommu,
         }
     }
 }
 
+/// Context for probing one enumerated PCI endpoint.
 pub struct ProbePci<'a> {
     info: PciInfo,
     endpoint: &'a mut EndpointRc,
@@ -108,26 +171,37 @@ impl<'a> ProbePci<'a> {
         }
     }
 
+    /// Returns a copy of the endpoint's discovery metadata.
     pub const fn info(&self) -> PciInfo {
         self.info
     }
 
+    /// Borrows the endpoint for inspection without taking ownership.
     pub fn endpoint(&self) -> &Endpoint {
         self.endpoint
     }
 
+    /// Mutably borrows the endpoint wrapper for configuration changes.
     pub fn endpoint_mut(&mut self) -> &mut EndpointRc {
         self.endpoint
     }
 
+    /// Transfers ownership of the endpoint to the driver.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the endpoint was already taken.
     pub fn take_endpoint(&mut self) -> Endpoint {
         self.endpoint.take()
     }
 
+    /// Consumes the probe context and returns the platform device.
     pub fn into_platform_device(self) -> PlatformDevice {
         self.platform
     }
 
+    /// Consumes the probe context and returns its discovery info, endpoint
+    /// wrapper, and platform device.
     pub fn into_parts(self) -> (PciInfo, &'a mut EndpointRc, PlatformDevice) {
         (self.info, self.endpoint, self.platform)
     }
@@ -160,10 +234,18 @@ impl PcieEnumterator {
     ) -> Result<(), ProbeError> {
         let mut g = self.ctrl.lock().unwrap();
         let dma_coherent = g.dma_coherent();
+        let iommu_map = g.iommu_map().cloned();
 
-        for ep in enumerate_by_controller_with_info(&mut g, None) {
+        let claimed = self.probed.clone();
+        for ep in enumerate_by_controller_skipping(&mut g, None, |addr| claimed.contains(&addr)) {
             debug!("PCIe endpiont: {}", ep.endpoint);
-            match self.probe_one(ep, registers, stop_if_fail, dma_coherent) {
+            match self.probe_one(
+                ep,
+                registers,
+                stop_if_fail,
+                dma_coherent,
+                iommu_map.as_ref(),
+            ) {
                 Ok(_) => {} // Successfully probed, move to the next
                 Err(e) => {
                     if stop_if_fail {
@@ -184,6 +266,7 @@ impl PcieEnumterator {
         registers: &[DriverRegister],
         stop_if_fail: bool,
         dma_coherent: bool,
+        iommu_map: Option<&PciIommuMap>,
     ) -> Result<(), ProbeError> {
         let intx_route = endpoint.intx_route;
         let endpoint = endpoint.endpoint;
@@ -193,6 +276,69 @@ impl PcieEnumterator {
         }
 
         let mut endpoint = EndpointRc::new(endpoint);
+        if iommu_map.is_some() {
+            // No endpoint may keep firmware-enabled bus mastering while its
+            // requester ID is still being resolved or its stream is attached.
+            endpoint.update_command(|mut command| {
+                command.remove(CommandRegister::BUS_MASTER_ENABLE);
+                command
+            });
+        }
+        let iommu = match iommu_map {
+            Some(map) => {
+                let rid = (u16::from(address.bus()) << 8)
+                    | (u16::from(address.device()) << 3)
+                    | u16::from(address.function());
+                let target = map.route(rid).map_err(|error| {
+                    ProbeError::from(OnProbeError::other(format!(
+                        "ambiguous IOMMU route for PCI endpoint {address}: {error:?}"
+                    )))
+                })?;
+                if let Some(target) = target {
+                    let provider = crate::fdt_phandle_to_device_id(target.iommu_phandle.into())
+                        .ok_or_else(|| {
+                            ProbeError::from(OnProbeError::other(format!(
+                                "IOMMU phandle {:#x} for PCI endpoint {address} has no provider",
+                                target.iommu_phandle
+                            )))
+                        })?;
+                    Some(PciIommuRoute {
+                        provider,
+                        stream_id: StreamId(target.stream_id),
+                    })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        if let Some(route) = iommu
+            && bound_iommu_domain(address).is_none()
+        {
+            let provider = crate::get::<Iommu>(route.provider).map_err(|error| {
+                ProbeError::from(OnProbeError::other(format!(
+                    "IOMMU provider {:?} for PCI endpoint {address} is unavailable: {error:?}",
+                    route.provider
+                )))
+            })?;
+            let domain = provider
+                .lock()
+                .map_err(|error| {
+                    ProbeError::from(OnProbeError::other(format!(
+                        "failed to lock IOMMU provider {:?} for PCI endpoint {address}: {error:?}",
+                        route.provider
+                    )))
+                })?
+                .bind(route.stream_id)
+                .map_err(|error| {
+                    ProbeError::from(OnProbeError::other(format!(
+                        "failed to bind PCI endpoint {address} to IOMMU stream {:?}: {error}",
+                        route.stream_id
+                    )))
+                })?;
+            bound_domains().lock().insert(address, domain);
+        }
 
         for register in registers {
             let Some(pci_probe) = register.probe_kinds.iter().find_map(|probe| {
@@ -208,12 +354,18 @@ impl PcieEnumterator {
             desc.name = register.name;
             desc.irq_parent = self.ctrl.descriptor().irq_parent;
 
-            let info = PciInfo::from_endpoint(&endpoint, intx_route, dma_coherent);
+            let info = PciInfo::from_endpoint(&endpoint, intx_route, dma_coherent, iommu);
             let plat_dev = PlatformDevice::new(desc);
             match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev)) {
                 Ok(_) => {
                     self.probed.insert(address);
                     return Ok(());
+                }
+                Err(e) if endpoint.0.is_none() => {
+                    // The driver took ownership before failing. It may have
+                    // quarantined resources, so no later probe may reuse it.
+                    self.probed.insert(address);
+                    return Err(ProbeError::from(e));
                 }
                 Err(e) => match e {
                     OnProbeError::NotMatch => continue,

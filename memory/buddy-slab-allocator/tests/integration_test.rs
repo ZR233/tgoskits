@@ -606,6 +606,7 @@ fn slab_reuses_freed_objects_same_size_class() {
 
 #[test]
 fn global_init_with_unaligned_region_preserves_large_alloc_alignment() {
+    let _ctx;
     const ALIGN_2M: usize = 2 * 1024 * 1024;
 
     let mut region = irregular_region(12 * ALIGN_2M, 0x1234, PAGE_SIZE / 3, ALIGN_2M);
@@ -613,7 +614,7 @@ fn global_init_with_unaligned_region_preserves_large_alloc_alignment() {
     let region_len = region.len();
     let region_slice = unsafe { region.subslice(0x1234, region_len - 0x1234 - PAGE_SIZE / 3) };
 
-    let _ctx = init_global_slice(&allocator, region_slice, 1);
+    _ctx = init_global_slice(&allocator, region_slice, 1);
 
     let layout = Layout::from_size_align(ALIGN_2M, ALIGN_2M).unwrap();
     let ptr = allocator.alloc(layout).unwrap();
@@ -623,11 +624,12 @@ fn global_init_with_unaligned_region_preserves_large_alloc_alignment() {
 
 #[test]
 fn global_add_region_with_unaligned_slice_preserves_large_alloc_alignment() {
+    let _ctx;
     const ALIGN_2M: usize = 2 * 1024 * 1024;
 
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
     let mut first = HostRegion::new(12 * ALIGN_2M, ALIGN_2M);
-    let _ctx = init_global_allocator(&allocator, &mut first, 1);
+    _ctx = init_global_allocator(&allocator, &mut first, 1);
 
     let mut second = irregular_region(12 * ALIGN_2M, 0x1234, PAGE_SIZE / 3, ALIGN_2M);
     let second_len = second.len();
@@ -642,9 +644,10 @@ fn global_add_region_with_unaligned_slice_preserves_large_alloc_alignment() {
 
 #[test]
 fn global_add_region_unaligned_does_not_break_small_alloc() {
+    let _ctx;
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
     let mut first = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE);
-    let _ctx = init_global_allocator(&allocator, &mut first, 1);
+    _ctx = init_global_allocator(&allocator, &mut first, 1);
 
     let mut second = irregular_region(
         buddy_region_size(TEST_HEAP_SIZE),
@@ -683,8 +686,9 @@ fn init_global(
 
 #[test]
 fn global_reinit_same_instance_rejected() {
-    let allocator = GlobalAllocator::<PAGE_SIZE>::new();
+    // Held until the allocators drop: their Drop clears the singleton flag.
     let _ctx = global_test_context::<PAGE_SIZE>(1);
+    let allocator = GlobalAllocator::<PAGE_SIZE>::new();
     let mut first = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let mut second = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
 
@@ -695,9 +699,9 @@ fn global_reinit_same_instance_rejected() {
 
 #[test]
 fn global_second_live_instance_rejected() {
+    let _ctx = global_test_context::<PAGE_SIZE>(1);
     let first_allocator = GlobalAllocator::<PAGE_SIZE>::new();
     let second_allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = global_test_context::<PAGE_SIZE>(1);
     let mut first = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let mut second = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
 
@@ -708,9 +712,9 @@ fn global_second_live_instance_rejected() {
 
 #[test]
 fn global_failed_init_rolls_back_singleton() {
+    let _ctx = global_test_context::<PAGE_SIZE>(1);
     let bad_allocator = GlobalAllocator::<PAGE_SIZE>::new();
     let good_allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = global_test_context::<PAGE_SIZE>(1);
     let mut bad = HostRegion::new(PAGE_SIZE - 1, PAGE_SIZE);
     let mut good = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
 
@@ -721,10 +725,11 @@ fn global_failed_init_rolls_back_singleton() {
 
 #[test]
 fn global_page_alloc() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let region_addr = region.addr();
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 1);
+    _ctx = init_global(&allocator, &mut region, 1);
 
     let section = primary_section(&allocator);
     let managed_start = section.start;
@@ -739,9 +744,10 @@ fn global_page_alloc() {
 
 #[test]
 fn global_cross_cpu_free() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 2);
+    _ctx = init_global(&allocator, &mut region, 2);
 
     // Allocate on CPU 0
     set_current_cpu(0);
@@ -765,9 +771,10 @@ fn global_cross_cpu_free() {
 
 #[test]
 fn global_cross_cpu_free_drains_remote_queue() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 2);
+    _ctx = init_global(&allocator, &mut region, 2);
 
     set_current_cpu(0);
     let layout = Layout::from_size_align(64, 8).unwrap();
@@ -816,9 +823,10 @@ fn global_cross_cpu_free_drains_remote_queue() {
 
 #[test]
 fn global_cross_cpu_free_multiple_rounds_same_slab() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 2);
+    _ctx = init_global(&allocator, &mut region, 2);
 
     let layout = Layout::from_size_align(64, 8).unwrap();
 
@@ -874,9 +882,10 @@ fn global_cross_cpu_free_multiple_rounds_same_slab() {
 
 #[test]
 fn global_full_slab_remote_then_local_free_reuses_without_list_cycle() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 2);
+    _ctx = init_global(&allocator, &mut region, 2);
 
     let layout = Layout::from_size_align(64, 8).unwrap();
 
@@ -941,11 +950,12 @@ fn global_full_slab_remote_then_local_free_reuses_without_list_cycle() {
 
 #[test]
 fn global_small_object_churn_then_large_alloc() {
+    let _ctx;
     const REGION_SIZE: usize = 8 * 1024 * 1024;
 
     let mut region = HostRegion::new(REGION_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 1);
+    _ctx = init_global(&allocator, &mut region, 1);
 
     let small_layout = Layout::from_size_align(2048, 8).unwrap();
     let warmup = allocator.alloc(small_layout).unwrap();
@@ -969,9 +979,10 @@ fn global_small_object_churn_then_large_alloc() {
 
 #[test]
 fn global_cross_cpu_free_all_objects_recovers_backend_pages() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 2);
+    _ctx = init_global(&allocator, &mut region, 2);
 
     let layout = Layout::from_size_align(64, 8).unwrap();
     set_current_cpu(0);
@@ -1013,11 +1024,12 @@ fn global_cross_cpu_free_all_objects_recovers_backend_pages() {
 
 #[test]
 fn global_lowmem_fragmentation_recovery() {
+    let _ctx;
     const REGION_SIZE: usize = 8 * 1024 * 1024;
 
     let mut region = HostRegion::new(REGION_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global_allocator(&allocator, &mut region, 1);
+    _ctx = init_global_allocator(&allocator, &mut region, 1);
 
     let mut addrs = Vec::new();
     while let Ok(addr) = allocator.alloc_pages_lowmem(1, PAGE_SIZE) {
@@ -1040,9 +1052,10 @@ fn global_lowmem_fragmentation_recovery() {
 
 #[test]
 fn global_lowmem_pages() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global_allocator(&allocator, &mut region, 1);
+    _ctx = init_global_allocator(&allocator, &mut region, 1);
 
     let addr = allocator.alloc_pages_lowmem(1, PAGE_SIZE).unwrap();
     assert!(addr >= primary_section(&allocator).start);
@@ -1051,12 +1064,13 @@ fn global_lowmem_pages() {
 
 #[test]
 fn global_unaligned_region_start() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE + PAGE_SIZE, PAGE_SIZE * 4);
     let region_start = region.addr() + 1;
     let region_size = TEST_HEAP_SIZE;
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
     let unaligned_region = unsafe { region.subslice(1, region_size) };
-    let _ctx = init_global_slice(&allocator, unaligned_region, 1);
+    _ctx = init_global_slice(&allocator, unaligned_region, 1);
 
     let section = primary_section(&allocator);
     let managed_start = section.start;
@@ -1073,10 +1087,10 @@ fn global_unaligned_region_start() {
 
 #[test]
 fn global_rejects_region_without_one_managed_page() {
+    let _ctx = global_test_context::<PAGE_SIZE>(1);
     let region_size = PAGE_SIZE - 1;
     let mut region = HostRegion::new(region_size, PAGE_SIZE);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = global_test_context::<PAGE_SIZE>(1);
 
     let err = unsafe { allocator.init(region.as_mut_slice()) }.unwrap_err();
     assert_eq!(err, AllocError::InvalidParam);
@@ -1084,10 +1098,11 @@ fn global_rejects_region_without_one_managed_page() {
 
 #[test]
 fn global_add_region_after_init_expands_capacity() {
+    let _ctx;
     let mut first = HostRegion::new(4 * 1024 * 1024, PAGE_SIZE * 4);
     let mut second = HostRegion::new(8 * 1024 * 1024, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut first, 1);
+    _ctx = init_global(&allocator, &mut first, 1);
 
     let before = count_free_pages(&allocator);
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
@@ -1098,11 +1113,83 @@ fn global_add_region_after_init_expands_capacity() {
 }
 
 #[test]
+fn global_add_compact_region_expands_page_and_aligned_capacity() {
+    let _ctx;
+    const ALIGN_2M: usize = 2 * 1024 * 1024;
+    let mut first = HostRegion::new(4 * 1024 * 1024, PAGE_SIZE * 4);
+    let mut second = HostRegion::new(ALIGN_2M + PAGE_SIZE, ALIGN_2M);
+    let mut tiny = HostRegion::new(PAGE_SIZE, PAGE_SIZE);
+    let mut large = HostRegion::new(8 * 1024 * 1024 + PAGE_SIZE, ALIGN_2M);
+    let allocator = GlobalAllocator::<PAGE_SIZE>::new();
+    _ctx = init_global(&allocator, &mut first, 1);
+
+    let before = allocator.managed_bytes();
+    let unaligned = unsafe { second.subslice(PAGE_SIZE, ALIGN_2M / 2) };
+    let managed = unsafe { allocator.add_compact_region(unaligned).unwrap() };
+    assert!(managed > 0 && managed < ALIGN_2M / 2);
+    assert_eq!(allocator.managed_bytes(), before + managed);
+    assert_eq!(allocator.managed_section_count(), 2);
+
+    let reclaimed = allocator.managed_section(1).unwrap();
+    let mut pages = Vec::new();
+    let mut reused = false;
+    while let Ok(address) = allocator.alloc_pages(1, PAGE_SIZE) {
+        pages.push(address);
+        if reclaimed.start <= address && address < reclaimed.start + reclaimed.size {
+            // SAFETY: the ordinary page allocator exclusively owns this page.
+            let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, PAGE_SIZE) };
+            page.fill(0xa5);
+            assert!(page.iter().all(|byte| *byte == 0xa5));
+            reused = true;
+            break;
+        }
+    }
+    assert!(reused, "compact memory must serve ordinary pages");
+    for address in pages {
+        allocator.dealloc_pages(address, 1);
+    }
+    // Duplicate insertion cannot publish overlapping allocator ownership.
+    let duplicate = unsafe { second.subslice(PAGE_SIZE, ALIGN_2M / 2) };
+    assert!(unsafe { allocator.add_compact_region(duplicate) }.is_err());
+
+    let skipped = unsafe { allocator.add_compact_region(tiny.as_mut_slice()).unwrap() };
+    assert_eq!(skipped, 0);
+    assert_eq!(allocator.managed_section_count(), 2);
+
+    // Exhaust aligned allocations from the original regions before hot-add.
+    let mut held = Vec::new();
+    while let Ok(address) = allocator.alloc_pages(ALIGN_2M / PAGE_SIZE, ALIGN_2M) {
+        held.push(address);
+    }
+    // SAFETY: this disjoint host allocation outlives the allocator, including
+    // the page-offset slice and its in-region metadata.
+    let added = unsafe { large.subslice(PAGE_SIZE, 8 * 1024 * 1024) };
+    let added_start = added.as_ptr() as usize;
+    let added_end = added_start + added.len();
+    // SAFETY: the region is writable, disjoint, and retained until teardown.
+    unsafe { allocator.add_compact_region(added).unwrap() };
+    let address = allocator
+        .alloc_pages(ALIGN_2M / PAGE_SIZE, ALIGN_2M)
+        .expect("hot-added RAM must support aligned contiguous allocations");
+    assert!(address.is_multiple_of(ALIGN_2M));
+    assert!(added_start <= address && address + ALIGN_2M <= added_end);
+    // SAFETY: these pages are exclusively owned by this live allocation.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, ALIGN_2M) };
+    bytes.fill(0x5a);
+    assert!(bytes.iter().all(|byte| *byte == 0x5a));
+    allocator.dealloc_pages(address, ALIGN_2M / PAGE_SIZE);
+    for address in held {
+        allocator.dealloc_pages(address, ALIGN_2M / PAGE_SIZE);
+    }
+}
+
+#[test]
 fn global_add_region_supports_discontiguous_regions() {
+    let _ctx;
     let mut first = HostRegion::new(4 * 1024 * 1024, PAGE_SIZE * 4);
     let mut second = HostRegion::new(8 * 1024 * 1024, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut first, 1);
+    _ctx = init_global(&allocator, &mut first, 1);
 
     while allocator.alloc_pages(1, PAGE_SIZE).is_ok() {}
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
@@ -1114,10 +1201,11 @@ fn global_add_region_supports_discontiguous_regions() {
 
 #[test]
 fn global_large_alloc_can_come_from_added_region() {
+    let _ctx;
     let mut first = HostRegion::new(4 * 1024 * 1024, PAGE_SIZE * 4);
     let mut second = HostRegion::new(8 * 1024 * 1024, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut first, 1);
+    _ctx = init_global(&allocator, &mut first, 1);
 
     while allocator.alloc_pages(1, PAGE_SIZE).is_ok() {}
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
@@ -1132,10 +1220,11 @@ fn global_large_alloc_can_come_from_added_region() {
 
 #[test]
 fn global_managed_section_queries_report_all_sections() {
+    let _ctx;
     let mut first = HostRegion::new(4 * 1024 * 1024, PAGE_SIZE * 4);
     let mut second = HostRegion::new(8 * 1024 * 1024, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut first, 1);
+    _ctx = init_global(&allocator, &mut first, 1);
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
 
     assert_eq!(allocator.managed_section_count(), 2);
@@ -1147,9 +1236,10 @@ fn global_managed_section_queries_report_all_sections() {
 
 #[test]
 fn global_add_region_overlap_rejected() {
+    let _ctx;
     let mut first = HostRegion::new(4 * 1024 * 1024, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut first, 1);
+    _ctx = init_global(&allocator, &mut first, 1);
 
     let overlap = unsafe { first.subslice(1, first.len() - 1) };
     let err = unsafe { allocator.add_region(overlap) }.unwrap_err();
@@ -1158,10 +1248,11 @@ fn global_add_region_overlap_rejected() {
 
 #[test]
 fn global_managed_bytes_matches_all_sections() {
+    let _ctx;
     let mut first = HostRegion::new(4 * 1024 * 1024, PAGE_SIZE * 4);
     let mut second = HostRegion::new(8 * 1024 * 1024, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut first, 1);
+    _ctx = init_global(&allocator, &mut first, 1);
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
 
     let expected = (0..allocator.managed_section_count())
@@ -1172,9 +1263,10 @@ fn global_managed_bytes_matches_all_sections() {
 
 #[test]
 fn global_allocated_bytes_changes_with_large_alloc() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 1);
+    _ctx = init_global(&allocator, &mut region, 1);
 
     assert_eq!(allocator.allocated_bytes(), 0);
 
@@ -1188,9 +1280,10 @@ fn global_allocated_bytes_changes_with_large_alloc() {
 
 #[test]
 fn global_allocated_bytes_reflects_slab_pages() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 1);
+    _ctx = init_global(&allocator, &mut region, 1);
 
     assert_eq!(allocator.allocated_bytes(), 0);
 
@@ -1203,9 +1296,10 @@ fn global_allocated_bytes_reflects_slab_pages() {
 
 #[test]
 fn global_allocated_bytes_not_zero_until_cached_empty_slab_released() {
+    let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    let _ctx = init_global(&allocator, &mut region, 1);
+    _ctx = init_global(&allocator, &mut region, 1);
 
     let layout = Layout::from_size_align(64, 8).unwrap();
     let ptr = allocator.alloc(layout).unwrap();

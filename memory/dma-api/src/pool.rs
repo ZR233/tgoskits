@@ -6,7 +6,7 @@ use alloc::{
 use core::ops::{Deref, DerefMut};
 
 #[cfg(feature = "pool")]
-use ax_sync::SpinLock as Mutex;
+use ax_sync::RawSpinLock;
 
 use crate::ContiguousArray;
 #[cfg(feature = "pool")]
@@ -22,14 +22,23 @@ pub(crate) struct ContiguousBufferConfig {
 
 #[cfg(feature = "pool")]
 #[derive(Clone)]
+/// Cloneable handle to a bounded pool of contiguous byte DMA buffers.
+///
+/// Returned buffers are recycled through this pool when dropped while the pool
+/// remains alive; requests beyond the cached capacity allocate a fresh
+/// contiguous buffer.
 pub struct ContiguousBufferPool {
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<RawSpinLock<Inner>>,
 }
 
+/// Contiguous byte DMA buffer borrowed from a `ContiguousBufferPool`.
+///
+/// The value dereferences to [`ContiguousArray<u8>`] for the full owned-buffer
+/// API and returns its storage to the originating pool on drop.
 pub struct ContiguousBuffer {
     data: Option<ContiguousArray<u8>>,
     #[cfg(feature = "pool")]
-    pool: Weak<Mutex<Inner>>,
+    pool: Weak<RawSpinLock<Inner>>,
 }
 
 unsafe impl Send for ContiguousBuffer {}
@@ -98,10 +107,12 @@ impl ContiguousBufferPool {
         }
 
         ContiguousBufferPool {
-            inner: Arc::new(Mutex::new(Inner { dev, pool, config })),
+            inner: Arc::new(RawSpinLock::new(Inner { dev, pool, config })),
         }
     }
 
+    /// Returns a recycled or newly allocated buffer matching the pool's
+    /// configured layout, direction, and device constraints.
     pub fn alloc(&self) -> Result<ContiguousBuffer, DmaError> {
         let config;
         let dev;

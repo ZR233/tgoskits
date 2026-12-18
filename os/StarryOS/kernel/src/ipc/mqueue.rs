@@ -33,8 +33,8 @@ use starry_signal::{SignalInfo, Signo};
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, Kstat},
-    sync::{IrqMutex, Mutex, SpinLock},
+    file::{FileLike, IoDst, IoSrc, Kstat, StatfsIdentity},
+    sync::{Mutex, RawSpinLock},
     task::{
         PidIdentity, PidIdentityId, PidNumber, current_pid_view, current_user_task,
         future::{UserWaitOutcome, block_on_user_until_wall, poll_io},
@@ -162,7 +162,7 @@ fn mq_bytes(max_msg: usize, msg_size: usize) -> Option<u64> {
 /// `ucounts` (`inc_rlimit_ucounts(UCOUNT_RLIMIT_MSGQUEUE, ...)`); with no
 /// ucounts abstraction here, a global uid-keyed map is the faithful
 /// equivalent. Entries are removed when a user's charge returns to zero.
-static MQ_USER_BYTES: SpinLock<BTreeMap<u32, u64>> = SpinLock::new(BTreeMap::new());
+static MQ_USER_BYTES: RawSpinLock<BTreeMap<u32, u64>> = RawSpinLock::new(BTreeMap::new());
 
 /// Charge `bytes` for `uid` against `limit` (the caller's `RLIMIT_MSGQUEUE`
 /// soft limit). Returns `EMFILE` without mutating state when the charge would
@@ -230,6 +230,9 @@ const NOTIFY_REMOVED: u8 = 2;
 /// Longest permitted queue name including the leading `/`, matching Linux
 /// (`NAME_MAX` + 1 for the slash → 255 usable chars after the slash).
 pub const MQ_NAME_MAX: usize = 255;
+
+/// Filesystem magic for POSIX message queues (Linux `ipc/mqueue.c`).
+pub(crate) const MQUEUE_MAGIC: u32 = 0x1980_0202;
 /// The mqueuefs inode `i_size`, matching Linux `FILENT_SIZE` (ipc/mqueue.c:52):
 /// the fixed 80-byte width of the `QSIZE:...NOTIFY_PID:...` status line, which
 /// `mqueue_get_inode` stores as `inode->i_size`.
@@ -265,7 +268,7 @@ struct Message {
 /// (`pipelined_send` -> `__pipelined_op`, ipc/mqueue.c:993,1010), so the queue
 /// itself stays empty and no message is enqueued.
 ///
-/// The handoff slot is a `IrqMutex<Option<Message>>` because the shared `Arc`
+/// The handoff slot is a `RawSpinLock<Option<Message>>` because the shared `Arc`
 /// is touched by two parties - the sender that fills it and the receiver that
 /// drains it - but *always* while the queue's [`Inner`] lock is held, so it is
 /// an uncontended leaf lock (acquired and released without ever sleeping),
@@ -275,19 +278,19 @@ struct Message {
 struct RecvWaiter {
     /// The directly-handed message (Linux `ext_wait_queue::msg`). `Some` means
     /// the waiter has been served and must consume this instead of the queue.
-    msg: IrqMutex<Option<Message>>,
+    msg: RawSpinLock<Option<Message>>,
 }
 
 impl RecvWaiter {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            msg: IrqMutex::new(None),
+            msg: RawSpinLock::new(None),
         })
     }
 
     /// Take a directly-handed message if one was published (STATE_READY).
     fn take_handed(&self) -> Option<Message> {
-        self.msg.lock().take()
+        self.msg.lock_irqsave().take()
     }
 }
 
@@ -551,7 +554,7 @@ impl MessageQueue {
                 // slot (STATE_READY) and remove it from the wait list, mirroring
                 // `pipelined_send` -> `__pipelined_op`'s `receiver->msg = message`
                 // + `list_del`. No enqueue, no notification: a receiver took it.
-                *waiter.msg.lock() = Some(msg);
+                *waiter.msg.lock_irqsave() = Some(msg);
                 None
             } else {
                 // No waiter: enqueue. Linux fires the notification only when this
@@ -1004,6 +1007,17 @@ fn notify_thread_teardown(n: &Notification) {
 }
 
 impl FileLike for MessageQueue {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::PseudoWithDevice {
+            magic: MQUEUE_MAGIC,
+            device: crate::pseudofs::mqueue_device()?,
+        })
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn read(&self, _dst: &mut IoDst) -> StarryResult<usize> {
         // Message queues are not read via read(2); mq_timedreceive is used.
         Err(StarryError::InvalidInput)
@@ -1107,6 +1121,14 @@ impl MqDescriptor {
         self.flags.load(Ordering::Acquire) & O_ACCMODE
     }
 
+    fn stream_write_error(&self) -> StarryError {
+        if self.access() == O_RDONLY {
+            Errno::EBADF.into()
+        } else {
+            Errno::EINVAL.into()
+        }
+    }
+
     /// Whether this descriptor is in non-blocking mode (`O_NONBLOCK`).
     pub fn is_nonblocking(&self) -> bool {
         self.flags.load(Ordering::Acquire) & O_NONBLOCK != 0
@@ -1155,6 +1177,14 @@ impl MqDescriptor {
 }
 
 impl FileLike for MqDescriptor {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.queue.statfs_identity()
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        Err(self.stream_write_error())
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         // The VFS rejects reads through an O_WRONLY file before dispatching to
         // `mqueue_read_file`; StarryOS's generic `sys_read` dispatches directly
@@ -1182,6 +1212,10 @@ impl FileLike for MqDescriptor {
             self.queue.touch_status_read();
         }
         Ok(copied)
+    }
+
+    fn write(&self, _src: &mut IoSrc) -> StarryResult<usize> {
+        Err(self.stream_write_error())
     }
 
     fn stat(&self) -> StarryResult<Kstat> {

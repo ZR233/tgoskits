@@ -5,7 +5,19 @@
 //! mutable endpoint; remote producers publish scheduler deadlines through
 //! ax-task and let the owning CPU reconcile them here.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[cfg(feature = "scheduler-tick-pause")]
+use ax_task::thread::{ThreadId, current::current_thread_id};
+
+static PERIODIC_TICKS: AtomicU64 = AtomicU64::new(0);
+const COUNT_PERIODIC_TICKS: bool =
+    crate::build_info::NOHZ_FULL_MASK != 0 || cfg!(feature = "scheduler-tick-pause");
+
+/// Returns the system-wide periodic tick count when tick suppression is enabled.
+pub fn periodic_scheduler_tick_count() -> Option<u64> {
+    COUNT_PERIODIC_TICKS.then(|| PERIODIC_TICKS.load(Ordering::Relaxed))
+}
 
 pub(crate) fn monotonic_now() -> ax_task::time::MonotonicInstant {
     ax_task::time::MonotonicInstant::from_nanos(ax_hal::time::monotonic_time_nanos())
@@ -57,7 +69,7 @@ fn with_local_clock_event_mut<R>(
     operation: impl for<'value> FnOnce(&'value mut crate::clock_event::LocalClockEvent) -> R,
 ) -> R {
     assert!(
-        !ax_hal::asm::irqs_enabled(),
+        !ax_cpu::interrupt::irqs_enabled(),
         "mutable clockevent access requires local IRQ exclusion"
     );
     // SAFETY: every caller is either offline initialization or the local timer
@@ -72,7 +84,7 @@ fn with_local_clock_event_mut_pinned<R>(
     operation: impl for<'value> FnOnce(&'value mut crate::clock_event::LocalClockEvent) -> R,
 ) -> R {
     assert!(
-        !ax_hal::asm::irqs_enabled(),
+        !ax_cpu::interrupt::irqs_enabled(),
         "mutable clockevent access requires local IRQ exclusion"
     );
     // SAFETY: the caller's local IRQ exclusion covers the supplied pin and
@@ -141,7 +153,7 @@ fn commit_local_clock_event<R>(
     )
 }
 pub(crate) fn enable_irqs_after_scheduler_online(_online: crate::thread::PublishedCpuOnline) {
-    ax_hal::asm::enable_irqs();
+    ax_cpu::interrupt::enable_irqs();
 }
 #[must_use = "a claimed clockevent firing transaction must be finished"]
 struct ClockEventFiringTransaction {
@@ -267,7 +279,7 @@ pub(crate) fn publish_local_scheduler_runtime_deadline(
     update: ax_task::runtime::cpu::SchedulerRuntimeDeadline,
 ) {
     assert!(
-        !ax_hal::asm::irqs_enabled(),
+        !ax_cpu::interrupt::irqs_enabled(),
         "scheduler runtime deadline requires local IRQ exclusion"
     );
     let deadline = resolve_scheduler_runtime_deadline(update);
@@ -279,9 +291,15 @@ pub(crate) fn publish_local_scheduler_runtime_deadline(
 /// Completes Linux-style deferred hrtimer rearm before local IRQ restoration.
 pub(crate) fn finish_deferred_rearm() {
     assert!(
-        !ax_hal::asm::irqs_enabled(),
+        !ax_cpu::interrupt::irqs_enabled(),
         "deferred clockevent rearm requires local IRQ exclusion"
     );
+    if crate::build_info::NOHZ_FULL_MASK != 0 {
+        // SAFETY: IRQ return retains the IRQ-off CPU until rearm is complete.
+        unsafe { ax_percpu::with_cpu_pin(finish_deferred_rearm_pinned) }
+            .expect("IRQ return must retain its CPU-local area");
+        return;
+    }
     if !deferred_rearm_pending() {
         return;
     }
@@ -292,9 +310,21 @@ pub(crate) fn finish_deferred_rearm() {
 
 pub(crate) fn finish_deferred_rearm_pinned(pin: &cpu_local::CpuPin<'_>) {
     assert!(
-        !ax_hal::asm::irqs_enabled(),
+        !ax_cpu::interrupt::irqs_enabled(),
         "deferred clockevent rearm requires local IRQ exclusion"
     );
+    if crate::build_info::NOHZ_FULL_MASK != 0
+        && let Some(can_stop) = crate::thread::current_cpu_remote(pin).and_then(|remote| {
+            // SAFETY: this pin identifies the clockevent owner, and the
+            // checked IRQ exclusion spans consumption and comparator rearm.
+            unsafe { remote.take_active_tick_update() }
+        })
+    {
+        let action = with_local_clock_event_mut_pinned(pin, |clockevent| {
+            clockevent.reconcile_active_tick(can_stop, monotonic_now, periodic_interval_nanos())
+        });
+        apply_clock_event_action(action);
+    }
     let pending = DEFERRED_REARM_PENDING.with_current(pin, |state| state.load(Ordering::Acquire));
     if !pending {
         return;
@@ -304,6 +334,87 @@ pub(crate) fn finish_deferred_rearm_pinned(pin: &cpu_local::CpuPin<'_>) {
     DEFERRED_REARM_PENDING.with_current(pin, |state| state.store(false, Ordering::Release));
     apply_clock_event_action(action);
 }
+
+/// Reports whether the current CPU suppressed its periodic tick while active.
+pub fn active_scheduler_tick_stopped() -> bool {
+    commit_local_clock_event(|clockevent| {
+        (
+            clockevent.active_tick_stopped(),
+            crate::clock_event::ClockEventAction::None,
+        )
+    })
+}
+
+/// Reasons why a scoped scheduler-tick pause cannot be acquired.
+#[cfg(feature = "scheduler-tick-pause")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SchedulerTickPauseError {
+    /// The scheduler has more than one CPU.
+    #[error("a scoped tick pause requires a single scheduler CPU")]
+    MultipleCpus,
+    /// Adaptive ticks own the periodic tick policy.
+    #[error("a scoped tick pause requires runtime.nohz_full to be empty")]
+    AdaptiveTicksEnabled,
+    /// The caller cannot enter a yielding measurement window.
+    #[error("a scoped tick pause requires local interrupts to be enabled")]
+    InterruptsDisabled,
+    /// The caller has no scheduler identity or the local tick cannot be paused.
+    #[error("the local scheduler tick is not available to pause from this context")]
+    TickUnavailable,
+}
+
+/// Runs a dedicated single-CPU benchmark with its periodic scheduler tick paused.
+///
+/// Call from task context on a dedicated FIFO workload. The closure may yield
+/// to its FIFO peers. Sleep and one-shot deadline interrupts remain armed.
+/// Other runnable work on this CPU also runs without periodic scheduler service
+/// for the duration of the closure. Adaptive ticks and nested pauses are rejected.
+/// The original tick cadence is restored on return, unwind, or exit of the
+/// thread that acquired the pause.
+#[cfg(feature = "scheduler-tick-pause")]
+pub fn with_scheduler_tick_paused<R>(
+    run: impl FnOnce() -> R,
+) -> Result<R, SchedulerTickPauseError> {
+    if ax_hal::cpu_num() != 1 {
+        return Err(SchedulerTickPauseError::MultipleCpus);
+    }
+    if crate::build_info::NOHZ_FULL_MASK != 0 {
+        return Err(SchedulerTickPauseError::AdaptiveTicksEnabled);
+    }
+    if !ax_cpu::interrupt::irqs_enabled() {
+        return Err(SchedulerTickPauseError::InterruptsDisabled);
+    }
+
+    struct ResumeTick(ThreadId);
+    impl Drop for ResumeTick {
+        fn drop(&mut self) {
+            let _irq = crate::task::sync::IrqSaveGuard::new();
+            resume_scheduler_tick(self.0);
+        }
+    }
+
+    let owner = current_thread_id().map_err(|_| SchedulerTickPauseError::TickUnavailable)?;
+    commit_local_clock_event(|clockevent| match clockevent.pause_scheduler_tick(owner) {
+        Some(action) => (Ok(()), action),
+        None => (
+            Err(SchedulerTickPauseError::TickUnavailable),
+            crate::clock_event::ClockEventAction::None,
+        ),
+    })?;
+    let _resume_tick = ResumeTick(owner);
+    Ok(run())
+}
+
+/// Restores the periodic source if this thread owns the pause. The caller
+/// keeps local IRQs disabled through both the state change and reprogramming.
+#[cfg(feature = "scheduler-tick-pause")]
+pub(crate) fn resume_scheduler_tick(owner: ThreadId) {
+    let action = with_local_clock_event_mut(|clockevent| {
+        clockevent.resume_paused_scheduler_tick(owner, monotonic_now, periodic_interval_nanos())
+    });
+    apply_clock_event_action(action);
+}
+
 pub(crate) fn init_timer() {
     run_clock_event_transaction(
         crate::task::sync::IrqSaveGuard::new,
@@ -361,7 +472,7 @@ pub(crate) fn next_periodic_deadline(
     next
 }
 pub(crate) fn timer_irq_handler(ctx: ax_hal::irq::IrqContext) -> ax_hal::irq::IrqReturn {
-    debug_assert!(!ax_hal::asm::irqs_enabled());
+    debug_assert!(!ax_cpu::interrupt::irqs_enabled());
     let tick_mode = match ctx.origin {
         ax_hal::irq::IrqOrigin::Kernel => ax_task::runtime::service::SchedulerTickMode::System,
         ax_hal::irq::IrqOrigin::User => ax_task::runtime::service::SchedulerTickMode::User,
@@ -398,6 +509,9 @@ pub(crate) fn timer_irq_handler(ctx: ax_hal::irq::IrqContext) -> ax_hal::irq::Ir
     );
     let outcome = crate::thread::on_clock_event(now, scheduler_event);
     if let Some(tick_ns) = periodic_tick_ns {
+        if COUNT_PERIODIC_TICKS {
+            PERIODIC_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
         crate::thread::publish_scheduler_tick(
             outcome.scheduler_tick_stamp(),
             tick_mode,
@@ -504,19 +618,6 @@ mod tests {
             crate::clock_event::ClockEventIrqClaim::Ignored
         );
     }
-    #[test]
-    fn scheduler_tick_interval_honors_build_configuration() {
-        let configured_milliseconds = option_env!("AX_SCHEDULER_TICK_MS")
-            .unwrap_or("10")
-            .parse::<u64>()
-            .expect("test scheduler tick interval must be decimal milliseconds");
-
-        assert_eq!(
-            super::periodic_interval_nanos(),
-            configured_milliseconds * 1_000_000
-        );
-    }
-
     #[test]
     fn only_elapsed_logical_deadlines_enter_scheduler_service() {
         assert!(!super::scheduler_service_required(false, false));

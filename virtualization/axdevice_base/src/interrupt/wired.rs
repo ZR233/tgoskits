@@ -4,13 +4,29 @@ use alloc::{string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::{
-    ControllerInputId, InterruptControllerId, InterruptEndpoint, InterruptSourceId,
-    InterruptTrigger,
+    ControllerInputId, InterruptControllerId, InterruptEndpoint, InterruptTrigger, LineSourceId,
 };
 
 /// Errors reported while connecting or signaling interrupt endpoints.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum IrqError {
+    /// A guest-programmed message encoding did not match the planned message.
+    #[error(
+        "message encoding mismatch for {endpoint:?}: expected address {expected_address:#x} data \
+         {expected_data:#x}, got address {actual_address:#x} data {actual_data:#x}"
+    )]
+    MessageEncodingMismatch {
+        /// The endpoint the delivery was attempted on.
+        endpoint: InterruptEndpoint,
+        /// The address expected by the controller.
+        expected_address: u64,
+        /// The data expected by the controller.
+        expected_data: u32,
+        /// The address the guest programmed.
+        actual_address: u64,
+        /// The data the guest programmed.
+        actual_data: u32,
+    },
     /// The requested operation does not match the input trigger mode.
     #[error(
         "interrupt endpoint {endpoint:?} uses {actual:?} triggering, but {operation} requires \
@@ -114,7 +130,7 @@ impl WiredIrqInput {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
-            .map(InterruptSourceId::new)
+            .map(LineSourceId::new)
             .map_err(|_| IrqError::InvalidInput {
                 endpoint: self.endpoint(),
                 operation: "connect interrupt source",
@@ -229,7 +245,7 @@ pub struct IrqLine(Arc<IrqLineInner>);
 
 struct IrqLineInner {
     input: WiredIrqInput,
-    source: InterruptSourceId,
+    source: LineSourceId,
     asserted: AtomicBool,
     level_transition: AtomicBool,
 }
@@ -277,7 +293,7 @@ impl IrqLine {
     }
 
     /// Returns this connection's source identifier.
-    pub fn source(&self) -> InterruptSourceId {
+    pub fn source(&self) -> LineSourceId {
         self.0.source
     }
 

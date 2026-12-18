@@ -3,26 +3,32 @@ use alloc::{
     sync::Arc,
 };
 
-use ax_fs_ng::vfs::current_fs_context;
-use ax_runtime::hal::cpu::uspace::UserContext;
+use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
     file::{FD_TABLE, FileTable, new_file_table_scope},
     mm::{MmHandle, load_user_app, new_user_image_builder},
     namespace::NsProxy,
     pseudofs::{self, dev::tty},
-    sync::{Mutex, RwLock},
+    sync::{Mutex, RawSpinRwLock},
     task::{
         PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit, ProcessImage,
-        ROOT_PID_NS, Tgid, Thread, Tid, TidNumber, join_kernel_thread, new_user_task,
-        prepare_user_thread, sleep, spawn_alarm_task, spawn_kernel_thread,
-        spawn_kernel_thread_with_affinity,
+        ROOT_PID_NS, Tgid, Thread, Tid, TidNumber, UserThreadOptions, new_user_task,
+        prepare_user_thread, spawn_alarm_task,
     },
     tracepoint::tracepoint_init,
 };
 
 /// Initialize and run initproc.
 pub fn init(args: &[String], envs: &[String]) {
+    init_candidates(&[args[0].clone()], &args[1..], envs);
+}
+
+/// Starts an init candidate on the root already selected during boot.
+pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) {
+    // Install task-context diagnostics and contention backoff before userspace.
+    crate::rdrive_osal::init();
+
     crate::stop_machine::init();
     crate::trap::init_handlers();
     static_keys::global_init();
@@ -34,43 +40,71 @@ pub fn init(args: &[String], envs: &[String]) {
     crate::perf::perf_event_init();
     crate::kmod::init_kmod();
 
+    // DRM uses the same Starry task, fd, user-memory and eventfd services
+    // regardless of which GPU backend owns the device.
+    crate::pseudofs::dev::init_drm_kapi();
+
+    ax_runtime::configure_unix_pathnames(|| {
+        use ax_runtime::UnixPathContext;
+        use axfs_ng_vfs::{CreateAttr, NodePermission, VfsError};
+
+        let task = crate::task::try_current_user_task().map_err(|_| VfsError::BadState)?;
+        let fs = crate::file::current_fs_snapshot();
+        let Some(current) = task else {
+            // Boot-time kernel sockets, including /dev/log, are trusted callers.
+            return Ok(UnixPathContext::Kernel(fs));
+        };
+        let thread = current.as_thread();
+        let cred = thread.cred();
+        let mode = NodePermission::from_bits_truncate((0o777 & !thread.proc_data.umask()) as _);
+        let create_attr = CreateAttr::new(mode, cred.fsuid, cred.fsgid);
+        Ok(UnixPathContext::User {
+            fs,
+            credentials: cred,
+            create_attr,
+        })
+    });
     pseudofs::mount_all().expect("Failed to mount pseudofs");
+    crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();
     crate::mm::spawn_reclaimer_task();
-    // DVFS: a one-shot OPP-calibration boot runs the sweep and skips the governor;
-    // otherwise start the ondemand governor. Both run here (early init, before the
-    // console tty handoff) so their kernel logs reach the serial console.
-    if ax_driver::cpufreq::calibrate_wanted() {
-        run_opp_calibration();
-    } else {
-        spawn_cpufreq_governor();
-    }
-    // Read-only cluster frequency snapshot for CPU-bound workload triage.
-    ax_driver::cpufreq::log_frequency_readout();
     pseudofs::usbfs::start_event_pump();
 
     ax_alloc::register_page_reclaim_fn(ax_fs_ng::vfs::page_cache_reclaim);
 
-    let loc = current_fs_context()
-        .lock()
-        .resolve(&args[0])
-        .expect("Failed to resolve executable path");
+    let mut selected = None;
+    for candidate in paths {
+        let Ok(loc) = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)
+            .and_then(|fs| Ok(fs.resolve(candidate)?))
+        else {
+            continue;
+        };
+        let mut builder =
+            new_user_image_builder().expect("Failed to create unpublished user address space");
+        let mut args = alloc::vec![candidate.clone()];
+        args.extend_from_slice(init_args);
+        match load_user_app(
+            &mut builder,
+            loc.clone(),
+            candidate,
+            &args,
+            envs,
+            &crate::task::Cred::root(),
+        ) {
+            Ok(image) => {
+                selected = Some((loc, builder, image, args));
+                break;
+            }
+            Err(error) => warn!("Failed to execute init {candidate}: {error:?}"),
+        }
+    }
+    let (loc, image_builder, loaded_image, args) =
+        selected.unwrap_or_else(|| panic!("No working init found among candidates: {paths:?}"));
     let path = loc
         .absolute_path()
         .expect("Failed to get executable absolute path");
     let name = loc.name().into_owned();
 
-    let mut image_builder =
-        new_user_image_builder().expect("Failed to create unpublished user address space");
-    let loaded_image = load_user_app(
-        &mut image_builder,
-        loc,
-        &args[0],
-        args,
-        envs,
-        &crate::task::Cred::root(),
-    )
-    .unwrap_or_else(|error| panic!("Failed to load user app: {error}"));
     let prepared_image = image_builder
         .finish(loaded_image)
         .expect("loaded init image token no longer matches its address space");
@@ -101,12 +135,11 @@ pub fn init(args: &[String], envs: &[String]) {
     let tgid_lease = identity
         .acquire_role::<Tgid>()
         .expect("failed to acquire init TGID role");
-    let proc = Process::new_init(identity.clone());
+    let proc = Process::new_init(identity.clone()).expect("failed to prepare init process");
     proc.add_thread(TidNumber::try_from(pid).expect("init TID must be non-zero"));
 
-    if let Err(error) = tty::bind_console_to(&proc) {
-        warn!("Failed to bind console tty: {error:?}");
-    }
+    // Initial console descriptors do not assign a controlling terminal to
+    // PID 1. A userspace session leader claims it with TIOCSCTTY.
 
     let proc = ProcessData::new(
         proc,
@@ -136,7 +169,7 @@ pub fn init(args: &[String], envs: &[String]) {
     let mut scope = scope_local::Scope::new();
     let mut fd_table = FileTable::new();
     crate::file::add_stdio(&mut fd_table).expect("Failed to add stdio");
-    *FD_TABLE.scope_mut(&mut scope) = new_file_table_scope(Arc::new(RwLock::new(fd_table)));
+    *FD_TABLE.scope_mut(&mut scope) = new_file_table_scope(Arc::new(RawSpinRwLock::new(fd_table)));
 
     let thr = Thread::new(
         identity.clone(),
@@ -145,16 +178,16 @@ pub fn init(args: &[String], envs: &[String]) {
         None,
         starry_signal::SignalSet::default(),
         scope,
-    );
+    )
+    .expect("failed to prepare init thread state");
     let prepared_task = prepare_user_thread(
         new_user_task(
             uctx,
             0,
             TidNumber::try_from(pid).expect("init TID must be non-zero"),
         ),
-        name,
-        crate::config::KERNEL_STACK_SIZE,
         thr,
+        UserThreadOptions::new(&name).expect("failed to prepare init thread name"),
     )
     .expect("failed to prepare init task");
     let staged_task = prepared_task.stage().expect("failed to stage init task");
@@ -166,90 +199,10 @@ pub fn init(args: &[String], envs: &[String]) {
     tty::arm_console_irq();
     let task = staged_task.activate();
 
-    // TODO: wait for all processes to finish
-    let exit_code = task.join();
-    info!("Init process exited with code: {exit_code:?}");
-
-    let fs_context = current_fs_context();
-    let cx = fs_context.lock();
-    // Best-effort teardown, matching Linux's shutdown path. A process that exited while
-    // holding a mount namespace (bind mounts, pivot_root) can leave the mount tree in a
-    // state `unmount_all` rejects; at shutdown that must be logged, not turned into a
-    // kernel panic that fails an otherwise clean run. The rootfs flush below is what
-    // matters for on-disk integrity.
-    if let Err(err) = cx.root_dir().unmount_all() {
-        warn!("shutdown: unmount_all failed (best-effort): {err:?}");
-    }
-    cx.root_dir()
-        .filesystem()
-        .flush()
-        .expect("Failed to flush rootfs");
-}
-
-/// Run the one-shot DVFS OPP calibration sweep (gated by the driver's `CALIBRATE`
-/// const). Each cluster's (voltage x ring) sweep must execute ON a core of that
-/// cluster to read that core's own PMU cycle counter, so we pin a task per cluster
-/// (cpu0=A55, cpu4=A76 big0, cpu6=A76 big1) before run-queue publication and run
-/// them sequentially (the two A76 rails share one I2C bus). Synchronous: it
-/// blocks init briefly so the `CAL` log lines land before the console tty handoff.
-fn run_opp_calibration() {
-    info!("cpufreq: running OPP calibration sweep (governor disabled this boot)");
-    for &(cluster_idx, cpu) in &[(0usize, 0usize), (1, 4), (2, 6)] {
-        let mut affinity = ax_runtime::task::sched::CpuSet::empty(ax_runtime::hal::cpu_num());
-        let cpu_id =
-            u32::try_from(cpu).unwrap_or_else(|_| panic!("cpufreq CPU id {cpu} is out of range"));
-        assert!(
-            affinity.insert(ax_runtime::task::sched::CpuId::new(cpu_id)),
-            "cpufreq calibration CPU {cpu} is outside the runtime topology"
-        );
-        let task = spawn_kernel_thread_with_affinity(
-            move || ax_driver::cpufreq::calibrate_cluster(cluster_idx, cpu),
-            String::from("cpufreq-cal"),
-            affinity,
-        );
-        let _exit_code = join_kernel_thread(task);
-    }
-    info!("cpufreq: OPP calibration sweep complete");
-}
-
-/// Start the CPU DVFS ondemand governor.
-///
-/// The frequency/voltage policy and the SCMI+PMIC apply live in the cpufreq
-/// driver (`ax_driver::cpufreq`); this kernel task is only the driver's periodic
-/// *loop*. The loop must live here, not in the driver, because ax-driver sits
-/// below ax-task/ax-hal in the dependency graph (they pull ax-driver back in via
-/// axplat-dyn), so spawning a task inside the driver would be a cyclic dep. Each
-/// period we snapshot the scheduler's cumulative per-CPU non-idle runtime and
-/// hand it to `governor_poll`, which decides and applies any OPP change.
-///
-/// No-op unless the driver armed the governor (feature on and both CPU-rail PMIC
-/// buses up); otherwise every cluster stays on its boot OPP.
-fn spawn_cpufreq_governor() {
-    if !ax_driver::cpufreq::governor_wanted() {
-        return;
-    }
-    info!("Initialize cpufreq ondemand governor...");
-    let _ = spawn_kernel_thread(cpufreq_governor_loop, String::from("cpufreq-gov"));
-}
-
-/// Periodic body of the DVFS governor task: sleep, sample every CPU's cumulative
-/// non-idle runtime, and let the driver scale each cluster to match load. The
-/// slow work (SCMI SMC + PMIC I2C/SPI voltage ramp) happens inside
-/// `governor_poll`, which is why this runs in a sleepable task rather than the
-/// scheduler tick.
-fn cpufreq_governor_loop() {
-    let period = core::time::Duration::from_millis(ax_driver::cpufreq::governor_period_ms());
-    loop {
-        sleep(period);
-        // RK3588 has 8 CPUs; an offline or topology-excluded core contributes
-        // zero runtime and therefore reads as idle.
-        let mut busy = [0u64; 8];
-        for (cpu, slot) in busy.iter_mut().enumerate() {
-            *slot = ax_runtime::task::sched::cpu_busy_runtime_ns(
-                ax_runtime::task::sched::CpuId::new(cpu as u32),
-            )
-            .unwrap_or(0);
-        }
-        ax_driver::cpufreq::governor_poll(&busy);
-    }
+    // Reap the initial scheduler thread, which may exit while init's peers
+    // remain alive. Only do_exit's last-thread owner decides that init died.
+    // Userspace owns normal shutdown through reboot(2); the bootstrap thread
+    // must neither return nor poll a second process-lifecycle state here.
+    let _exit_code = task.join();
+    crate::task::future::block_on(core::future::pending::<()>());
 }

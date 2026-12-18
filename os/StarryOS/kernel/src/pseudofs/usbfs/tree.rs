@@ -1,8 +1,8 @@
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
-use core::any::Any;
 
-use axfs_ng_vfs::{NodeFlags, NodeType, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axfs_ng_vfs::{
+    DirEntry, NamespaceAccess, NodeFlags, NodeOps, SpecialNodeKind, VfsError, VfsResult,
+};
 
 use super::{
     descriptor::{
@@ -13,8 +13,9 @@ use super::{
     manager::UsbFsManager,
 };
 use crate::{
+    device::{DeviceDriver, DeviceNode},
     mm::VmMutPtr,
-    pseudofs::{Device, DeviceOps, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
+    pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
 };
 
 pub(super) struct UsbRootDir {
@@ -23,6 +24,22 @@ pub(super) struct UsbRootDir {
 }
 
 impl SimpleDirOps for UsbRootDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Ok(bus) = expected.downcast::<SimpleDir<UsbBusDir>>() else {
+            return Ok(false);
+        };
+        let bus = bus.operations();
+        // Bus numbers belong to the fixed host set of one manager.
+        Ok(Arc::ptr_eq(&self.manager, &bus.manager)
+            && parse_numeric_component(name) == Some(bus.bus_num)
+            && self.manager.bus_numbers().contains(&bus.bus_num))
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }
@@ -66,6 +83,20 @@ struct UsbBusDir {
 }
 
 impl SimpleDirOps for UsbBusDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Some(binding) = expected.user_data().get::<super::UsbBinding>() else {
+            return Ok(false);
+        };
+        Ok(binding.bus == self.bus_num
+            && Some(binding.device) == parse_numeric_component(name)
+            && binding.current(&self.manager).is_some())
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }
@@ -85,24 +116,27 @@ impl SimpleDirOps for UsbBusDir {
         let Some(device_num) = parse_numeric_component(name) else {
             return Err(VfsError::NotFound);
         };
-        if self
+        let (snapshot, generation) = self
             .manager
-            .device_snapshot(self.bus_num, device_num)
-            .is_none()
-        {
-            return Err(VfsError::NotFound);
-        }
+            .device_snapshot_with_generation(self.bus_num, device_num)
+            .ok_or(VfsError::NotFound)?;
 
-        Ok(NodeOpsMux::File(Device::new(
+        let node = DeviceNode::new(
             self.fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             usb_device_id(self.bus_num, device_num),
             Arc::new(UsbDeviceOps {
                 manager: self.manager.clone(),
                 bus_num: self.bus_num,
                 device_num,
+                generation,
             }),
-        )))
+        );
+        node.inode_user_data()
+            .expect("device owns inode data")
+            .lock()
+            .insert(super::UsbBinding::new(&snapshot, generation));
+        Ok(node.into_ops())
     }
 }
 
@@ -110,14 +144,27 @@ pub(super) struct UsbDeviceOps {
     pub(super) manager: Arc<UsbFsManager>,
     pub(super) bus_num: u8,
     pub(super) device_num: u8,
+    pub(super) generation: u64,
 }
 
-impl DeviceOps for UsbDeviceOps {
+impl DeviceDriver for UsbDeviceOps {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
+        super::open_usbfs_file(self, file, flags).map(crate::device::DeviceOpenAction::Session)
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let snapshot = self
+        let (snapshot, generation) = self
             .manager
-            .device_snapshot(self.bus_num, self.device_num)
+            .device_snapshot_with_generation(self.bus_num, self.device_num)
             .ok_or(VfsError::NotFound)?;
+        if generation != self.generation {
+            return Err(VfsError::NotFound);
+        }
         let offset = offset as usize;
         if offset >= snapshot.descriptor_blob.len() {
             return Ok(0);
@@ -133,10 +180,13 @@ impl DeviceOps for UsbDeviceOps {
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
-        let snapshot = self
+        let (snapshot, generation) = self
             .manager
-            .device_snapshot(self.bus_num, self.device_num)
+            .device_snapshot_with_generation(self.bus_num, self.device_num)
             .ok_or(VfsError::NotFound)?;
+        if generation != self.generation {
+            return Err(VfsError::NotFound);
+        }
         match cmd {
             USBDEVFS_CONNECTINFO => {
                 (arg as *mut UsbdevfsConnectInfo)
@@ -159,34 +209,20 @@ impl DeviceOps for UsbDeviceOps {
             }
             USBDEVFS_CONTROL => self
                 .manager
-                .snapshot_device_ioctl(current, self.bus_num, self.device_num, cmd, arg)
+                .snapshot_device_ioctl(
+                    current,
+                    self.bus_num,
+                    self.device_num,
+                    self.generation,
+                    cmd,
+                    arg,
+                )
                 .map_err(Into::into),
             _ => Err(VfsError::Unsupported),
         }
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
-    }
-
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
-        Some(self)
-    }
-}
-
-impl Pollable for UsbDeviceOps {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }

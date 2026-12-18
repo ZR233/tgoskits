@@ -1,6 +1,10 @@
+//! System timer abstraction and deadline programming.
+
 use core::time::Duration;
 
 use crate::ArchTrait;
+#[cfg(not(target_arch = "x86_64"))]
+use crate::SystimerArch;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -15,13 +19,19 @@ pub enum CounterStability {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
+/// Architectural timer selected for AArch64 kernel execution.
 pub enum ArchTimerMode {
+    /// EL1 physical timer (`CNTP`).
     El1Phys    = 0,
+    /// EL1 virtual timer (`CNTV`).
     El1Virt    = 1,
+    /// EL2 hypervisor physical timer (`CNTHP`).
     El2HypPhys = 2,
 }
 
 impl ArchTimerMode {
+    /// Decodes a stored wire value, mapping unknown values to
+    /// [`ArchTimerMode::El1Phys`].
     pub const fn from_raw(raw: u8) -> Self {
         match raw {
             1 => Self::El1Virt,
@@ -33,6 +43,12 @@ impl ArchTimerMode {
 
 static mut ARCH_TIMER_MODE: u8 = ArchTimerMode::El1Phys as u8;
 
+/// Selects the AArch64 timer mode for the current exception and firmware
+/// environment.
+///
+/// A kernel running in EL2 uses the EL2 physical timer. An EL1 kernel uses the
+/// EL1 physical timer when EL2 is available and the EL1 virtual timer
+/// otherwise.
 pub const fn select_aarch64_timer_mode(kernel_in_el2: bool, el2_available: bool) -> ArchTimerMode {
     if kernel_in_el2 {
         ArchTimerMode::El2HypPhys
@@ -43,6 +59,10 @@ pub const fn select_aarch64_timer_mode(kernel_in_el2: bool, el2_available: bool)
     }
 }
 
+/// Returns the FDT interrupt index for `mode`.
+///
+/// Values 1, 2, and 3 select the EL1 physical, EL1 virtual, and EL2 physical
+/// timer interrupts respectively.
 pub const fn aarch64_timer_irq_index(mode: ArchTimerMode) -> usize {
     match mode {
         ArchTimerMode::El1Phys => 1,
@@ -51,11 +71,15 @@ pub const fn aarch64_timer_irq_index(mode: ArchTimerMode) -> usize {
     }
 }
 
+/// Records the selected AArch64 timer mode for later boot and runtime queries.
+///
+/// The primary CPU must call this once before secondary CPUs start.
 pub fn set_aarch64_timer_mode(mode: ArchTimerMode) {
     // Written once by the primary CPU during early boot before secondary CPUs run.
     unsafe { ARCH_TIMER_MODE = mode as u8 };
 }
 
+/// Returns the AArch64 timer mode recorded during early boot.
 pub fn aarch64_timer_mode() -> ArchTimerMode {
     // After early boot this mode is read-only platform state.
     unsafe { ArchTimerMode::from_raw(ARCH_TIMER_MODE) }
@@ -70,62 +94,10 @@ pub(crate) fn resume_masked_level_oneshot(
     unmask_source();
 }
 
-#[cfg(any(target_arch = "aarch64", test))]
-pub(crate) mod aarch64_deadline {
-    #[cfg(any(not(feature = "hv"), test))]
-    pub(crate) mod el1 {
-        use super::super::ArchTimerMode;
-
-        pub(crate) trait TimerRegisters {
-            fn read_virtual_counter(&self) -> u64;
-            fn read_physical_counter(&self) -> u64;
-            fn write_virtual_compare(&self, deadline: u64);
-            fn write_physical_compare(&self, deadline: u64);
-        }
-
-        pub(crate) fn program_deadline(
-            registers: &impl TimerRegisters,
-            mode: ArchTimerMode,
-            deadline_ticks: u64,
-        ) {
-            match mode {
-                ArchTimerMode::El1Virt => registers.write_virtual_compare(
-                    deadline_ticks.max(registers.read_virtual_counter().saturating_add(1)),
-                ),
-                ArchTimerMode::El1Phys | ArchTimerMode::El2HypPhys => registers
-                    .write_physical_compare(
-                        deadline_ticks.max(registers.read_physical_counter().saturating_add(1)),
-                    ),
-            }
-        }
-
-        pub(crate) fn disarm(registers: &impl TimerRegisters, mode: ArchTimerMode) {
-            match mode {
-                ArchTimerMode::El1Virt => registers.write_virtual_compare(u64::MAX),
-                ArchTimerMode::El1Phys | ArchTimerMode::El2HypPhys => {
-                    registers.write_physical_compare(u64::MAX);
-                }
-            }
-        }
-    }
-
-    #[cfg(any(feature = "hv", test))]
-    pub(crate) mod el2 {
-        pub(crate) trait TimerRegisters {
-            fn read_physical_counter(&self) -> u64;
-            fn write_hyp_physical_compare(&self, deadline: u64);
-        }
-
-        pub(crate) fn program_deadline(registers: &impl TimerRegisters, deadline_ticks: u64) {
-            registers.write_hyp_physical_compare(
-                deadline_ticks.max(registers.read_physical_counter().saturating_add(1)),
-            );
-        }
-
-        pub(crate) fn disarm(registers: &impl TimerRegisters) {
-            registers.write_hyp_physical_compare(u64::MAX);
-        }
-    }
+/// Keeps platform clock-event deadlines ahead of the current raw counter.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+pub(crate) fn next_cpu_timer_deadline(now: u64, requested: u64) -> u64 {
+    requested.max(now.saturating_add(1))
 }
 
 #[cfg(any(target_arch = "riscv64", test))]
@@ -154,12 +126,15 @@ pub(crate) mod loongarch64_interval {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+/// Returns the time elapsed since boot as a [`Duration`].
 pub fn since_boot() -> Duration {
     elapsed()
 }
 
 /// Get the timer frequency in Hz.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn freq() -> usize {
     crate::arch::Arch::systimer_freq()
 }
@@ -172,14 +147,21 @@ pub fn ticks() -> usize {
 
 /// Reports whether scheduler users may sample the raw counter on any CPU.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn scheduler_clock_stability() -> CounterStability {
     crate::arch::Arch::systimer_stability()
 }
 
 /// Convert ticks to Duration.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn ticks_to_duration(ticks: usize) -> Duration {
-    let freq = freq();
+    ticks_to_duration_at_frequency(ticks, freq())
+}
+
+/// Converts ticks using the counter frequency supplied by its owner.
+#[inline]
+pub fn ticks_to_duration_at_frequency(ticks: usize, freq: usize) -> Duration {
     if freq == 0 {
         return Duration::ZERO;
     }
@@ -191,8 +173,14 @@ pub fn ticks_to_duration(ticks: usize) -> Duration {
 
 /// Convert Duration to ticks.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn duration_to_ticks(duration: Duration) -> usize {
-    let freq = freq();
+    duration_to_ticks_at_frequency(duration, freq())
+}
+
+/// Converts a duration using the counter frequency supplied by its owner.
+#[inline]
+pub fn duration_to_ticks_at_frequency(duration: Duration, freq: usize) -> usize {
     if freq == 0 {
         return 0;
     }
@@ -204,6 +192,7 @@ pub fn duration_to_ticks(duration: Duration) -> usize {
 
 /// Get the elapsed time since boot.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn elapsed() -> Duration {
     ticks_to_duration(ticks())
 }
@@ -212,13 +201,7 @@ pub fn elapsed() -> Duration {
 mod tests {
     use core::cell::Cell;
 
-    use super::{
-        aarch64_deadline::{
-            el1::{self, TimerRegisters as El1TimerRegisters},
-            el2::{self, TimerRegisters as El2TimerRegisters},
-        },
-        *,
-    };
+    use super::*;
 
     #[test]
     fn el2_kernel_uses_hyp_physical_timer() {
@@ -284,134 +267,10 @@ mod tests {
     }
 
     #[test]
-    fn el1_virtual_timer_programs_absolute_deadline() {
-        let registers = RecordingEl1TimerRegisters::new(17, 19);
-
-        el1::program_deadline(&registers, ArchTimerMode::El1Virt, 23);
-
-        assert_eq!(registers.virtual_compare.get(), Some(23));
-        assert_eq!(registers.physical_compare.get(), None);
-        assert_eq!(registers.virtual_counter_reads.get(), 1);
-        assert_eq!(registers.physical_counter_reads.get(), 0);
-    }
-
-    #[test]
-    fn el1_physical_timer_advances_past_deadline_to_next_tick() {
-        let registers = RecordingEl1TimerRegisters::new(17, 19);
-
-        el1::program_deadline(&registers, ArchTimerMode::El1Phys, 8);
-
-        assert_eq!(registers.virtual_compare.get(), None);
-        assert_eq!(registers.physical_compare.get(), Some(20));
-        assert_eq!(registers.virtual_counter_reads.get(), 0);
-        assert_eq!(registers.physical_counter_reads.get(), 1);
-    }
-
-    #[test]
-    fn el2_hyp_timer_advances_past_deadline_to_next_tick() {
-        let registers = RecordingEl2TimerRegisters::new(19);
-
-        el2::program_deadline(&registers, 8);
-
-        assert_eq!(registers.hyp_physical_compare.get(), Some(20));
-        assert_eq!(registers.physical_counter_reads.get(), 1);
-    }
-
-    #[test]
-    fn el1_timer_stop_discards_the_selected_comparator() {
-        let registers = RecordingEl1TimerRegisters::new(17, 19);
-
-        el1::disarm(&registers, ArchTimerMode::El1Virt);
-
-        assert_eq!(registers.virtual_compare.get(), Some(u64::MAX));
-        assert_eq!(registers.physical_compare.get(), None);
-
-        el1::disarm(&registers, ArchTimerMode::El1Phys);
-
-        assert_eq!(registers.physical_compare.get(), Some(u64::MAX));
-        assert_eq!(registers.virtual_counter_reads.get(), 0);
-        assert_eq!(registers.physical_counter_reads.get(), 0);
-    }
-
-    #[test]
-    fn el2_timer_stop_discards_the_hyp_comparator() {
-        let registers = RecordingEl2TimerRegisters::new(17);
-
-        el2::disarm(&registers);
-
-        assert_eq!(registers.hyp_physical_compare.get(), Some(u64::MAX));
-        assert_eq!(registers.physical_counter_reads.get(), 0);
-    }
-
-    struct RecordingEl1TimerRegisters {
-        virtual_counter: u64,
-        physical_counter: u64,
-        virtual_counter_reads: Cell<usize>,
-        physical_counter_reads: Cell<usize>,
-        virtual_compare: Cell<Option<u64>>,
-        physical_compare: Cell<Option<u64>>,
-    }
-
-    impl RecordingEl1TimerRegisters {
-        fn new(virtual_counter: u64, physical_counter: u64) -> Self {
-            Self {
-                virtual_counter,
-                physical_counter,
-                virtual_counter_reads: Cell::new(0),
-                physical_counter_reads: Cell::new(0),
-                virtual_compare: Cell::new(None),
-                physical_compare: Cell::new(None),
-            }
-        }
-    }
-
-    impl El1TimerRegisters for RecordingEl1TimerRegisters {
-        fn read_virtual_counter(&self) -> u64 {
-            self.virtual_counter_reads
-                .set(self.virtual_counter_reads.get() + 1);
-            self.virtual_counter
-        }
-
-        fn read_physical_counter(&self) -> u64 {
-            self.physical_counter_reads
-                .set(self.physical_counter_reads.get() + 1);
-            self.physical_counter
-        }
-
-        fn write_virtual_compare(&self, deadline: u64) {
-            self.virtual_compare.set(Some(deadline));
-        }
-
-        fn write_physical_compare(&self, deadline: u64) {
-            self.physical_compare.set(Some(deadline));
-        }
-    }
-
-    struct RecordingEl2TimerRegisters {
-        physical_counter: u64,
-        physical_counter_reads: Cell<usize>,
-        hyp_physical_compare: Cell<Option<u64>>,
-    }
-
-    impl RecordingEl2TimerRegisters {
-        fn new(physical_counter: u64) -> Self {
-            Self {
-                physical_counter,
-                physical_counter_reads: Cell::new(0),
-                hyp_physical_compare: Cell::new(None),
-            }
-        }
-    }
-
-    impl El2TimerRegisters for RecordingEl2TimerRegisters {
-        fn read_physical_counter(&self) -> u64 {
-            self.physical_counter_reads
-                .set(self.physical_counter_reads.get() + 1);
-            self.physical_counter
-        }
-
-        fn write_hyp_physical_compare(&self, deadline: u64) {
-            self.hyp_physical_compare.set(Some(deadline));
-        }
+    fn clock_event_deadlines_remain_ahead_of_the_counter() {
+        assert_eq!(next_cpu_timer_deadline(17, 23), 23);
+        assert_eq!(next_cpu_timer_deadline(19, 8), 20);
+        assert_eq!(next_cpu_timer_deadline(19, 19), 20);
+        assert_eq!(next_cpu_timer_deadline(u64::MAX, 0), u64::MAX);
     }
 }

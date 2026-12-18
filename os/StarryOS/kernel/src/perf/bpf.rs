@@ -10,6 +10,8 @@
 //! share one buffer.
 
 use alloc::sync::{Arc, Weak};
+#[cfg(all(test, axtest))]
+use core::sync::atomic::AtomicUsize;
 use core::{
     any::Any,
     fmt::Debug,
@@ -22,20 +24,25 @@ use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use kbpf_basic::{
-    linux_bpf::{perf_event_mmap_page, perf_event_sample_format},
+    linux_bpf::{perf_event_attr, perf_event_mmap_page, perf_event_sample_format},
     perf::{PerfProbeArgs, bpf::BpfPerfEvent},
 };
 use kprobe::PtRegs;
 use rbpf::EbpfVmRaw;
 
-use super::PerfEventOps;
+use super::{PerfEventOps, access::AuthorizedPerfTarget};
+#[cfg(target_arch = "aarch64")]
+use super::{
+    output::{PerfOutputScope, PerfRingOutput},
+    sideband::SystemSidebandSource,
+};
 #[cfg(target_arch = "x86_64")]
 use crate::perf::BPFJitMemory;
 use crate::{
     StarryError, StarryResult,
     ebpf::{BPF_HELPER_FUN_SET, error::BpfResultExt, prog::BpfProg},
     file::FileLike,
-    sync::IrqMutex,
+    sync::RawSpinLock,
     task::future::IrqNotify,
 };
 
@@ -68,20 +75,30 @@ impl BpfPerfEventState {
 /// and emits an IRQ-safe worker notification.
 #[derive(Clone)]
 pub(super) struct BpfPerfOutput {
-    state: Arc<IrqMutex<BpfPerfEventState>>,
+    state: Arc<RawSpinLock<BpfPerfEventState>>,
     poll_notify: Arc<IrqNotify>,
+    #[cfg(all(test, axtest))]
+    test_strong_count: Arc<RawSpinLock<Option<OutputOwnershipObservation>>>,
+}
+
+// Per-endpoint observation: no global hook or strong PerfEvent reference.
+#[cfg(all(test, axtest))]
+struct OutputOwnershipObservation {
+    event: Weak<super::PerfEvent>,
+    observed: Arc<AtomicUsize>,
 }
 
 /// Task-context readiness capability separated from mutable perf control.
 #[derive(Clone)]
 pub(super) struct BpfPerfPoll {
-    state: Arc<IrqMutex<BpfPerfEventState>>,
+    state: Arc<RawSpinLock<BpfPerfEventState>>,
     poll_ready: Arc<PollSet>,
 }
 
 impl Pollable for BpfPerfPoll {
     fn poll(&self) -> IoEvents {
-        if self.state.lock().inner.readable() {
+        let state = self.state.lock_irqsave();
+        if state.is_mapped() && state.inner.readable() {
             IoEvents::IN
         } else {
             IoEvents::empty()
@@ -110,9 +127,32 @@ impl Pollable for BpfPerfPoll {
 }
 
 impl BpfPerfOutput {
+    #[cfg(all(test, axtest))]
+    pub(super) fn observe_strong_count_for_test(
+        &self,
+        event: Weak<super::PerfEvent>,
+        observed: Arc<AtomicUsize>,
+    ) {
+        *self.test_strong_count.lock_irqsave() =
+            Some(OutputOwnershipObservation { event, observed });
+    }
+
+    /// Returns whether both handles name the same perf event's output.
+    pub(super) fn same_endpoint(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     pub(super) fn write_event(&self, data: &[u8]) -> StarryResult<()> {
+        #[cfg(all(test, axtest))]
+        if let Some(observation) = self.test_strong_count.lock_irqsave().as_ref() {
+            // The axtest reads this sample after its synchronous helper call.
+            observation
+                .observed
+                .store(observation.event.strong_count(), Ordering::Relaxed);
+        }
+
         let notify = {
-            let mut state = self.state.lock();
+            let mut state = self.state.lock_irqsave();
             if !state.is_mapped() {
                 return Ok(());
             }
@@ -130,7 +170,7 @@ impl BpfPerfOutput {
 /// non-sleeping output state plus a poll set so readers can wait for records.
 ///
 /// Ownership model: the user VMA owns the ringbuf pages via the strong
-/// `Arc<GlobalPage>` threaded into `DeviceMmap::Physical`'s retainer slot;
+/// `Arc<GlobalPage>` threaded into the shared mapping's backing owner;
 /// the shared output state keeps only a `Weak`. Consequences:
 ///
 /// * UAF safety — the pages outlive `close(perf_fd)` (which drops this
@@ -150,10 +190,16 @@ impl BpfPerfOutput {
 /// access is gated on [`BpfPerfEventState::is_mapped`]), so a dangling pointer
 /// left after the pages free is harmless.
 pub struct BpfPerfEventWrapper {
-    state: Arc<IrqMutex<BpfPerfEventState>>,
+    state: Arc<RawSpinLock<BpfPerfEventState>>,
     poll: BpfPerfPoll,
     poll_notify: Arc<IrqNotify>,
     poll_alive: Arc<AtomicBool>,
+    #[cfg(target_arch = "aarch64")]
+    sideband: Option<Arc<SystemSidebandSource>>,
+    #[cfg(target_arch = "aarch64")]
+    sideband_enable_at_open: bool,
+    #[cfg(target_arch = "aarch64")]
+    inert_tracking_output: bool,
 }
 
 impl BpfPerfEventWrapper {
@@ -163,7 +209,7 @@ impl BpfPerfEventWrapper {
         let poll_notify = Arc::new(IrqNotify::new());
         let poll_alive = Arc::new(AtomicBool::new(true));
         start_bpf_perf_notify_worker(poll_ready.clone(), poll_notify.clone(), poll_alive.clone());
-        let state = Arc::new(IrqMutex::new(BpfPerfEventState { inner, pages: None }));
+        let state = Arc::new(RawSpinLock::new(BpfPerfEventState { inner, pages: None }));
         Self {
             poll: BpfPerfPoll {
                 state: Arc::clone(&state),
@@ -172,13 +218,41 @@ impl BpfPerfEventWrapper {
             state,
             poll_notify,
             poll_alive,
+            #[cfg(target_arch = "aarch64")]
+            sideband: None,
+            #[cfg(target_arch = "aarch64")]
+            sideband_enable_at_open: false,
+            #[cfg(target_arch = "aarch64")]
+            inert_tracking_output: false,
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn with_system_sideband(mut self, owner_cpu: usize, attr: &perf_event_attr) -> Self {
+        self.sideband_enable_at_open = attr.disabled() == 0;
+        self.sideband = SystemSidebandSource::register(
+            owner_cpu,
+            attr.sample_type,
+            attr.sample_id_all() != 0,
+            attr.comm() != 0,
+            attr.mmap2() != 0 || attr.mmap() != 0,
+            attr.task() != 0,
+        );
+        self
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn with_inert_tracking_output(mut self) -> Self {
+        self.inert_tracking_output = true;
+        self
     }
 
     pub(super) fn output_handle(&self) -> BpfPerfOutput {
         BpfPerfOutput {
             state: Arc::clone(&self.state),
             poll_notify: Arc::clone(&self.poll_notify),
+            #[cfg(all(test, axtest))]
+            test_strong_count: Arc::new(RawSpinLock::new(None)),
         }
     }
 
@@ -189,6 +263,10 @@ impl BpfPerfEventWrapper {
 
 impl Drop for BpfPerfEventWrapper {
     fn drop(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(sideband) = &self.sideband {
+            sideband.set_enabled(false);
+        }
         self.poll_alive.store(false, Ordering::Release);
         self.poll_notify.notify();
     }
@@ -199,17 +277,18 @@ fn start_bpf_perf_notify_worker(
     poll_notify: Arc<IrqNotify>,
     poll_alive: Arc<AtomicBool>,
 ) {
-    crate::task::spawn_kernel_thread(
-        move || loop {
-            poll_notify.wait();
-            if !poll_alive.load(Ordering::Acquire) {
-                break;
+    crate::task::kernel_thread_builder("bpf-perf-notify".into())
+        .spawn(move || {
+            loop {
+                poll_notify.wait();
+                if !poll_alive.load(Ordering::Acquire) {
+                    break;
+                }
+                // Ring data is written before the deferred poll wake.
+                unsafe { poll_ready.wake(IoEvents::IN) };
             }
-            // Ring data is written before the deferred poll wake.
-            unsafe { poll_ready.wake(IoEvents::IN) };
-        },
-        "bpf-perf-notify".into(),
-    );
+        })
+        .expect("failed to spawn kernel thread");
 }
 
 impl Debug for BpfPerfEventWrapper {
@@ -219,13 +298,39 @@ impl Debug for BpfPerfEventWrapper {
 }
 
 impl PerfEventOps for BpfPerfEventWrapper {
+    fn finish_open(&mut self) -> StarryResult<()> {
+        // The generic fd constructor has assigned the event ID by this point.
+        // Publish eager tracking only after that identity is initialized.
+        #[cfg(target_arch = "aarch64")]
+        if let Some(sideband) = &self.sideband {
+            sideband.set_enabled(self.sideband_enable_at_open);
+        }
+        Ok(())
+    }
+
     fn enable(&mut self) -> StarryResult<()> {
-        self.state.lock().inner.enable().into_starry_result()?;
+        self.state
+            .lock_irqsave()
+            .inner
+            .enable()
+            .into_starry_result()?;
+        #[cfg(target_arch = "aarch64")]
+        if let Some(sideband) = &self.sideband {
+            sideband.set_enabled(true);
+        }
         Ok(())
     }
 
     fn disable(&mut self) -> StarryResult<()> {
-        self.state.lock().inner.disable().into_starry_result()?;
+        #[cfg(target_arch = "aarch64")]
+        if let Some(sideband) = &self.sideband {
+            sideband.set_enabled(false);
+        }
+        self.state
+            .lock_irqsave()
+            .inner
+            .disable()
+            .into_starry_result()?;
         Ok(())
     }
 
@@ -233,8 +338,49 @@ impl PerfEventOps for BpfPerfEventWrapper {
         self
     }
 
-    fn device_mmap(&mut self, len: usize) -> StarryResult<(PhysAddr, Arc<dyn Any + Send + Sync>)> {
-        if self.state.lock().is_mapped() {
+    fn set_sample_id(&mut self, id: u64) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(sideband) = &self.sideband {
+            sideband.set_sample_id(id);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = id;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn output_scope(&mut self) -> Option<PerfOutputScope> {
+        self.sideband.as_ref().map(|source| source.output_scope())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn redirect_output(&mut self, output: PerfRingOutput) -> StarryResult<()> {
+        let source = self.sideband.as_ref().ok_or(StarryError::InvalidInput)?;
+        source.set_redirect(Some(output));
+        Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn detach_output(&mut self) -> StarryResult<()> {
+        let Some(source) = self.sideband.as_ref() else {
+            return self
+                .inert_tracking_output
+                .then_some(())
+                .ok_or(StarryError::InvalidInput);
+        };
+        source.set_redirect(None);
+        Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn accepts_output_noop(&mut self) -> bool {
+        self.inert_tracking_output
+    }
+
+    fn device_mmap(
+        &mut self,
+        len: usize,
+    ) -> StarryResult<(PhysAddr, Arc<dyn Any + Send + Sync>)> {
+        if self.state.lock_irqsave().is_mapped() {
             // Linux allows only one live mmap per perf event fd; a second
             // mapping while the first is alive would orphan it. A stale
             // `Weak` from an abandoned or munmap'd previous attempt does not
@@ -258,7 +404,7 @@ impl PerfEventOps for BpfPerfEventWrapper {
         let paddr = virt_to_phys(kvirt);
         let pages = Arc::new(pages);
 
-        let mut state = self.state.lock();
+        let mut state = self.state.lock_irqsave();
         if state.is_mapped() {
             return Err(StarryError::ResourceBusy);
         }
@@ -276,7 +422,7 @@ impl PerfEventOps for BpfPerfEventWrapper {
             core::ptr::addr_of_mut!((*header).compat_version).write(0);
         }
         // Keep only a `Weak`; hand the sole strong ref to the caller, which
-        // threads it into `DeviceMmap::Physical`'s retainer so the user VMA
+        // threads it into the shared mapping's backing owner so the user VMA
         // pins these frames until `munmap`/exit even if the perf fd (and this
         // wrapper) is closed first. Because the wrapper does not retain a
         // strong ref, an mmap that is abandoned or fails before a VMA adopts
@@ -321,6 +467,25 @@ pub fn perf_event_open_bpf(args: PerfProbeArgs) -> BpfPerfEventWrapper {
         Some(perf_event_sample_format::PERF_SAMPLE_RAW)
     );
     BpfPerfEventWrapper::new(BpfPerfEvent::new(args))
+}
+
+/// Builds the side-band-only DUMMY event used by upstream `perf record`.
+pub fn perf_event_open_tracking(
+    args: PerfProbeArgs,
+    attr: &perf_event_attr,
+    target: &AuthorizedPerfTarget,
+) -> BpfPerfEventWrapper {
+    let wrapper = BpfPerfEventWrapper::new(BpfPerfEvent::new(args));
+    #[cfg(target_arch = "aarch64")]
+    if let AuthorizedPerfTarget::Cpu(cpu) = target {
+        return wrapper.with_system_sideband(cpu.as_usize(), attr);
+    }
+    #[cfg(target_arch = "aarch64")]
+    return wrapper.with_inert_tracking_output();
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (attr, target);
+    #[cfg(not(target_arch = "aarch64"))]
+    wrapper
 }
 
 /// A loaded BPF program bundled with an `rbpf` interpreter that borrows

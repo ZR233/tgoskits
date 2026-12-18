@@ -1,15 +1,13 @@
 //! Runtime-owned address-space tokens and per-CPU active-mm state.
 
 use alloc::{boxed::Box, sync::Arc};
-#[cfg(feature = "uspace")]
-use core::sync::atomic::AtomicBool;
 #[cfg(feature = "qperf-metrics")]
 use core::sync::atomic::AtomicU64;
 use core::{
     marker::PhantomData,
     mem::align_of,
     ptr,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 
 use ax_hal::percpu::CpuPin;
@@ -160,6 +158,22 @@ pub struct AddressSpaceCpuState {
     root: usize,
     active_mask: ActiveCpuMask,
     membarrier_bits: AtomicU32,
+    lazy_reclaim_requested: AtomicBool,
+    #[cfg(feature = "fault-injection")]
+    lazy_reclaim_test_cpu: AtomicUsize,
+    #[cfg(feature = "fault-injection")]
+    lazy_reclaim_test_attempts: AtomicUsize,
+    #[cfg(feature = "fault-injection")]
+    lazy_reclaim_test_completed_cpu: AtomicUsize,
+    #[cfg(any(
+        test,
+        all(
+            feature = "uspace",
+            not(feature = "host-test"),
+            any(feature = "ipi", feature = "wake-ipi")
+        )
+    ))]
+    lazy_reclaim_failures_reported: AtomicUsize,
 }
 
 enum ActiveCpuMask {
@@ -174,6 +188,22 @@ impl AddressSpaceCpuState {
             root: root.as_usize(),
             active_mask: ActiveCpuMask::Runtime(AtomicUsize::new(0)),
             membarrier_bits: AtomicU32::new(0),
+            lazy_reclaim_requested: AtomicBool::new(false),
+            #[cfg(feature = "fault-injection")]
+            lazy_reclaim_test_cpu: AtomicUsize::new(usize::MAX),
+            #[cfg(feature = "fault-injection")]
+            lazy_reclaim_test_attempts: AtomicUsize::new(0),
+            #[cfg(feature = "fault-injection")]
+            lazy_reclaim_test_completed_cpu: AtomicUsize::new(usize::MAX),
+            #[cfg(any(
+                test,
+                all(
+                    feature = "uspace",
+                    not(feature = "host-test"),
+                    any(feature = "ipi", feature = "wake-ipi")
+                )
+            ))]
+            lazy_reclaim_failures_reported: AtomicUsize::new(0),
         }
     }
 
@@ -184,6 +214,22 @@ impl AddressSpaceCpuState {
             root: root.as_usize(),
             active_mask: ActiveCpuMask::Mm(active_mask),
             membarrier_bits: AtomicU32::new(0),
+            lazy_reclaim_requested: AtomicBool::new(false),
+            #[cfg(feature = "fault-injection")]
+            lazy_reclaim_test_cpu: AtomicUsize::new(usize::MAX),
+            #[cfg(feature = "fault-injection")]
+            lazy_reclaim_test_attempts: AtomicUsize::new(0),
+            #[cfg(feature = "fault-injection")]
+            lazy_reclaim_test_completed_cpu: AtomicUsize::new(usize::MAX),
+            #[cfg(any(
+                test,
+                all(
+                    feature = "uspace",
+                    not(feature = "host-test"),
+                    any(feature = "ipi", feature = "wake-ipi")
+                )
+            ))]
+            lazy_reclaim_failures_reported: AtomicUsize::new(0),
         }
     }
 
@@ -200,6 +246,129 @@ impl AddressSpaceCpuState {
         match &self.active_mask {
             ActiveCpuMask::Runtime(mask) => mask.load(Ordering::Acquire),
             ActiveCpuMask::Mm(mask) => mask.load(Ordering::Acquire),
+        }
+    }
+
+    /// Requests removal of this MM from CPUs borrowing it for kernel threads.
+    ///
+    /// This allocation-free request is permanent. It does not revoke a task's
+    /// selected user MM or acknowledge completion: the ordinary activation
+    /// counters become quiescent only after each CPU switches roots and flushes
+    /// its translations. Call after ending user/pinned continuation ownership
+    /// when teardown must progress without another user task being scheduled.
+    /// Notification failure retains both the request and all CPU leases. Each
+    /// call retries the physical kick, including a previous coalesced send whose
+    /// original sender later failed. The MM owner must retry from a bounded
+    /// worker until its activation counters drain; delivery is never an
+    /// acknowledgement of root replacement.
+    pub fn request_lazy_reclaim(&self) {
+        self.request_lazy_reclaim_with(|| {
+            #[cfg(all(feature = "uspace", not(any(test, feature = "host-test"))))]
+            {
+                #[cfg(any(feature = "ipi", feature = "wake-ipi"))]
+                {
+                    // notify_cpu may select a self-directed physical IPI. Keep
+                    // that CPU identity stable until all sends have completed.
+                    let _preempt = crate::task::sync::PreemptGuard::new();
+                    self.notify_lazy_reclaim_cpus(|cpu| {
+                        #[cfg(feature = "fault-injection")]
+                        if self.lazy_reclaim_test_cpu.load(Ordering::Acquire) == cpu.0
+                            && self
+                                .lazy_reclaim_test_attempts
+                                .fetch_add(1, Ordering::AcqRel)
+                                == 0
+                        {
+                            return Err(ax_hal::irq::IrqError::Timeout);
+                        }
+                        ax_ipi::notify_cpu(cpu).map(|_| ())
+                    });
+                }
+                #[cfg(not(any(feature = "ipi", feature = "wake-ipi")))]
+                {
+                    // SMP enables wake-ipi. A UP runtime consumes the same
+                    // request locally, without an interrupt transport.
+                    let _irq = crate::task::sync::IrqSaveGuard::new();
+                    reclaim_current_lazy_address_space();
+                }
+            }
+        });
+    }
+
+    /// Fails only this MM's first lazy-reclaim notification to `cpu`.
+    /// Scheduler, console and other MM notifications retain their real path.
+    #[cfg(feature = "fault-injection")]
+    pub fn fail_first_lazy_reclaim_for_test(&self, cpu: usize) -> Result<(), TaskError> {
+        if cpu >= crate::CPU_CAPACITY {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        self.lazy_reclaim_test_cpu
+            .compare_exchange(usize::MAX, cpu, Ordering::Release, Ordering::Relaxed)
+            .map(|_| ())
+            .map_err(|_| TaskError::InvalidConfiguration)
+    }
+
+    /// Returns actual notification attempts for the configured MM/CPU pair.
+    #[cfg(feature = "fault-injection")]
+    pub fn lazy_reclaim_attempts_for_test(&self) -> usize {
+        self.lazy_reclaim_test_attempts.load(Ordering::Acquire)
+    }
+
+    /// Observes the IPI consumer after real root replacement, full TLB flush
+    /// and activation/runtime lease release on the configured CPU.
+    #[cfg(feature = "fault-injection")]
+    pub fn lazy_reclaim_completed_for_test(&self, cpu: usize) -> bool {
+        self.lazy_reclaim_test_completed_cpu.load(Ordering::Acquire) == cpu
+    }
+
+    fn request_lazy_reclaim_with(&self, kick: impl FnOnce()) {
+        // Publishing logical intent and requesting physical delivery are
+        // separate obligations. In particular, an earlier Ok(Coalesced)
+        // cannot discharge the latter on behalf of a failed sender.
+        self.lazy_reclaim_requested.store(true, Ordering::Release);
+        kick();
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "uspace",
+            not(feature = "host-test"),
+            any(feature = "ipi", feature = "wake-ipi")
+        )
+    ))]
+    fn notify_lazy_reclaim_cpus(
+        &self,
+        mut notify: impl FnMut(ax_hal::irq::CpuId) -> Result<(), ax_hal::irq::IrqError>,
+    ) {
+        let mut cpus = self.active_mask();
+        while cpus != 0 {
+            let cpu = cpus.trailing_zeros() as usize;
+            cpus &= cpus - 1;
+            match notify(ax_hal::irq::CpuId(cpu)) {
+                Ok(()) | Err(ax_hal::irq::IrqError::CpuOffline) => {}
+                // Retain ownership until root replacement, even if a send
+                // coalesced with another sender which subsequently failed.
+                // Report at most once per MM/CPU; the owner's retry worker may
+                // keep trying indefinitely after a permanent controller fault.
+                Err(error) => {
+                    if self
+                        .lazy_reclaim_failures_reported
+                        .fetch_or(1usize << cpu, Ordering::Relaxed)
+                        & (1usize << cpu)
+                        != 0
+                    {
+                        continue;
+                    }
+                    // Ordinary logging can recurse into the failed transport.
+                    // The serial owner's local timeout drains this diagnostic.
+                    let _ = crate::serial::try_publish_deferred_record(
+                        ax_log::RecordMeta::log(),
+                        format_args!(
+                            "lazy MM reclaim notification to CPU {cpu} failed: {error:?}\n"
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -263,8 +432,10 @@ impl TaskAddressSpace {
     pub fn new(root: PhysAddr, owner: impl Send + Sync + 'static) -> Result<Self, TaskError> {
         Self::new_with_owner(
             root,
-            Arc::new(AddressSpaceCpuState::new(root)),
-            Box::new(RetainedTaskAddressSpaceOwner(owner)),
+            super::allocation::try_arc(AddressSpaceCpuState::new(root))
+                .map_err(|status| TaskError::RuntimeFailure(status as u32))?,
+            super::allocation::try_box(RetainedTaskAddressSpaceOwner(owner))
+                .map_err(|status| TaskError::RuntimeFailure(status as u32))?,
         )
     }
 
@@ -283,11 +454,12 @@ impl TaskAddressSpace {
         Self::new_with_owner(
             root,
             cpu_state,
-            Box::new(DetachableTaskAddressSpaceOwner {
+            super::allocation::try_box(DetachableTaskAddressSpaceOwner {
                 owner,
                 detached: core::sync::atomic::AtomicBool::new(false),
                 detach,
-            }),
+            })
+            .map_err(|status| TaskError::RuntimeFailure(status as u32))?,
         )
     }
 
@@ -301,7 +473,8 @@ impl TaskAddressSpace {
         Self::new_with_owner(
             root,
             cpu_state,
-            Box::new(ManagedTaskAddressSpaceOwner(owner)),
+            super::allocation::try_box(ManagedTaskAddressSpaceOwner(owner))
+                .map_err(|status| TaskError::RuntimeFailure(status as u32))?,
         )
     }
 
@@ -310,21 +483,27 @@ impl TaskAddressSpace {
         cpu_state: Arc<AddressSpaceCpuState>,
         owner: Box<dyn TaskAddressSpaceOwner>,
     ) -> Result<Self, TaskError> {
+        #[cfg(feature = "fault-injection")]
+        if super::creation_probe::record(super::creation_probe::CreationEvent::Mm) {
+            return Err(TaskError::RuntimeFailure(RuntimeStatus::NoMemory as u32));
+        }
         if root.as_usize() == 0 || !cpu_state.matches_root(root) {
             return Err(TaskError::InvalidRuntimeHandle);
         }
-        let address_space = Box::new(RuntimeAddressSpace {
+        let address_space = super::allocation::try_box(RuntimeAddressSpace {
             active_leases: AtomicUsize::new(0),
             reclaim_waiting: AtomicUsize::new(0),
             cpu_state,
             _owner: owner,
-        });
+        })
+        .map_err(|status| TaskError::RuntimeFailure(status as u32))?;
         let raw = Box::into_raw(address_space).expose_provenance();
         // SAFETY: the fresh allocation transfers its unique destruction right
         // into this move-only token.
         Ok(Self(Some(unsafe { AddressSpaceToken::from_raw(raw) })))
     }
 
+    #[cfg(any(feature = "uspace", test))]
     pub(super) fn handle(&self) -> AddressSpaceHandle {
         self.0
             .as_ref()
@@ -376,6 +555,11 @@ impl Drop for TaskAddressSpace {
 #[ax_percpu::def_percpu]
 static ACTIVE_ADDRESS_SPACE: usize = 0;
 
+/// Published with the selected task/root transition under local IRQ exclusion.
+#[ax_percpu::def_percpu]
+#[cfg(feature = "uspace")]
+static ACTIVE_MM_IS_LAZY: bool = false;
+
 #[ax_percpu::def_percpu]
 #[cfg(feature = "uspace")]
 static ACTIVE_MM_ACTIVATION: Option<SchedulerAddressSpaceActivation> = None;
@@ -385,7 +569,7 @@ fn replace_active_activation(
     pin: &CpuPin<'_>,
     next: Option<SchedulerAddressSpaceActivation>,
 ) -> Option<SchedulerAddressSpaceActivation> {
-    debug_assert!(!ax_hal::asm::irqs_enabled());
+    debug_assert!(!ax_cpu::interrupt::irqs_enabled());
     // SAFETY: the root-switch transaction holds local IRQ exclusion. This
     // CPU-only slot has no remote readers, and the mutable borrow cannot escape.
     unsafe {
@@ -397,10 +581,54 @@ fn replace_active_activation(
 }
 
 #[cfg(feature = "uspace")]
-fn install_mm_identity(installed: ax_hal::context::InstalledAddressSpace) {
-    // SAFETY: the prepared/active lease owns the root, and the caller keeps IRQs
-    // disabled from CPU-footprint publication through active-lease publication.
-    unsafe { ax_hal::asm::install_user_address_space(installed) };
+fn install_mm_identity(
+    installed: ax_hal::context::InstalledAddressSpace,
+    current_root: usize,
+    transition: HardwareAddressSpaceTransition,
+) {
+    #[cfg(target_arch = "aarch64")]
+    let restore_lazy = transition == HardwareAddressSpaceTransition::SameAddressSpace
+        && current_root == 0
+        && installed.hardware_tag() != 0
+        && u32::from(installed.hardware_tag()) < ax_cpu::mmu::address_space_tag_capacity();
+    #[cfg(not(target_arch = "aarch64"))]
+    let restore_lazy = {
+        let _ = (current_root, transition);
+        false
+    };
+    if restore_lazy {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: the retained activation owns this same logical mm. The
+            // runtime's lazy entry installed reserved ASID zero. User leaves
+            // are non-global; retained entries still belong to this same mm,
+            // and no different user mm has run here since. Its active target
+            // bit stayed published for synchronous mapping shootdowns.
+            // A lease alone does not reserve a numeric ASID: different-mm
+            // installations must still invalidate the incoming tag below.
+            ax_cpu::barrier::synchronize_page_table_writes();
+            // SAFETY: the retained-root proof above excludes accesses through
+            // a retired lower mapping; the lease and local IRQ exclusion persist.
+            unsafe { ax_cpu::mmu::El1::write_user_address_space(installed.hardware()) };
+            ax_cpu::barrier::instruction_sync();
+        }
+    } else {
+        #[cfg(target_arch = "aarch64")]
+        if current_root != 0
+            && ax_cpu::mmu::El1::read_user_address_space().hardware_tag() == 0
+            && installed.hardware_tag() != 0
+        {
+            // A direct FullFlush-to-tagged switch leaves the old non-global
+            // ASID-zero entries behind: invalidating only the incoming tag
+            // would let a later lazy kernel thread reuse those translations
+            // with the reserved lower root. This mixed-mode transition is
+            // uncommon; invalidate before installing the tagged identity.
+            ax_cpu::mmu::flush_tlb(None);
+        }
+        // SAFETY: the prepared/active lease owns the root, and the caller keeps IRQs
+        // disabled from CPU-footprint publication through active-lease publication.
+        unsafe { ax_cpu::mmu::install_user_address_space(installed.hardware()) };
+    }
     #[cfg(feature = "qperf-metrics")]
     ACTIVE_MM_HARDWARE_ROOT_WRITES.fetch_add(1, Ordering::Relaxed);
 }
@@ -442,7 +670,7 @@ fn offline_kernel_root() -> usize {
 
 #[cfg(feature = "uspace")]
 pub(super) fn current_hardware_root() -> usize {
-    ax_hal::asm::read_user_page_table().as_usize()
+    ax_cpu::mmu::read_user_page_table().as_usize()
 }
 
 #[cfg(feature = "uspace")]
@@ -494,7 +722,7 @@ fn install_hardware_root(root: usize, transition: HardwareAddressSpaceTransition
         let root = ax_memory_addr::PhysAddr::from(root);
         // SAFETY: callers retain local IRQ exclusion for the complete active-mm
         // transaction.
-        unsafe { ax_hal::asm::write_user_page_table(root) };
+        unsafe { ax_cpu::mmu::write_user_page_table(root) };
         #[cfg(feature = "qperf-metrics")]
         ACTIVE_MM_HARDWARE_ROOT_WRITES.fetch_add(1, Ordering::Relaxed);
         // Linux reloads CR3 when the logical mm changes even if a reclaimed
@@ -503,18 +731,38 @@ fn install_hardware_root(root: usize, transition: HardwareAddressSpaceTransition
         // architecture backends only update their root register and require an
         // explicit invalidation for the same identity transition.
         #[cfg(not(target_arch = "x86_64"))]
-        ax_hal::asm::flush_tlb(None);
+        ax_cpu::mmu::flush_tlb(None);
     }
 }
 
 #[cfg(feature = "uspace")]
-fn enter_lazy_kernel_address_space() {
-    // Linux's current x86, RISC-V and LoongArch enter_lazy_tlb paths retain the
-    // loaded user root and only change scheduler/ASID bookkeeping. AArch64
-    // installs its reserved lower root so a kernel thread cannot use the
-    // previous task's user mappings.
+fn enter_lazy_kernel_address_space(has_active_mm: bool) {
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = has_active_mm;
+    // The other architectures retain the loaded root during kernel execution.
     #[cfg(target_arch = "aarch64")]
-    install_hardware_root(0, HardwareAddressSpaceTransition::DifferentAddressSpace);
+    {
+        let current = ax_cpu::mmu::El1::read_user_address_space();
+        if has_active_mm {
+            if current.root().as_usize() == 0 && current.hardware_tag() == 0 {
+                return;
+            }
+            if current.hardware_tag() != 0 {
+                // SAFETY: IRQ exclusion covers this transition. All user leaves
+                // are non-global, so reserved ASID zero excludes their cached
+                // translations. The active-mm lease and shootdown target remain
+                // published until a different user mm is installed or CPU offline.
+                unsafe { ax_cpu::mmu::write_user_page_table(PhysAddr::from_usize(0)) };
+                ax_cpu::barrier::instruction_sync();
+                #[cfg(feature = "qperf-metrics")]
+                ACTIVE_MM_HARDWARE_ROOT_WRITES.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        // Untagged users need a real flush before kernel execution. Keep the
+        // initial no-active-mm flush as well, including any boot translations.
+        install_hardware_root(0, HardwareAddressSpaceTransition::DifferentAddressSpace);
+    }
 }
 
 #[cfg(feature = "uspace")]
@@ -621,7 +869,7 @@ impl PreparedAddressSpaceSwitch<'_, '_> {
         match self.phase {
             #[cfg(feature = "uspace")]
             AddressSpaceTransitionPhase::CurrentTask => assert!(
-                !ax_hal::asm::irqs_enabled(),
+                !ax_cpu::interrupt::irqs_enabled(),
                 "current-task address-space commit requires local IRQ exclusion"
             ),
             AddressSpaceTransitionPhase::ContextSwitch => {}
@@ -645,17 +893,40 @@ impl PreparedAddressSpaceSwitch<'_, '_> {
                 {
                     #[cfg(feature = "qperf-metrics")]
                     ACTIVE_MM_KERNEL_LAZY_ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
-                    enter_lazy_kernel_address_space();
+                    ACTIVE_MM_IS_LAZY.write_current(pin, true);
+                    enter_lazy_kernel_address_space(self.previous_raw != 0);
+                    if self.previous.is_some_and(|previous| {
+                        previous
+                            .cpu_state
+                            .lazy_reclaim_requested
+                            .load(Ordering::Acquire)
+                    }) {
+                        let reclaim_ready = release_active_address_space(pin);
+                        if reclaim_ready {
+                            route_reclaim_notification(
+                                self.phase,
+                                || {
+                                    CONTEXT_SWITCH_RECLAIM_READY.with_current(pin, |pending| {
+                                        assert!(!pending.swap(true, Ordering::AcqRel));
+                                    })
+                                },
+                                ax_task::runtime::resource::notify_address_space_reclaim,
+                            );
+                        }
+                    }
                 }
             }
             #[cfg(all(feature = "uspace", not(target_arch = "aarch64")))]
-            PreparedAddressSpaceAction::SameUser => {}
+            PreparedAddressSpaceAction::SameUser => {
+                ACTIVE_MM_IS_LAZY.write_current(pin, false);
+            }
             #[cfg(feature = "uspace")]
             PreparedAddressSpaceAction::User {
                 next_raw,
                 next,
                 mut activation,
             } => {
+                ACTIVE_MM_IS_LAZY.write_current(pin, false);
                 let cpu_id = pin.area().cpu_index().as_usize();
                 let installed = activation
                     .as_ref()
@@ -681,12 +952,9 @@ impl PreparedAddressSpaceSwitch<'_, '_> {
                     next,
                     |root, transition| {
                         if let Some(installed) = installed {
-                            if hardware_root_install_required(
-                                current_hardware_root(),
-                                root,
-                                transition,
-                            ) {
-                                install_mm_identity(installed);
+                            let current_root = current_hardware_root();
+                            if hardware_root_install_required(current_root, root, transition) {
+                                install_mm_identity(installed, current_root, transition);
                             }
                         } else {
                             install_hardware_root(root, transition);
@@ -730,6 +998,8 @@ pub(super) fn prepare_runtime_address_space_switch<'pin, 'cpu>(
     same_address_space: bool,
     phase: AddressSpaceTransitionPhase,
 ) -> Result<PreparedAddressSpaceSwitch<'pin, 'cpu>, RuntimeStatus> {
+    #[cfg(feature = "fault-injection")]
+    super::creation_probe::record_mm_switch(!previous_selected.is_none(), !next_selected.is_none());
     #[cfg(feature = "uspace")]
     let pin = _pin;
     #[cfg(feature = "uspace")]
@@ -877,37 +1147,86 @@ pub(super) fn prepare_runtime_address_space_switch<'pin, 'cpu>(
     }
 }
 
-pub(super) fn release_current_active_address_space() {
-    #[cfg(feature = "uspace")]
+#[cfg(feature = "uspace")]
+fn release_active_address_space(pin: &CpuPin<'_>) -> bool {
+    debug_assert!(!ax_cpu::interrupt::irqs_enabled());
+    let previous_raw = ACTIVE_ADDRESS_SPACE.read_current(pin);
+    if previous_raw == 0 {
+        return false;
+    }
+    install_hardware_root(
+        offline_kernel_root(),
+        HardwareAddressSpaceTransition::DifferentAddressSpace,
+    );
+    // Invalidate every local tag before dropping the MM's CPU lease,
+    // including entries retained across AArch64's lazy ASID-zero root.
+    ax_cpu::mmu::flush_tlb(None);
+    if let Some(activation) = replace_active_activation(pin, None) {
+        activation.release(AddressSpaceSwitchProof::new(
+            pin.area().cpu_index().as_usize(),
+        ));
+    }
+    ACTIVE_ADDRESS_SPACE.write_current(pin, 0);
+    // SAFETY: the CPU-local handle retains its active runtime lease
+    // until release_active_cpu below. IRQ exclusion prevents a switch.
+    let previous = unsafe { AddressSpaceHandle::from_raw(previous_raw) };
+    let previous = runtime_address_space(previous)
+        .unwrap_or_else(|_| panic!("CPU retained a stale active address space"));
+    previous
+        .cpu_state
+        .deactivate(pin.area().cpu_index().as_usize());
+    #[cfg(feature = "qperf-metrics")]
+    ACTIVE_MM_LEASE_DEACTIVATIONS.fetch_add(1, Ordering::Relaxed);
+    release_active_cpu(previous)
+}
+
+/// Consumes an MM retirement request on a CPU already executing a kernel task.
+/// Called after the shared IPI edge is claimed, with local IRQs disabled.
+#[cfg(feature = "uspace")]
+pub(crate) fn reclaim_current_lazy_address_space() {
+    debug_assert!(!ax_cpu::interrupt::irqs_enabled());
+    // SAFETY: IRQ exclusion pins the current CPU and serializes both CPU-local
+    // publications with task/root transitions. No remote MM pointer is used.
     let reclaim_ready = unsafe {
         with_current_cpu_pin(|pin| {
-            let previous_raw = ACTIVE_ADDRESS_SPACE.read_current(pin);
-            if previous_raw == 0 {
+            if !ACTIVE_MM_IS_LAZY.read_current(pin) {
                 return false;
             }
-            install_hardware_root(
-                offline_kernel_root(),
-                HardwareAddressSpaceTransition::DifferentAddressSpace,
-            );
-            // CPU offline invalidates every local tag before retiring its MM.
-            ax_hal::asm::flush_tlb(None);
-            if let Some(activation) = replace_active_activation(pin, None) {
-                activation.release(AddressSpaceSwitchProof::new(
-                    pin.area().cpu_index().as_usize(),
-                ));
+            let raw = ACTIVE_ADDRESS_SPACE.read_current(pin);
+            if raw == 0 {
+                return false;
             }
-            ACTIVE_ADDRESS_SPACE.write_current(pin, 0);
-            let previous = AddressSpaceHandle::from_raw(previous_raw);
-            let previous = runtime_address_space(previous)
-                .unwrap_or_else(|_| panic!("offline CPU retained a stale active address space"));
-            previous
+            // SAFETY: the published CPU lease keeps this runtime token alive.
+            let active = AddressSpaceHandle::from_raw(raw);
+            let active =
+                runtime_address_space(active).expect("lazy CPU must retain a live runtime token");
+            if !active
                 .cpu_state
-                .deactivate(pin.area().cpu_index().as_usize());
-            #[cfg(feature = "qperf-metrics")]
-            ACTIVE_MM_LEASE_DEACTIVATIONS.fetch_add(1, Ordering::Relaxed);
-            release_active_cpu(previous)
+                .lazy_reclaim_requested
+                .load(Ordering::Acquire)
+            {
+                return false;
+            }
+            #[cfg(feature = "fault-injection")]
+            let test_state = Arc::clone(&active.cpu_state);
+            let ready = release_active_address_space(pin);
+            #[cfg(feature = "fault-injection")]
+            test_state
+                .lazy_reclaim_test_completed_cpu
+                .store(pin.area().cpu_index().as_usize(), Ordering::Release);
+            ready
         })
     };
+    if reclaim_ready {
+        ax_task::runtime::resource::notify_address_space_reclaim();
+    }
+}
+
+pub(super) fn release_current_active_address_space() {
+    // SAFETY: CPU offline holds local IRQ exclusion through root replacement
+    // and removal of its last published active-mm lease.
+    #[cfg(feature = "uspace")]
+    let reclaim_ready = unsafe { with_current_cpu_pin(release_active_address_space) };
     #[cfg(feature = "uspace")]
     if reclaim_ready {
         ax_task::runtime::resource::notify_address_space_reclaim();
@@ -1229,15 +1548,96 @@ mod tests {
     }
 
     #[test]
-    fn shared_cpu_state_publishes_and_withdraws_cpu_footprints() {
+    fn lazy_reclaim_notification_failures_preserve_cpu_leases() {
         let tracker = AddressSpaceCpuState::new(PhysAddr::from(0x4000));
 
         tracker.activate(1);
+        tracker.activate(2);
         tracker.activate(3);
-        assert_eq!(tracker.active_mask(), (1usize << 1) | (1usize << 3));
+        tracker.request_lazy_reclaim();
+        let mut notified = alloc::vec::Vec::new();
+        tracker.notify_lazy_reclaim_cpus(|cpu| {
+            assert!(tracker.lazy_reclaim_requested.load(Ordering::Acquire));
+            notified.push(cpu.0);
+            match cpu.0 {
+                1 => Err(ax_hal::irq::IrqError::InvalidCpu),
+                2 => Err(ax_hal::irq::IrqError::CpuOffline),
+                3 => Ok(()),
+                _ => unreachable!(),
+            }
+        });
+
+        // A rejected/offline target cannot stop later targets from receiving
+        // the request, nor can notification success release a CPU's lease.
+        assert_eq!(notified, [1, 2, 3]);
+        assert!(tracker.lazy_reclaim_requested.load(Ordering::Acquire));
+        assert_eq!(
+            tracker.active_mask(),
+            (1usize << 1) | (1usize << 2) | (1usize << 3)
+        );
 
         tracker.deactivate(1);
-        assert_eq!(tracker.active_mask(), 1usize << 3);
+        tracker.deactivate(2);
+        tracker.deactivate(3);
+        assert_eq!(tracker.active_mask(), 0);
+    }
+
+    #[test]
+    fn lazy_reclaim_retries_failed_and_unacknowledged_kicks_until_lease_release() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let tracker = Arc::new(AddressSpaceCpuState::new(PhysAddr::from(0x4000)));
+        let mut token = TaskAddressSpace::new_with_task_detach(
+            PhysAddr::from(0x4000),
+            tracker.clone(),
+            CountDrop(drops.clone()),
+            |_| {},
+        )
+        .unwrap();
+        let handle = token.handle();
+        let runtime = runtime_address_space(handle).unwrap();
+        runtime.active_leases.fetch_add(1, Ordering::AcqRel);
+        tracker.activate(1);
+        let owned = token.take_token();
+        assert_eq!(
+            arm_runtime_address_space_reclaim(handle),
+            AddressSpaceReclaimArmOutcome::Armed
+        );
+
+        let mut attempts = 0;
+        // First fail, then coalesce with an in-flight sender whose send also
+        // fails, and finally deliver. Neither Err nor Ok acknowledges a root
+        // switch: the callback below models only physical transport outcomes.
+        for outcome in [Err(ax_hal::irq::IrqError::Timeout), Ok(()), Ok(())] {
+            tracker.request_lazy_reclaim_with(|| {
+                tracker.notify_lazy_reclaim_cpus(|cpu| {
+                    assert_eq!(cpu.0, 1);
+                    attempts += 1;
+                    outcome
+                });
+            });
+            assert_eq!(tracker.active_mask(), 1 << 1);
+            assert_eq!(
+                destroy_runtime_address_space(handle),
+                AddressSpaceDestroyOutcome::Active
+            );
+        }
+        assert_eq!(
+            attempts, 3,
+            "a sticky logical request must not suppress later physical kicks"
+        );
+        // Only the target's completed root/TLB transition permits release.
+        tracker.deactivate(1);
+        assert!(
+            release_active_cpu(runtime),
+            "the armed runtime reaper must be notified"
+        );
+        assert_eq!(tracker.active_mask(), 0);
+        assert_eq!(
+            destroy_runtime_address_space(handle),
+            AddressSpaceDestroyOutcome::Released
+        );
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(!owned.is_none());
     }
 
     #[test]

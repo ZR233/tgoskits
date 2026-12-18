@@ -1,54 +1,46 @@
 //! Host task type facade for AxVM's ArceOS-backed runtime.
 
+use std::vec::Vec;
+
 use super::arceos;
 
 pub(crate) type ThreadHandle = arceos::ArceOsThreadHandle;
 pub(crate) type ThreadWakeHandle = arceos::ArceOsThreadWakeHandle;
-#[cfg(target_arch = "x86_64")]
-pub(crate) type WakeResult = arceos::ArceOsWakeResult;
 pub(crate) type IrqNotification = arceos::ArceOsIrqNotification;
-pub(crate) type ThreadExtensionBorrow<'thread> =
-    ax_std::os::arceos::thread::ThreadOsExtensionBorrow<'thread>;
-pub(crate) type WaitQueue = arceos::ArceOsWaitQueue;
 pub(crate) type WaitQueueHandle = arceos::ArceOsWaitQueueHandle;
 pub(crate) use arceos::{
     ArceOsCpuSet as CpuSet, ArceOsSchedulePolicy as SchedulePolicy,
-    ArceOsSwitchReason as SwitchReason, ArceOsTaskError as TaskError,
-    ArceOsThreadExtension as ThreadExtension, ArceOsThreadExtensionOps as ThreadExtensionOps,
-    ArceOsThreadId as ThreadId,
+    ArceOsSwitchReason as SwitchReason, ArceOsThreadExtension as ThreadExtension,
+    ArceOsThreadExtensionOps as ThreadExtensionOps, ArceOsThreadId as ThreadId,
 };
 
 pub(crate) fn current_thread() -> ThreadHandle {
     arceos::current_thread()
 }
 
-pub(crate) unsafe fn spawn_thread_with_extension_and_affinity<F>(
-    entry: F,
-    name: std::string::String,
-    stack_size: usize,
-    extension: Option<ThreadExtension>,
-    affinity: Option<CpuSet>,
-) -> Result<ThreadHandle, TaskError>
-where
-    F: FnOnce() + Send + 'static,
-{
-    // SAFETY: the caller transfers the unique extension ownership through this
-    // one-to-one host adapter.
-    unsafe {
-        arceos::spawn_thread_with_extension_and_affinity(
-            entry, name, stack_size, extension, affinity,
-        )
+pub(crate) use ax_std::os::arceos::{
+    task::{
+        runtime::{ExclusiveCpuLease, ExclusiveThreadPermit},
+        sched::{CpuId, active_cpu_set, exclusive_cpu_pool, housekeeping_cpu_set},
+        thread::StagedThread,
+    },
+    thread::builder,
+};
+
+pub(crate) fn reserve_exclusive_cpus(cpus: &[usize]) -> crate::AxVmResult<Vec<ExclusiveCpuLease>> {
+    if cpus.is_empty() {
+        return Ok(Vec::new());
     }
-}
-
-pub(crate) fn join_thread(thread: ThreadHandle) -> Result<i32, TaskError> {
-    arceos::join_thread(thread)
-}
-
-pub(crate) fn thread_extension(
-    thread: &ThreadHandle,
-) -> Result<Option<ThreadExtensionBorrow<'_>>, TaskError> {
-    arceos::thread_extension(thread)
+    let ids = cpus
+        .iter()
+        .map(|&cpu| {
+            u32::try_from(cpu)
+                .map(CpuId::new)
+                .map_err(|_| crate::AxVmError::invalid_config("unrepresentable host CPU"))
+        })
+        .collect::<crate::AxVmResult<Vec<_>>>()?;
+    ax_std::os::arceos::task::sched::lease_exclusive_cpus(&ids)
+        .map_err(|error| crate::AxVmError::host("reserve exclusive vCPU CPUs", error))
 }
 
 pub(crate) fn yield_now() {
@@ -63,7 +55,6 @@ pub(crate) fn current_cpu_id() -> usize {
     arceos::current_cpu_id()
 }
 
-#[cfg(target_arch = "aarch64")]
 pub(crate) fn run_on_cpu_sync(
     cpu_id: usize,
     operation: unsafe fn(*mut ()),

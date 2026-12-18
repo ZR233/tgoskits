@@ -224,6 +224,8 @@ pub(crate) const fn scheduled_membarrier_state(
 }
 
 #[cfg(axtest)]
+/// Returns `task_membarrier_state` unless it has the kernel-thread sentinel identity,
+/// in which case `active_mm_state` is selected.
 pub const fn scheduled_membarrier_state_for_test(
     active_mm_state: AddressSpaceMembarrierState,
     task_membarrier_state: AddressSpaceMembarrierState,
@@ -348,4 +350,13 @@ pub struct UserContextRequest {
     pub entry: KernelEntry,
     /// Optional TLS allocation.
     pub tls: TlsHandle,
+}
+
+/// Inspects the current task's stack/TLS owners without copying their handles.
+/// The callback must not block, allocate, or reenter the task system.
+pub fn with_current_resources<R>(
+    inspect: impl FnOnce(&ThreadResources) -> R,
+) -> Result<R, TaskError> {
+    let current = current_thread_id()?;
+    runtime_task_system()?.with_thread_resources(current, inspect)
 }

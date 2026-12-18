@@ -32,15 +32,15 @@ impl<H: crate::host::PagingHandler + 'static> NestedPageTable<H> {
     /// The runtime chooses once before VM resources are created, so a VM cannot
     /// accidentally mix EPT and NPT entries while its vCPUs use one backend.
     pub(crate) fn new(level: usize) -> crate::AxVmResult<Self> {
-        match x86_vcpu::selected_nested_paging_format().map_err(|_| {
+        match crate::arch::x86_64::policy::selected_nested_paging_format().map_err(|_| {
             crate::ax_err_type!(BadState, "x86 virtualization backend is not selected")
         })? {
-            x86_vcpu::X86NestedPagingFormat::Ept => {
+            crate::arch::x86_64::policy::X86NestedPagingFormat::Ept => {
                 EptNestedPageTable::new(level).map(|table| Self {
                     inner: NestedPageTableInner::Ept(table),
                 })
             }
-            x86_vcpu::X86NestedPagingFormat::Npt => {
+            crate::arch::x86_64::policy::X86NestedPagingFormat::Npt => {
                 NptNestedPageTable::new(level).map(|table| Self {
                     inner: NestedPageTableInner::Npt(table),
                 })
@@ -160,24 +160,73 @@ impl<H: crate::host::PagingHandler + 'static> NestedPageTableOps for NestedPageT
     }
 }
 
-#[cfg(target_os = "none")]
-/// Invalidate host translations after page-table-generic changes an entry.
+/// The VM owner closes guest admission and waits for hardware exit before
+/// mutating these tables. Every subsequent Vcpu::run invalidates its local
+/// EPT/NPT context; host INVLPG/CR3 cannot invalidate either nested format.
+/// Initial construction and destruction occur while this VM cannot run.
+pub(super) fn flush_nested_page_table(_vaddr: Option<ptg::VirtAddr>) {}
+
+/// Retires cached translations for a retired nested-paging root on this CPU.
 ///
-/// The generic walker invokes this callback after installing or removing an
-/// entry. It may provide one address for a targeted invalidation or no address
-/// when the whole table must be invalidated.
-pub(super) fn flush_nested_page_table(vaddr: Option<ptg::VirtAddr>) {
-    if let Some(vaddr) = vaddr {
-        // SAFETY: page-table-generic calls this after changing the current CPU's
-        // translation entries; `vaddr` is a virtual address belonging to that table.
-        unsafe { x86::tlb::flush(vaddr.as_usize()) }
-    } else {
-        // SAFETY: page-table-generic requests a full invalidation after changing
-        // entries without a single virtual-address target.
-        unsafe { x86::tlb::flush_all() }
+/// The control owner unloads every vCPU and drives this on each physical CPU
+/// that may have cached a translation under `old_root`, so a recycled root can
+/// never be served from a stale cached translation.
+///
+/// Intel retirement is immediate: `INVEPT` with the retired EPTP invalidates
+/// exactly this CPU's EPT-derived translations. AMD has no host instruction
+/// that invalidates only NPT translations, so its retirement is deferred to a
+/// guaranteed flush on the next guest entry; see the NPT arm below.
+pub(crate) fn invalidate_translations(
+    old_root: axvm_types::NestedPagingConfig,
+) -> crate::AxVmResult {
+    match crate::arch::x86_64::policy::selected_nested_paging_format().map_err(|error| {
+        crate::vcpu::map_vcpu_backend_error(
+            "select x86 nested paging format",
+            super::super::x86_error_to_backend(error),
+        )
+    })? {
+        crate::arch::x86_64::policy::X86NestedPagingFormat::Ept => {
+            // SAFETY: the control owner unloaded every vCPU and pinned this CPU,
+            // which independently derived translations from the retired EPTP.
+            let pointer = unsafe {
+                ax_cpu::virtualization::EptPointer::for_current_cpu(
+                    PhysAddr::from_usize(old_root.root_paddr.as_usize()),
+                    false,
+                )
+            }
+            .map_err(|error| crate::AxVmError::vcpu("encode retired x86 EPT root", error))?;
+            // SAFETY: the retired EPTP stays a valid operand for the duration of
+            // this instruction and the CPU owns the VMX-enabled interval.
+            unsafe { pointer.invalidate() }.map_err(|error| {
+                crate::AxVmError::vcpu("invalidate retired x86 EPT translations", error)
+            })
+        }
+        crate::arch::x86_64::policy::X86NestedPagingFormat::Npt => {
+            // AMD provides no host-side instruction that invalidates only NPT
+            // (nested) translations. `INVLPGA` covers guest-virtual mappings, and
+            // a host `INVLPG`/`CR3` reload flushes only the host page tables, not
+            // the nested TLB. The architectural mechanism is the guest VMCB
+            // `TLB_CONTROL` field, which the CPU consumes on the next `VMRUN`.
+            //
+            // Retirement is therefore deferred to that entry and is *enforced*,
+            // not merely assumed, by axcpu's SVM entry path: `Vcpu::run`
+            // (`components/axcpu/src/arch/x86_64/virtualization/vcpu.rs`)
+            // unconditionally writes `VmcbTlbControl::FlushAll` and clears
+            // `clean_bits` before *every* `VMRUN`. `FlushAll` is AMD's
+            // `TLB_CONTROL_FLUSH_ALL_ASID`: it invalidates the entire local TLB,
+            // including every ASID-tagged entry and every nested (NPT) entry
+            // derived from the retired root. Every physical CPU that can run this
+            // VM performs that flush before its first guest entry after this
+            // rendezvous, so no CPU can keep serving a recycled root from a stale
+            // translation.
+            //
+            // This mirrors Linux KVM, which expresses every SVM TLB flush through
+            // `vmcb->control.tlb_ctl` (`svm_flush_tlb_*` in
+            // `arch/x86/kvm/svm/svm.c`) because, as KVM notes, "SVM doesn't
+            // provide a way to flush only NPT TLB entries". A host
+            // `CR3`/`INVLPG` flush here would be a no-op for guest translations
+            // and is deliberately not used.
+            Ok(())
+        }
     }
 }
-
-#[cfg(not(target_os = "none"))]
-/// Host-side tests do not execute with the kernel page tables installed.
-pub(super) fn flush_nested_page_table(_vaddr: Option<ptg::VirtAddr>) {}

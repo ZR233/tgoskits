@@ -5,12 +5,17 @@
 <div align="center">
 
 [![Build & Test](https://github.com/rcore-os/tgoskits/actions/workflows/ci.yml/badge.svg)](https://github.com/rcore-os/tgoskits/actions/workflows/ci.yml)
+[![Nightly Benchmarks](https://img.shields.io/badge/nightly-benchmarks-blueviolet.svg)](https://rcore-os.cn/tgoskits/benchmark/)
 [![Rust](https://img.shields.io/badge/edition-2024-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 </div>
 
 [English](README.md) | 中文
+
+## 快速上手
+
+需要启动 Studio、连接远程工作区、发现测试、创建实验、运行 QEMU 或实体板测试时，使用 `hardware-adaptation` 技能，并直接描述目标系统、架构、板型和验收目标。也可以打开 [AI Agent 使用页](https://rcore-os.cn/tgoskits/agent) 复制提示词。
 
 ## 1. 简介
 
@@ -24,14 +29,23 @@ TGOSKits 仓库通过 Git Subtree 汇入多个独立子项目，并在根目录�
 
 ```text
 tgoskits/
+├── apps/                      # ArceOS 与 StarryOS 应用包
+├── benchmarks/                # 基准测试与报告
+├── bootloader/                # UEFI 与平台引导程序
 ├── components/                # 可复用组件 crate
+├── container/                 # CI 与开发容器镜像
+├── drivers/                   # 可复用驱动与驱动子系统
+├── fs/                        # 文件系统 crate
+├── memory/                    # 内存管理 crate
+├── net/                       # 网络 crate
 ├── os/
 │   ├── arceos/                # ArceOS 模块化内核
 │   ├── StarryOS/              # StarryOS Linux 兼容 OS
 │   └── axvisor/               # Axvisor Type-I Hypervisor
-├── platform/                  # 平台与板卡适配 crate
-├── drivers/                   # 可复用驱动与驱动子系统
+├── platforms/                 # 平台与板卡适配 crate
 ├── test-suit/                 # 系统级测试用例
+├── tools/                     # 仓库与开发工具
+├── virtualization/            # 虚拟化支持 crate
 ├── xtask/                     # 根目录统一命令入口
 ├── scripts/                   # 仓库维护、测试和同步脚本
 └── docs/                      # Docusaurus 文档站点
@@ -56,30 +70,11 @@ docker run -it --rm \
   ghcr.io/rcore-os/tgoskits-container:latest
 ```
 
-如果不使用容器，请至少准备 Rust、基础构建工具和常用 QEMU。推荐使用与容器和 CI 一致的 QEMU 11.1.1；发行版自带 QEMU 可用于快速体验，但如果遇到架构缺失或运行差异，请优先切换到容器环境：
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-sudo apt update
-sudo apt install -y cmake make ninja-build pkg-config
-sudo apt install -y qemu-system-arm qemu-system-riscv64 qemu-system-x86
-cargo install cargo-binutils
-```
-
-完整环境说明见 [快速开始总览](https://rcore-os.cn/tgoskits/docs/quickstart/overview) 和 [CI 与容器镜像](https://rcore-os.cn/tgoskits/docs/build/ci)。
+如果不使用容器，请至少准备 Rust、基础构建工具和常用 QEMU。完整环境说明见 [快速开始总览](https://rcore-os.cn/tgoskits/docs/quickstart/overview) 和 [CI 与容器镜像](https://rcore-os.cn/tgoskits/docs/build/ci)。
 
 ### 3.2 QEMU 验证
 
-先确认常用 QEMU 命令可用，并尽量与容器和 CI 使用的 QEMU 11.1.1 对齐：
-
-```bash
-qemu-system-riscv64 --version
-qemu-system-aarch64 --version
-qemu-system-x86_64 --version
-qemu-system-loongarch64 --version
-```
-
-随后可以用统一的 `cargo xtask` 入口快速运行三个系统路径：
+可以用统一的 `cargo xtask` 入口快速运行三个系统路径：
 
 ```bash
 # ArceOS: 运行 Hello World
@@ -93,18 +88,18 @@ cargo xtask starry qemu --arch aarch64
 cargo xtask axvisor qemu --arch aarch64
 ```
 
-如果只想先跑通一个最短路径，建议从 ArceOS Hello World 开始。更多系统、架构组合和 QEMU 参数说明见 [快速开始总览](https://rcore-os.cn/tgoskits/docs/quickstart/overview) 和 [运行与 QEMU](https://rcore-os.cn/tgoskits/docs/build/run)。
+更复杂的系统、架构组合和硬件运行请使用 `hardware-adaptation` 技能。
 
 ## 4. 贡献
 
-欢迎通过 Issue 和 Pull Request 参与 TGOSKits。推荐流程：
+欢迎通过 Issue 和 Pull Request 参与 TGOSKits，贡献时请遵循以下规则：
 
-1. 阅读 [仓库结构与协作方式](https://rcore-os.cn/tgoskits/docs/contributing/repo)。
-2. 基于 `dev` 创建功能分支。
-3. 完成开发后运行相关 `cargo xtask` 构建、测试或 clippy 检查。
-4. 提交 PR，并在描述中说明变更范围、验证方式和影响面。
+1. 范围明确的小 Bug 修复可以直接提 PR。暂不修复时只提 Issue 即可。较大修复和新增功能先在 Issue 中讨论，方案确定后再实现并提交 PR。
+2. 基于 `dev` 开发。
+3. PR 正文包含“当前问题、修改方案、测试验证”。缺陷修复还应写清触发条件、影响和复现或回归证据。
+4. 按改动范围完成必要验证，在 PR 中记录实际结果和未验证范围。
 
-完整开发示例、文档贡献和 rootfs 维护说明见 [贡献文档](https://rcore-os.cn/tgoskits/docs/contributing/demo)。问题反馈和补丁提交请使用 [GitHub Issues](https://github.com/rcore-os/tgoskits/issues) 与 [GitHub Pull Requests](https://github.com/rcore-os/tgoskits/pulls)。
+报告问题、准备改动和跟进 PR 审查的步骤见[贡献指南](./docs/community/contributing.md)。
 
 ## 5. 许可证
 

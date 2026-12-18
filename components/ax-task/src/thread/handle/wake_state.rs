@@ -3,8 +3,62 @@
 use super::*;
 
 impl ThreadCore {
+    pub(crate) fn enter_rt_lock_critical(&self) {
+        self.rt_lock_depth
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
+                depth.checked_add(1)
+            })
+            .expect("RT lock nesting exhausted");
+    }
+
+    pub(crate) fn leave_rt_lock_critical(&self) {
+        self.rt_lock_depth
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
+                depth.checked_sub(1)
+            })
+            .expect("RT lock nesting must balance");
+    }
+
+    pub(crate) fn holds_rt_lock(&self) -> bool {
+        self.rt_lock_depth.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn publish_wake(&self) -> WakePublication {
         self.state.publish_wake()
+    }
+
+    pub(crate) fn publish_park_wake(&self, generation: u64) -> Option<WakePublication> {
+        self.state.publish_park_wake(generation)
+    }
+
+    /// The caller holds the task scheduler lock across saved-state changes.
+    pub(crate) fn enter_rt_lock_wait(&self) -> Result<(), TaskError> {
+        if self.state.in_rt_lock_wait() {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        self.state.enter_rt_lock_wait()
+    }
+
+    /// The task scheduler lock excludes exact-generation notification delivery.
+    pub(crate) fn restore_rt_lock_wait(&self) -> Result<(), TaskError> {
+        if !self.in_rt_lock_wait() || self.state() != ThreadState::Running {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        self.park_generation
+            .store(self.ordinary_park_generation(), Ordering::Release);
+        self.state.restore_rt_lock_wait()
+    }
+
+    pub(crate) fn in_rt_lock_wait(&self) -> bool {
+        self.state.in_rt_lock_wait()
+    }
+
+    pub(crate) fn ordinary_park_generation(&self) -> u64 {
+        self.state.ordinary_park_generation()
+    }
+
+    pub(crate) fn publish_rt_lock_wake(&self) -> Option<WakePublication> {
+        self.state.publish_rt_lock_wake()
     }
 
     pub(crate) fn consume_wake_and_transition(
@@ -62,22 +116,17 @@ impl ThreadCore {
         self.state.publish_blocked_from_parking()
     }
 
-    pub(crate) fn next_park_generation(&self) -> Result<u64, TaskError> {
-        let mut generation = self.park_generation.load(Ordering::Acquire);
-        loop {
-            let next = generation
-                .checked_add(1)
-                .ok_or(TaskError::InvalidConfiguration)?;
-            match self.park_generation.compare_exchange_weak(
-                generation,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(next),
-                Err(observed) => generation = observed,
-            }
-        }
+    pub(crate) fn enter_parking(&self) -> Result<u64, TaskError> {
+        let previous = self
+            .park_sequence
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |sequence| {
+                (sequence < ThreadLifecycle::MAX_PARK_GENERATION).then_some(sequence + 1)
+            })
+            .map_err(|_| TaskError::InvalidConfiguration)?;
+        let generation = previous + 1;
+        self.park_generation.store(generation, Ordering::Release);
+        self.state.enter_parking(generation)?;
+        Ok(generation)
     }
 
     pub(crate) fn park_generation(&self) -> u64 {

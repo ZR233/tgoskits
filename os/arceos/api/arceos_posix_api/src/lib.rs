@@ -25,7 +25,7 @@ pub use error::{PosixError, PosixResult};
 /// Platform-specific constants and parameters.
 pub mod config {
     /// Stack size used when callers do not provide an explicit task stack.
-    pub const TASK_STACK_SIZE: usize = 0x40000;
+    pub const TASK_STACK_SIZE: usize = ax_runtime::thread::default_task_stack_size();
 }
 
 /// POSIX C types.
@@ -41,8 +41,8 @@ pub use imp::eventfd::sys_eventfd;
 pub use imp::fd_ops::{sys_close, sys_dup, sys_dup2, sys_fcntl};
 #[cfg(feature = "fs")]
 pub use imp::fs::{
-    sys_fstat, sys_futimens, sys_getcwd, sys_getdents64, sys_lseek, sys_lstat, sys_open,
-    sys_rename, sys_stat,
+    sys_fstat, sys_fstatat, sys_futimens, sys_getcwd, sys_getdents64, sys_lseek, sys_lstat,
+    sys_mkdirat, sys_open, sys_openat, sys_rename, sys_renameat, sys_stat, sys_unlinkat,
 };
 #[cfg(feature = "poll")]
 pub use imp::io_mpx::sys_poll;

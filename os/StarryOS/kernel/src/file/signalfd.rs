@@ -11,8 +11,8 @@ use zerocopy::{Immutable, IntoBytes};
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc},
-    sync::IrqMutex,
+    file::{FileLike, IoDst, IoSrc, StatfsIdentity},
+    sync::RawSpinLock,
     task::{
         current_user_task,
         future::{block_on_user, poll_io},
@@ -81,7 +81,7 @@ impl SignalfdSiginfo {
 pub struct Signalfd {
     // SignalSet is a single Copy bitset, so a short project-visible spin lock
     // is enough for now. Revisit this when a lockdep-aware project RwLock exists.
-    mask: IrqMutex<SignalSet>,
+    mask: RawSpinLock<SignalSet>,
     non_blocking: AtomicBool,
     poll_rx: PollSet,
 }
@@ -89,7 +89,7 @@ pub struct Signalfd {
 impl Signalfd {
     pub fn new(mask: SignalSet) -> Arc<Self> {
         Arc::new(Self {
-            mask: IrqMutex::new(mask),
+            mask: RawSpinLock::new(mask),
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
         })
@@ -97,14 +97,14 @@ impl Signalfd {
 
     pub fn update_mask(&self, mask: SignalSet) {
         {
-            *self.mask.lock() = mask;
+            *self.mask.lock_irqsave() = mask;
         }
         // The signal mask update is visible before waking readers.
         unsafe { self.poll_rx.wake(IoEvents::IN) };
     }
 
     fn mask(&self) -> SignalSet {
-        *self.mask.lock()
+        *self.mask.lock_irqsave()
     }
 
     /// Check if there are any pending signals matching the mask
@@ -126,22 +126,50 @@ impl Signalfd {
 }
 
 impl FileLike for Signalfd {
+    fn open_flags(&self) -> u32 {
+        linux_raw_sys::general::O_RDWR
+    }
+
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        // Linux rejects signalfd writes because the descriptor has no write
+        // operation. This check precedes user-buffer validation, so EINVAL
+        // also takes priority over EFAULT for an invalid source pointer.
+        Err(StarryError::InvalidInput)
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         if dst.remaining_mut() < SIGNALFD_SIGINFO_SIZE {
             return Err(StarryError::InvalidInput);
         }
+        let max_records = dst.remaining_mut() / SIGNALFD_SIGINFO_SIZE;
 
         let task = current_user_task();
         block_on_user(
             &task,
             poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                if let Some(sig_info) = self.dequeue_signal() {
-                    // Convert SignalInfo to SignalfdSiginfo
-                    let sfd_info = SignalfdSiginfo::from_signal_info(&sig_info);
+                if let Some(mut sig_info) = self.dequeue_signal() {
+                    let mut written = 0;
 
-                    // Write the structure to the destination buffer
-                    let bytes = sfd_info.as_bytes();
-                    dst.write(bytes)?;
+                    loop {
+                        let sfd_info = SignalfdSiginfo::from_signal_info(&sig_info);
+                        dst.write(sfd_info.as_bytes())?;
+                        written += SIGNALFD_SIGINFO_SIZE;
+
+                        if written / SIGNALFD_SIGINFO_SIZE == max_records {
+                            break;
+                        }
+
+                        let Some(next_sig_info) = self.dequeue_signal() else {
+                            break;
+                        };
+                        sig_info = next_sig_info;
+                    }
 
                     // Wake up other waiters if there are more signals pending
                     if self.has_pending_signals() {
@@ -149,7 +177,7 @@ impl FileLike for Signalfd {
                         unsafe { self.poll_rx.wake(IoEvents::IN) };
                     }
 
-                    Ok(SIGNALFD_SIGINFO_SIZE)
+                    Ok(written)
                 } else {
                     Err(crate::StarryError::WouldBlock)
                 }
@@ -159,8 +187,9 @@ impl FileLike for Signalfd {
     }
 
     fn write(&self, _src: &mut IoSrc) -> StarryResult<usize> {
-        // signalfd is read-only
-        Err(StarryError::BadFileDescriptor)
+        // Linux signalfd descriptors reject write(2) through the file
+        // operation with EINVAL, rather than treating the live fd as bad.
+        Err(StarryError::InvalidInput)
     }
 
     fn nonblocking(&self) -> bool {

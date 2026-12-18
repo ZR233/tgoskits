@@ -20,7 +20,10 @@ use axdevice_base::*;
 
 use crate::{interrupt::*, *};
 
-/// A device capability that can be polled by the VM runtime.
+/// A capability that advances device work in a schedulable context.
+///
+/// Register handlers publish work and return. The poll owner can advance
+/// device FIFOs and host backends outside the register-state lock.
 pub trait PollableDeviceOps: Send + Sync {
     /// Advances the device using the current monotonic time in nanoseconds.
     fn poll(&self, now_ns: u64) -> DeviceManagerResult;
@@ -51,10 +54,23 @@ pub trait DeviceLifecycle: Send + Sync {
     fn reset(&self) -> DeviceManagerResult;
 
     /// Quiesces the device before the VM is suspended.
+    ///
+    /// A successful return is a hard guarantee that the device stops
+    /// performing worker and DMA work: no asynchronous request may still be
+    /// reading or writing storage or guest memory, and no new work is started
+    /// until [`resume`](Self::resume) re-opens the device.
     fn suspend(&self) -> DeviceManagerResult;
 
     /// Restores a suspended device.
     fn resume(&self) -> DeviceManagerResult;
+
+    /// Stops the device permanently.
+    ///
+    /// Unlike dropping a device, a successful return means every worker has
+    /// stopped and been joined and no device or backing work continues. A
+    /// failure must leave the device ownership and backing intact so a later
+    /// teardown can surface the same error instead of masking it.
+    fn stop(&self) -> DeviceManagerResult;
 }
 
 /// One strongly typed capability contributed by a device.
@@ -205,6 +221,17 @@ impl DeviceBundle {
         grant: DmaGrant,
     ) {
         let device_index = self.add_device(device);
+        self.grant_guest_memory_to_device(device_index, grant.clone());
+        self.dma_pollable.push((device_index, pollable, grant));
+    }
+
+    /// Adds asynchronous DMA polling to an already-added bundle-local device.
+    pub fn grant_dma_polling_to_device(
+        &mut self,
+        device_index: usize,
+        pollable: Arc<dyn DmaPollableDeviceOps>,
+        grant: DmaGrant,
+    ) {
         self.grant_guest_memory_to_device(device_index, grant.clone());
         self.dma_pollable.push((device_index, pollable, grant));
     }

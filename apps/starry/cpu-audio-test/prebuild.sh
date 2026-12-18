@@ -65,6 +65,11 @@ ensure_host_tools() {
     command -v debugfs >/dev/null 2>&1 || missing+=(e2fsprogs)
     command -v "$qemu_runner" >/dev/null 2>&1 || missing+=(qemu-user-static)
     if [[ ${#missing[@]} -gt 0 ]]; then
+        if [[ "${TGOSKITS_PREBUILT_CONTAINER:-}" = 1 ]]; then
+            echo "error: missing host dependencies in prepared container: ${missing[*]}" >&2
+            exit 1
+        fi
+
         command -v apt-get >/dev/null 2>&1 && apt-get update && apt-get install -y --no-install-recommends "${missing[@]}" \
             || { echo "prebuild: missing host tools: ${missing[*]}" >&2; exit 1; }
     fi
@@ -104,8 +109,7 @@ PKGS=(musl ffmpeg)
 apk_provision() {
     normalize_symlinks
     [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
-    local edge="https://dl-cdn.alpinelinux.org/alpine"
-    printf '%s/edge/main\n%s/edge/community\n' "$edge" "$edge" > "$staging_root/etc/apk/repositories"
+    # Keep the rootfs's stable main/community branch and the mirror selected by xtask.
     local apk_common=(--root "$staging_root" --repositories-file "$staging_root/etc/apk/repositories"
                       --keys-dir "$staging_root/etc/apk/keys" --no-progress --no-scripts)
     echo "prebuild: apk add audio runtime (${PKGS[*]}) via $qemu_runner..."
@@ -195,6 +199,16 @@ populate_overlay() {
     echo "prebuild: overlay populated for $arch ($(du -sh "$overlay_dir/usr/lib" | cut -f1) libs)"
 }
 
+stage_target_abi_compat() {
+    if [[ "$arch" == "loongarch64" ]]; then
+        # The musl-cross toolchain uses the generic LoongArch lp64d interpreter
+        # path, while Alpine names the same loader after its architecture port.
+        mkdir -p "$overlay_dir/lib64"
+        ln -sf /lib/ld-musl-loongarch64.so.1 \
+            "$overlay_dir/lib64/ld-musl-loongarch-lp64d.so.1"
+    fi
+}
+
 resolve_cc
 ensure_host_tools
 grow_rootfs
@@ -202,4 +216,5 @@ extract_base_rootfs
 apk_provision
 compile_carpets
 populate_overlay
+stage_target_abi_compat
 echo "prebuild: cpu-audio-test overlay ready for $arch"

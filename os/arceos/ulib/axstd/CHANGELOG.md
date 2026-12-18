@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.4...ax-std-v0.7.5) - 2026-09-22
+
+### Other
+
+- updated the following local packages: ax-runtime, ax-hal, ax-posix-api
+
+## [0.7.4](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.3...ax-std-v0.7.4) - 2026-09-21
+
+### Fixed
+
+- *(axvisor)* validate guest kernels and complete shell editing ([#2462](https://github.com/rcore-os/tgoskits/pull/2462))
+
+## [0.7.3](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.2...ax-std-v0.7.3) - 2026-09-18
+
+### Other
+
+- updated the following local packages: ax-driver, ax-runtime, ax-posix-api, ax-hal
+
+## [0.7.2](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.1...ax-std-v0.7.2) - 2026-09-13
+
+### Other
+
+- updated the following local packages: ax-driver, ax-hal, ax-runtime, ax-posix-api
+
+## [0.7.1](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.0...ax-std-v0.7.1) - 2026-09-12
+
+### Other
+
+- updated the following local packages: ax-runtime, ax-posix-api
+
+## [0.7.0](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.6.1...ax-std-v0.7.0) - 2026-09-11
+
+### Fixed
+
+- *(axvm)* prepare host GIC before CPU enable and centralize fatal traps ([#2356](https://github.com/rcore-os/tgoskits/pull/2356))
+
+### Other
+
+- *(ax-task)* unify thread lifecycle and PREEMPT_RT lock semantics ([#2357](https://github.com/rcore-os/tgoskits/pull/2357))
+- *(ax-cpu)* [**breaking**] centralize CPU mechanisms and architecture backends ([#2363](https://github.com/rcore-os/tgoskits/pull/2363))
+
 ## [0.6.1](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.6.0...ax-std-v0.6.1) - 2026-09-09
 
 ### Fixed

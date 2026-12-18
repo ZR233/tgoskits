@@ -162,8 +162,7 @@ deadline-base lock 或 owner CPU 裸指针。注册失败必须返回可匹配�
 `wait()` 才等待 owner-rq 排序；当前线程迁移和 `ThreadHandle::set_affinity_and_wait` 保留同步完成
 保证。`TaskSystem::start_thread` 合并 New 状态检查、调度准入和本地入队或远端投递，移除
 公开的 `make_ready` / `place_ready` 两步入口。所有可恢复错误发生在准入提交之前，提交后
-时钟发布失败按运行时不变量处理，不能回收已经入队的线程。上层 `PreparedThread::stage`
-仍保留 start gate，只有 `StagedThread::activate` 才允许进入调用者入口，OS 身份发布顺序不变。
+时钟发布失败按运行时不变量处理，不能回收已经入队的线程。上层创建统一使用 `ThreadBuilder`：`PreparedThread::stage` 预留首次投递及 CPU 热插拔租约，线程仍为 `New`；OS 身份发布后 `StagedThread::activate` 才完成首次入队。不再调度 trampoline 等待 start gate。发布期间的亲和性更新在调度记录中替换预留，旧预留在锁外释放。
 
 ### ParkTicket
 
@@ -386,7 +385,7 @@ hard-call 等各自的逻辑 pending 状态，不保留 scheduler 专用 claimed
 5. 释放前后的并发 request 分别由 generation recheck 或新的 false-to-true wake 捕获；
 6. 同步 egress flush 等待 completion generation，不持有协议锁忙等或反复 yield。
 
-`SERVICE`、socket set、设备协议对象属于纯任务上下文，使用 PiMutex；hard IRQ 只能通过
+`SERVICE`、socket set、设备协议对象属于纯任务上下文，使用 Mutex；hard IRQ 只能通过
 `IrqWaitCell`/sticky event 交接。VirtIO transport 的寄存器/virtqueue raw gate 仍是极窄、
 不可睡眠的硬件临界区，task 侧持 gate 时关闭本地 IRQ，IRQ 侧只执行有界 ACK/status 操作。
 
@@ -431,7 +430,7 @@ callback 只持有可失败升级的 VM identity，不能让 timer entry 延长�
 
 ### Starry
 
-Starry wall/POSIX timer 的 queue metadata 使用 PiMutex。producer 先修改队列并推进 epoch，再通知固定 worker。worker 在取 snapshot 前采样 epoch，使并发 registration 进入 wait predicate，而不是被当作旧 baseline 吸收。
+Starry wall/POSIX timer 的 queue metadata 使用 Mutex。producer 先修改队列并推进 epoch，再通知固定 worker。worker 在取 snapshot 前采样 epoch，使并发 registration 进入 wait predicate，而不是被当作旧 baseline 吸收。
 
 只有 IRQ-facing notification endpoint 使用原子和 generation-bearing wake。
 

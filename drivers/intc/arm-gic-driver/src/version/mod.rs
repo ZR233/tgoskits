@@ -1,6 +1,8 @@
 use tock_registers::{interfaces::*, registers::*};
 
+/// GICv2 driver implementation, also compatible with GICv1 controllers.
 pub mod v2;
+/// GICv3 driver implementation, also compatible with GICv4 controllers.
 pub mod v3;
 
 use crate::define::*;
@@ -13,7 +15,7 @@ trait IrqVecWriteable {
     fn set_irq_bit(&self, intid: u32);
     fn clear_irq_bit(&self, intid: u32);
 }
-trait IrqVecReadable {
+pub(crate) trait IrqVecReadable {
     fn get_irq_bit(&self, intid: u32) -> bool;
 }
 

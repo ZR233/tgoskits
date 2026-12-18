@@ -1,0 +1,34 @@
+board_type = "OrangePi-5-Plus"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"
+timeout = 900
+fail_regex = [
+    "(?i)\\bpanic(?:ked)?\\b",
+    "Failed to initialize guest VM",
+    "VFS: Cannot open root device",
+    "Waiting for root device",
+    "Waiting for root file system",
+    "(?i)segmentation fault",
+    "(?i)SIGSEGV",
+    "exit with code: 139",
+    "(?m)^\\[VISION_USB_CI\\] RESULT=FAIL .*$",
+]
+
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+
+[[shell_check_steps]]
+shell_prefix = "orangepi@orangepi5plus:~"
+shell_cmd = "d=/home/orangepi/robot-ci/aka-rk3588-virtual"
+
+[[shell_check_steps]]
+shell_prefix = "orangepi@orangepi5plus:~"
+shell_cmd = "cd \"$d\" && printf \"%s\\n\" orangepi | sudo -S env FTDI_TRANSPORT=tty ./run_vision_usb_ci_once.sh 28.0"
+success_regex = [
+    "(?m)^\\[VISION_USB_CI\\] RESULT=PASS attempts=1(?:[ \\t\\r]*$|\\[\\s*\\d+\\.\\d+\\].*$)",
+]
+
+[axbuild]
+id = "board/orangepi-5-plus/robot/robot-virtual-linux"
+aliases = ["robot-virtual"]

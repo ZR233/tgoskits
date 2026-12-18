@@ -23,13 +23,9 @@ fn irq_capability_trait_controls_hardware_signal_masks() {
     let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
     let mut host = unsafe { Sdhci::new(base) };
 
-    assert!(!sdmmc_protocol::sdio::SdMmcIrqHost::completion_irq_enabled(
-        &host
-    ));
-    sdmmc_protocol::sdio::SdMmcIrqHost::enable_completion_irq(&mut host).unwrap();
-    assert!(sdmmc_protocol::sdio::SdMmcIrqHost::completion_irq_enabled(
-        &host
-    ));
+    assert!(!sdmmc_host::SdMmcIrqHost::completion_irq_enabled(&host));
+    sdmmc_host::SdMmcIrqHost::enable_completion_irq(&mut host).unwrap();
+    assert!(sdmmc_host::SdMmcIrqHost::completion_irq_enabled(&host));
     assert_ne!(
         host.read_u16(REG_NORMAL_INT_STATUS_ENABLE) & NORMAL_INT_CMD_COMPLETE,
         0,
@@ -62,11 +58,9 @@ fn irq_capability_trait_controls_hardware_signal_masks() {
     );
 
     let mut card_irq = host.card_irq_endpoint();
-    sdmmc_protocol::sdio::CardIrqControl::disable(&mut card_irq);
-    sdmmc_protocol::sdio::SdMmcIrqHost::disable_completion_irq(&mut host).unwrap();
-    assert!(!sdmmc_protocol::sdio::SdMmcIrqHost::completion_irq_enabled(
-        &host
-    ));
+    sdmmc_host::CardIrqControl::disable(&mut card_irq);
+    sdmmc_host::SdMmcIrqHost::disable_completion_irq(&mut host).unwrap();
+    assert!(!sdmmc_host::SdMmcIrqHost::completion_irq_enabled(&host));
     assert_eq!(host.read_u16(REG_NORMAL_INT_SIGNAL_ENABLE), 0);
     assert_eq!(host.read_u16(REG_ERROR_INT_SIGNAL_ENABLE), 0);
 }
@@ -88,9 +82,8 @@ fn completion_rearm_captures_status_latched_while_signal_is_masked() {
     // when SIGNAL_ENABLE is restored.
     host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CMD_COMPLETE);
     assert_eq!(
-        sdmmc_protocol::sdio::CompletionIrqRearmHost::rearm_completion_irq_and_check(&mut host)
-            .unwrap(),
-        sdmmc_protocol::sdio::CompletionIrqRearm::Pending
+        sdmmc_host::CompletionIrqRearmHost::rearm_completion_irq_and_check(&mut host).unwrap(),
+        sdmmc_host::CompletionIrqRearm::Pending
     );
 
     assert_eq!(
@@ -129,7 +122,7 @@ fn event_reports_error_status_without_translating_to_os_action() {
 
 #[test]
 fn event_reports_data_completion_source_for_runtime_wakeup() {
-    use sdmmc_protocol::sdio::host::{HostEvent, HostEventKind, HostEventSource};
+    use sdmmc_host::{HostEvent, HostEventKind, HostEventSource};
 
     let event = event_from_status(NORMAL_INT_XFER_COMPLETE, 0);
 
@@ -140,7 +133,7 @@ fn event_reports_data_completion_source_for_runtime_wakeup() {
 
 #[test]
 fn merged_command_and_data_irq_reports_queue_ready() {
-    use sdmmc_protocol::sdio::host::{HostEvent, HostEventKind, HostEventSource};
+    use sdmmc_host::{HostEvent, HostEventKind, HostEventSource};
 
     let event = event_from_status(NORMAL_INT_CMD_COMPLETE | NORMAL_INT_XFER_COMPLETE, 0);
 
@@ -151,7 +144,7 @@ fn merged_command_and_data_irq_reports_queue_ready() {
 
 #[test]
 fn card_interrupt_and_transfer_completion_share_one_lossless_snapshot() {
-    use sdmmc_protocol::sdio::host::{HostEvent, HostEventKind};
+    use sdmmc_host::{HostEvent, HostEventKind};
 
     let event = event_from_status(NORMAL_INT_CARD_INTERRUPT | NORMAL_INT_XFER_COMPLETE, 0);
 
@@ -162,7 +155,7 @@ fn card_interrupt_and_transfer_completion_share_one_lossless_snapshot() {
 
 #[test]
 fn card_interrupt_and_error_share_one_lossless_snapshot() {
-    use sdmmc_protocol::sdio::host::{HostEvent, HostEventKind};
+    use sdmmc_host::{HostEvent, HostEventKind};
 
     let event = event_from_status(
         NORMAL_INT_CARD_INTERRUPT | NORMAL_INT_ERROR,
@@ -175,7 +168,7 @@ fn card_interrupt_and_error_share_one_lossless_snapshot() {
 
 #[test]
 fn card_irq_top_half_masks_status_and_signal_without_acknowledging_level_status() {
-    use sdmmc_protocol::sdio::host::{HostEvent, SdMmcIrqHandle};
+    use sdmmc_host::{HostEvent, SdMmcIrqHandle};
 
     #[repr(align(4))]
     struct FakeRegs([u8; 0x100]);
@@ -207,7 +200,7 @@ fn card_irq_top_half_masks_status_and_signal_without_acknowledging_level_status(
 
 #[test]
 fn card_irq_rearm_closes_already_asserted_window() {
-    use sdmmc_protocol::sdio::CardIrqControl;
+    use sdmmc_host::CardIrqControl;
 
     #[repr(align(4))]
     struct FakeRegs([u8; 0x100]);
@@ -292,10 +285,17 @@ fn host2_r1b_busy_release_advances_on_register_retry() {
     let mut host = unsafe { Sdhci::new(base) };
     host.enable_interrupt_status_capture();
     host.enable_completion_irq();
-    let transaction = sdmmc_host::Transaction::command(sdmmc_protocol::cmd::cmd7(1));
+    let transaction = sdmmc_host::Transaction::command(sdmmc_host::Command::new(
+        7,
+        1 << 16,
+        sdmmc_host::ResponseType::R1b,
+    ));
     let mut request =
         unsafe { <Sdhci as sdmmc_host::SdMmcHost>::submit_transaction(&mut host, transaction) }
             .unwrap();
+    // Plain memory does not implement W1C; model the error status cleared by
+    // command submission before delivering an error-free completion.
+    host.write_u16(REG_ERROR_INT_STATUS, 0);
     host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CMD_COMPLETE);
     let mut irq = host.irq_endpoint();
     assert_eq!(irq.handle_irq(), Event::CommandComplete);
@@ -463,7 +463,7 @@ fn host2_v180_rejects_partial_high_dat_lines_before_switch() {
     let mut request = unsafe {
         <Sdhci as sdmmc_host::SdMmcHost>::submit_bus_op(
             &mut host,
-            sdmmc_host::BusOp::SetSignalVoltage(sdmmc_host::SignalVoltage::V180),
+            sdmmc_host::BusOp::SwitchSdVoltage,
         )
     }
     .unwrap();
@@ -580,6 +580,7 @@ fn host2_external_clock_runs_host_stage_before_enable() {
         fn prepare_host_clock(&self, host: &mut Sdhci, target_hz: u32) -> Result<(), Error> {
             assert_eq!(target_hz, 400_000);
             assert_eq!(host.read_u16(REG_CLOCK_CONTROL) & CLOCK_SD_ENABLE, 0);
+            assert_ne!(host.read_u16(REG_CLOCK_CONTROL) & CLOCK_INTERNAL_STABLE, 0);
             host.write_u32(REG_CAPABILITIES_HIGH, 0x5d17);
             Ok(())
         }
@@ -645,6 +646,16 @@ fn host2_external_clock_runs_host_stage_before_enable() {
             &mut request,
             ProgressCause::RegisterRetry,
         ),
+        Ok(RequestProgress::RegisterPending { .. })
+    ));
+    assert_eq!(host.read_u16(REG_CLOCK_CONTROL) & CLOCK_SD_ENABLE, 0);
+    assert_eq!(host.read_u32(REG_CAPABILITIES_HIGH), 0);
+    assert!(matches!(
+        <Sdhci as sdmmc_host::SdMmcHost>::advance_bus_op(
+            &mut host,
+            &mut request,
+            ProgressCause::RegisterRetry,
+        ),
         Ok(RequestProgress::Complete(Ok(())))
     ));
 
@@ -663,6 +674,16 @@ fn owned_irq_endpoint_acks_and_caches_status() {
     host.irq.state.begin_request();
     host.enable_interrupt_status_capture();
     host.enable_completion_irq();
+    // Linux CQE enables individual error sources without enabling the normal
+    // summary bit. The IRQ endpoint must still publish the latched error.
+    host.write_u16(
+        REG_NORMAL_INT_STATUS_ENABLE,
+        host.read_u16(REG_NORMAL_INT_STATUS_ENABLE) & !NORMAL_INT_ERROR,
+    );
+    host.write_u16(
+        REG_NORMAL_INT_SIGNAL_ENABLE,
+        host.read_u16(REG_NORMAL_INT_SIGNAL_ENABLE) & !NORMAL_INT_ERROR,
+    );
     host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_ERROR);
     host.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_DATA_TIMEOUT);
 
@@ -691,17 +712,22 @@ fn masked_irq_status_is_acked_without_publishing_an_event() {
     let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
     let mut host = unsafe { Sdhci::new(base) };
     host.irq.state.begin_request();
-    host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_XFER_COMPLETE);
+    host.write_u16(
+        REG_NORMAL_INT_STATUS,
+        NORMAL_INT_XFER_COMPLETE | NORMAL_INT_ERROR,
+    );
+    host.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_DATA_TIMEOUT);
 
     let mut handle = host.irq_endpoint();
 
     assert_eq!(handle.handle_irq(), Event::None);
     assert_eq!(host.irq.state.pending_normal(), 0);
+    assert_eq!(host.irq.state.pending_error(), 0);
 }
 
 #[test]
 fn status_enabled_completion_is_not_lost_when_only_card_signal_is_unmasked() {
-    use sdmmc_protocol::sdio::host::{HostEvent, HostEventKind, SdMmcIrqHandle};
+    use sdmmc_host::{HostEvent, HostEventKind, SdMmcIrqHandle};
 
     #[repr(align(4))]
     struct FakeRegs([u8; 0x100]);
@@ -726,4 +752,107 @@ fn status_enabled_completion_is_not_lost_when_only_card_signal_is_unmasked() {
         NORMAL_INT_CMD_COMPLETE,
         "status-enable controls completion capture; signal-enable only gates the IRQ pin"
     );
+}
+
+#[test]
+fn emmc_voltage_selection_preserves_vcc_without_sd_dat_handshake() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use sdmmc_host::SdMmcHost;
+
+    struct Timer(AtomicU64);
+    impl HostTimer for Timer {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let timer = alloc::boxed::Box::leak(alloc::boxed::Box::new(Timer(AtomicU64::new(0))));
+    let mut registers = [0u32; 64];
+    let base = NonNull::new(registers.as_mut_ptr().cast::<u8>()).unwrap();
+    // SAFETY: the aligned register array remains live until the host is dropped.
+    let mut host = unsafe { Sdhci::new(base) };
+    host.set_timer(timer);
+    host.enable_1v8_signaling();
+    host.write_u8(REG_POWER_CONTROL, POWER_330 | POWER_ON);
+    host.write_u32(REG_PRESENT_STATE, 0xf << 20);
+    host.write_u16(
+        REG_CLOCK_CONTROL,
+        CLOCK_INTERNAL_ENABLE | CLOCK_INTERNAL_STABLE | CLOCK_SD_ENABLE,
+    );
+    // SAFETY: no other transaction owns the bus and the request is advanced
+    // to completion before the host or register array is dropped.
+    let mut request =
+        unsafe { host.submit_bus_op(sdmmc_host::BusOp::SetSignalVoltage(SignalVoltage::V180)) }
+            .unwrap();
+    let mut finished = false;
+    for _ in 0..8 {
+        timer.0.fetch_add(5, Ordering::Relaxed);
+        match host
+            .advance_bus_op(&mut request, ProgressCause::RegisterRetry)
+            .unwrap()
+        {
+            RequestProgress::Complete(result) => {
+                result.unwrap();
+                finished = true;
+                break;
+            }
+            RequestProgress::RegisterPending { .. } => {}
+            other => panic!("unexpected voltage progress: {other:?}"),
+        }
+    }
+    assert!(finished);
+    assert_ne!(
+        host.read_u16(REG_HOST_CONTROL2) & HOST_CTRL2_1V8_SIGNALING,
+        0
+    );
+    assert_eq!(
+        host.read_u8(REG_POWER_CONTROL),
+        POWER_330 | POWER_ON,
+        "changing VCCQ signaling must not change the eMMC VCC supply"
+    );
+}
+
+#[test]
+fn tuning_sends_a_real_pattern_command_and_requires_acknowledged_buffer_irq() {
+    use sdmmc_host::SdMmcHost;
+
+    let mut registers = [0u32; 64];
+    let base = NonNull::new(registers.as_mut_ptr().cast::<u8>()).unwrap();
+    // SAFETY: live aligned MMIO storage, accessed by this test only.
+    let mut host = unsafe { Sdhci::new(base) };
+    host.set_timer(&STATIC_TIMER);
+    host.write_u8(REG_HOST_CONTROL1, HOST_CTRL1_8BIT);
+    host.enable_completion_irq();
+    // SAFETY: the tuning request exclusively owns the otherwise idle host.
+    let mut request = unsafe {
+        host.submit_bus_op(sdmmc_host::BusOp::ExecuteTuning {
+            command: sdmmc_host::Command::new(21, 0, ResponseType::R1),
+            block_size: NonZeroU16::new(128).unwrap(),
+        })
+    }
+    .unwrap();
+    assert!(matches!(
+        host.advance_bus_op(&mut request, ProgressCause::Submitted),
+        Ok(RequestProgress::RegisterPending { .. })
+    ));
+    assert_eq!(host.read_u16(REG_COMMAND) >> 8, 21);
+    assert_ne!(host.read_u16(REG_COMMAND) & CMD_DATA_PRESENT, 0);
+    assert_eq!(host.read_u16(REG_BLOCK_SIZE), 128);
+    assert_eq!(host.read_u16(REG_TRANSFER_MODE), XFER_MODE_READ);
+    host.write_u16(REG_HOST_CONTROL2, HOST_CTRL2_SAMPLING_CLOCK_SELECT);
+    assert!(
+        matches!(
+            host.advance_bus_op(&mut request, ProgressCause::RegisterRetry),
+            Ok(RequestProgress::RegisterPending { .. })
+        ),
+        "a sampled register alone cannot complete an unacknowledged command"
+    );
+    host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_BUFFER_READ_READY);
+    host.write_u16(REG_ERROR_INT_STATUS, 0);
+    let mut irq = host.irq_endpoint();
+    sdmmc_host::SdMmcIrqHandle::handle_irq(&mut irq);
+    assert!(matches!(
+        host.advance_bus_op(&mut request, ProgressCause::AcknowledgedIrq),
+        Ok(RequestProgress::Complete(Ok(())))
+    ));
 }

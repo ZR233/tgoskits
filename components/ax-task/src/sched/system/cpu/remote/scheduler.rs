@@ -170,9 +170,13 @@ impl SchedulerRequestState {
     }
 
     fn claim(&self, scope: SchedulerRequestScope) -> SchedulerRequestClaim {
-        let request = self
-            .request
-            .fetch_and(!scope.claim_mask(), Ordering::AcqRel);
+        let mask = scope.claim_mask();
+        // An empty claim changes no bits. A later publisher keeps its
+        // request pending for the next scheduler pass.
+        if self.request.load(Ordering::Acquire) & mask == 0 {
+            return SchedulerRequestClaim::default();
+        }
+        let request = self.request.fetch_and(!mask, Ordering::AcqRel);
         SchedulerRequestClaim {
             immediate_preempt: request & REQUEST_PREEMPT != 0,
             lazy_preempt: request & REQUEST_PREEMPT_LAZY != 0
@@ -357,6 +361,26 @@ impl CpuRemote {
         let _delivered = self.request_scheduler_work_delivery();
     }
 
+    pub(super) fn kick_tick_dependency(&self) {
+        let Some(_publication) = self.begin_owner_delivery() else {
+            return;
+        };
+        let _irq = IrqScope::enter();
+        // SAFETY: the IRQ scope pins the publisher through this decision.
+        if unsafe { task_runtime::current_cpu_id() }.as_u32() == self.owner.as_u32() {
+            let _ = self.request_scheduler_work_owned();
+            let _ = task_runtime::publish_local_scheduler_work();
+            return;
+        }
+        // Try delivery even if the owner-work bit was already set. The old
+        // doorbell may have been claimed before the tick dependency changed.
+        self.publish_scheduler_reasons_owned(None, true);
+    }
+
+    pub(super) fn lazy_preemption_requested(&self) -> bool {
+        self.scheduler_request.request.load(Ordering::Acquire) & REQUEST_PREEMPT_LAZY != 0
+    }
+
     fn request_scheduler_work_delivery(&self) -> bool {
         let Some(_publication) = self.begin_owner_delivery() else {
             return false;
@@ -412,12 +436,13 @@ impl CpuRemote {
             .is_none_or(|publication| self.deliver_scheduler_work_owned(publication))
     }
 
-    /// Rearms the physical doorbell after an owner-side bounded drain.
+    /// Rearms the current owner's scheduler work after a bounded drain.
     ///
-    /// Unlike producer delivery, this must not suppress a local notification:
-    /// the current scheduler safe point has already consumed its delivery
-    /// edge and is about to return. A remaining batch therefore needs a fresh
-    /// interrupt even when the owner itself is the current CPU.
+    /// The caller must pass the owner-local endpoint for the current CPU. The
+    /// owner-side safe point has already consumed its delivery edge and is
+    /// about to return, so a remaining batch is republished through the local
+    /// scheduler state. Remote delivery uses
+    /// [`Self::deliver_scheduler_work_owned`] instead.
     pub(crate) fn defer_scheduler_work(&self) {
         let Some(_publication) = self.begin_owner_delivery() else {
             task_runtime::fatal_invariant(
@@ -429,7 +454,11 @@ impl CpuRemote {
         self.scheduler_request
             .request
             .fetch_or(REQUEST_OWNER_WORK, Ordering::Release);
-        self.ring_scheduler_doorbell();
+        // The only caller passes the current CPU's owner-local endpoint after
+        // `ensure_owner_cpu_context` has succeeded. A false result only means
+        // this nested IRQ scope cannot claim the scheduler baton; the outer
+        // RuntimeIrqGuard still rechecks the sticky owner-work bit at exit.
+        let _self_serviced = task_runtime::publish_local_scheduler_work();
     }
 
     pub(super) fn deliver_scheduler_work_owned(
@@ -518,6 +547,12 @@ impl CpuRemote {
 
     pub(crate) fn defer_park_preemption(&self, request: SchedulerRequestClaim) {
         self.scheduler_request.defer_park_preemption(request);
+    }
+
+    /// Tests whether a safe point kept an ordinary preemption of the parking
+    /// current task deferred until its park commits or is cancelled.
+    pub(crate) fn park_preemption_deferred(&self) -> bool {
+        self.scheduler_request.request.load(Ordering::Acquire) & REQUEST_PARK_PREEMPT_DEFERRED != 0
     }
 
     pub(crate) fn finish_park_preemption(&self, resume_running: bool) {

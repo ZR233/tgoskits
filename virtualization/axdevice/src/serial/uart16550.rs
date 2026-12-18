@@ -2,10 +2,14 @@
 
 use alloc::sync::Arc;
 
-use ax_sync::{RawSpinLockGuard, SpinLock};
+use ax_sync::{RawSpinLock, RawSpinLockIrqSaveGuard};
 use axdevice_base::{AccessWidth, DeviceError, DeviceResult, IrqLine};
 
-use super::{SerialBackend, SerialEndpoint, fifo::ByteFifo};
+use super::{
+    SerialBackend, SerialEndpoint,
+    endpoint::{IrqUpdate, RX_POLL_BUFFER_SIZE},
+    fifo::{ByteFifo, RxFifo},
+};
 
 const REG_RBR_THR_DLL: usize = 0;
 const REG_IER_DLM: usize = 1;
@@ -40,6 +44,7 @@ const MSR_DSR: u8 = 1 << 5;
 const MSR_CTS: u8 = 1 << 4;
 
 const FIFO_CAPACITY: usize = 256;
+const TX_FIFO_CAPACITY: usize = 16;
 
 struct Uart16550State {
     ier: u8,
@@ -51,7 +56,12 @@ struct Uart16550State {
     dlm: u8,
     overrun: bool,
     tx_interrupt_pending: bool,
-    rx_fifo: ByteFifo<FIFO_CAPACITY>,
+    tx_fifo: ByteFifo<TX_FIFO_CAPACITY>,
+    irq_lowered: bool,
+    tx_drain_active: bool,
+    loopback_tx_pending: bool,
+    tx_reset_during_drain: bool,
+    rx_fifo: RxFifo<FIFO_CAPACITY>,
 }
 
 impl Uart16550State {
@@ -66,7 +76,12 @@ impl Uart16550State {
             dlm: 0,
             overrun: false,
             tx_interrupt_pending: true,
-            rx_fifo: ByteFifo::new(),
+            tx_fifo: ByteFifo::new(),
+            irq_lowered: false,
+            tx_drain_active: false,
+            loopback_tx_pending: false,
+            tx_reset_during_drain: false,
+            rx_fifo: RxFifo::new(),
         }
     }
 
@@ -81,7 +96,10 @@ impl Uart16550State {
     }
 
     fn line_status(&mut self) -> u8 {
-        let mut status = LSR_THR_EMPTY | LSR_TRANSMITTER_EMPTY;
+        let mut status = 0;
+        if self.tx_empty() {
+            status |= LSR_THR_EMPTY | LSR_TRANSMITTER_EMPTY;
+        }
         if !self.rx_fifo.is_empty() {
             status |= LSR_DATA_READY;
         }
@@ -89,6 +107,10 @@ impl Uart16550State {
             status |= LSR_OVERRUN_ERROR;
         }
         status
+    }
+
+    const fn tx_empty(&self) -> bool {
+        self.tx_fifo.is_empty() && !self.tx_drain_active
     }
 
     const fn fifo_interrupt_bits(&self) -> u8 {
@@ -102,7 +124,7 @@ impl Uart16550State {
     const fn pending_interrupt(&self) -> u8 {
         if self.ier & IER_RX_AVAILABLE != 0 && !self.rx_fifo.is_empty() {
             IIR_RX_AVAILABLE
-        } else if self.ier & IER_THR_EMPTY != 0 && self.tx_interrupt_pending {
+        } else if self.ier & IER_THR_EMPTY != 0 && self.tx_interrupt_pending && self.tx_empty() {
             IIR_THR_EMPTY
         } else {
             IIR_NO_INTERRUPT
@@ -112,11 +134,15 @@ impl Uart16550State {
     const fn irq_asserted(&self) -> bool {
         self.pending_interrupt() != IIR_NO_INTERRUPT
     }
+
+    fn sample_irq(&mut self) -> IrqUpdate {
+        IrqUpdate::sample(self.irq_asserted(), &mut self.irq_lowered)
+    }
 }
 
 /// 16550-compatible UART core with an external byte backend and virtual IRQ.
 pub struct Uart16550 {
-    state: SpinLock<Uart16550State>,
+    state: RawSpinLock<Uart16550State>,
     endpoint: SerialEndpoint,
 }
 
@@ -124,26 +150,89 @@ impl Uart16550 {
     /// Creates a powered-on 16550 UART.
     pub fn new(backend: Arc<dyn SerialBackend>, irq: IrqLine) -> Self {
         Self {
-            state: SpinLock::new(Uart16550State::new()),
+            state: RawSpinLock::new(Uart16550State::new()),
             endpoint: SerialEndpoint::new(backend, irq, "signal 16550 IRQ"),
         }
     }
 
-    fn state(&self) -> RawSpinLockGuard<'_, Uart16550State> {
-        // SAFETY: the virtual UART frontend serializes a vCPU's MMIO/poll
-        // entry and the raw lock excludes other vCPUs.
-        unsafe { self.state.lock_raw() }
+    pub(super) fn attach_work(
+        &mut self,
+        work: Option<(axdevice_base::DeviceId, Arc<dyn crate::WorkAccessPort>)>,
+    ) {
+        self.endpoint.attach_work(work);
     }
 
-    /// Polls backend input into the receive FIFO and refreshes the level IRQ.
-    pub fn poll(&self) -> DeviceResult {
-        self.endpoint.poll_rx(|bytes| {
+    fn state(&self) -> RawSpinLockIrqSaveGuard<'_, Uart16550State> {
+        self.state.lock_irqsave()
+    }
+
+    fn drain_tx(&self) -> DeviceResult {
+        let mut bytes = [0; TX_FIFO_CAPACITY];
+        let count = {
             let mut state = self.state();
-            for &byte in bytes {
-                state.push_rx(byte);
+            if state.tx_drain_active {
+                return Ok(());
             }
-            state.irq_asserted()
+            if core::mem::take(&mut state.loopback_tx_pending) {
+                state.tx_interrupt_pending = true;
+            }
+            let count = state.tx_fifo.copy_to(&mut bytes);
+            if count != 0 {
+                state.tx_drain_active = true;
+                state.tx_reset_during_drain = false;
+            }
+            count
+        };
+        if count != 0 {
+            let accepted = self.endpoint.try_write(&bytes[..count]);
+            let mut state = self.state();
+            if !core::mem::take(&mut state.tx_reset_during_drain) {
+                state.tx_fifo.discard(accepted);
+            }
+            state.tx_drain_active = false;
+            if state.tx_fifo.is_empty() {
+                state.tx_interrupt_pending = true;
+            }
+        }
+        self.refresh_irq()
+    }
+
+    /// Runs one worker batch of TX and RX, then publishes the virtual IRQ.
+    pub fn poll(&self) -> DeviceResult {
+        self.endpoint.while_running(|| {
+            self.refresh_irq()?;
+            self.drain_tx()?;
+            self.fill_rx()
         })
+    }
+
+    pub(super) fn reset(&self) -> DeviceResult {
+        self.endpoint
+            .reset(|| *self.state() = Uart16550State::new())
+    }
+
+    pub(super) fn suspend(&self, stopping: bool) {
+        self.endpoint.suspend(stopping);
+    }
+
+    pub(super) fn resume(&self) -> DeviceResult {
+        self.endpoint.resume()
+    }
+
+    fn fill_rx(&self) -> DeviceResult {
+        let capacity = self.state().rx_fifo.begin_read(RX_POLL_BUFFER_SIZE);
+        let Some(capacity) = capacity else {
+            return self.refresh_irq();
+        };
+        self.endpoint.poll_rx(
+            capacity,
+            |bytes| self.state().rx_fifo.finish_read(bytes),
+            || self.state().sample_irq(),
+        )
+    }
+
+    fn refresh_irq(&self) -> DeviceResult {
+        self.endpoint.refresh_irq(|| self.state().sample_irq())
     }
 
     /// Reads one UART register.
@@ -155,8 +244,10 @@ impl Uart16550 {
             });
         }
 
-        let (value, asserted) = {
+        let (value, refill) = {
             let mut state = self.state();
+            let was_asserted = state.irq_asserted();
+            let receive = register == REG_RBR_THR_DLL && !state.dlab();
             let value = match register {
                 REG_RBR_THR_DLL if state.dlab() => state.dll,
                 REG_RBR_THR_DLL => state.rx_fifo.pop().unwrap_or(0),
@@ -176,9 +267,12 @@ impl Uart16550 {
                 REG_SCR => state.scr,
                 _ => 0,
             };
-            (value, state.irq_asserted())
+            state.irq_lowered |= was_asserted && !state.irq_asserted();
+            (value, receive && state.rx_fifo.is_empty())
         };
-        self.endpoint.set_irq_level(asserted)?;
+        if refill || register == REG_IIR_FCR {
+            self.endpoint.notify()?;
+        }
         Ok(value as u64)
     }
 
@@ -192,19 +286,25 @@ impl Uart16550 {
         }
 
         let byte = value as u8;
-        let (output, completes_tx, asserted) = {
+        {
             let mut state = self.state();
-            let mut output = None;
-            let mut completes_tx = false;
+            let was_asserted = state.irq_asserted();
             match register {
                 REG_RBR_THR_DLL if state.dlab() => state.dll = byte,
                 REG_RBR_THR_DLL => {
                     state.tx_interrupt_pending = false;
-                    completes_tx = true;
                     if state.mcr & MCR_LOOPBACK != 0 {
                         state.push_rx(byte);
+                        state.loopback_tx_pending = true;
                     } else {
-                        output = Some(byte);
+                        // This model retains at most 16 queued TX bytes and,
+                        // with FIFOs disabled, admits a byte only when empty.
+                        // Excess writes discard the newest byte, preserving
+                        // queued output. Guests must honor THRE and FIFO depth;
+                        // host backpressure does not create unbounded storage.
+                        if state.fcr & FCR_ENABLE_FIFO != 0 || state.tx_fifo.is_empty() {
+                            state.tx_fifo.push(byte);
+                        }
                     }
                 }
                 REG_IER_DLM if state.dlab() => state.dlm = byte,
@@ -212,7 +312,8 @@ impl Uart16550 {
                     let old = state.ier;
                     state.ier = byte & 0x0f;
                     if (old ^ state.ier) & IER_THR_EMPTY != 0 {
-                        state.tx_interrupt_pending = state.ier & IER_THR_EMPTY != 0;
+                        state.tx_interrupt_pending =
+                            state.ier & IER_THR_EMPTY != 0 && state.tx_empty();
                     }
                 }
                 REG_IIR_FCR => {
@@ -222,6 +323,8 @@ impl Uart16550 {
                         state.overrun = false;
                     }
                     if byte & FCR_CLEAR_TX != 0 {
+                        state.tx_fifo.clear();
+                        state.tx_reset_during_drain = state.tx_drain_active;
                         state.tx_interrupt_pending = true;
                     }
                 }
@@ -231,29 +334,11 @@ impl Uart16550 {
                 REG_SCR => state.scr = byte,
                 _ => {}
             }
-            (output, completes_tx, state.irq_asserted())
-        };
-
-        let consumed_result = self.endpoint.set_irq_level(asserted);
-        if let Some(byte) = output {
-            self.endpoint.write(core::slice::from_ref(&byte));
+            state.irq_lowered |= was_asserted && !state.irq_asserted();
         }
-        if !completes_tx {
-            return consumed_result;
+        if matches!(register, REG_RBR_THR_DLL | REG_IER_DLM | REG_IIR_FCR) {
+            self.endpoint.notify()?;
         }
-
-        // SerialBackend::write is synchronous and has no completion callback. Treat its
-        // return (or the loopback enqueue above) as the transmit-complete boundary. The
-        // explicit low/high sequence is required even though no guest instruction runs
-        // between the two phases: an edge-configured IOAPIC must observe THRE being
-        // consumed before it can deliver the next empty interrupt. Deferring this phase
-        // to DeviceRuntime::poll would make TX progress depend on unrelated RX polling.
-        let completed_asserted = {
-            let mut state = self.state();
-            state.tx_interrupt_pending = true;
-            state.irq_asserted()
-        };
-        let completed_result = self.endpoint.set_irq_level(completed_asserted);
-        consumed_result.and(completed_result)
+        Ok(())
     }
 }

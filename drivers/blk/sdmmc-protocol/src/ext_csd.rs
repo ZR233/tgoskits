@@ -22,6 +22,7 @@ pub struct ExtCsd {
 /// `DEVICE_TYPE` (EXT_CSD[196]) decoded into supported high-speed modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceType {
+    /// Raw `DEVICE_TYPE` byte from `EXT_CSD[196]`.
     pub raw: u8,
 }
 
@@ -43,7 +44,7 @@ pub enum MmcBusWidth {
     /// 8-bit DDR.
     Ddr8,
     /// Reserved / unknown encoding — caller should treat as 1-bit.
-    Unknown(u8),
+    Unknown(#[doc = "Raw reserved bus-width encoding."] u8),
 }
 
 /// Currently selected MMC timing mode, decoded from `HS_TIMING` (EXT_CSD[185]).
@@ -62,10 +63,11 @@ pub enum MmcTiming {
     /// HS400 (≤ 200 MHz DDR, requires HS200 tuning first).
     Hs400,
     /// Reserved / unknown encoding.
-    Unknown(u8),
+    Unknown(#[doc = "Raw reserved timing-mode encoding."] u8),
 }
 
 impl ExtCsd {
+    /// Wraps a complete 512-byte EXT_CSD payload without validation.
     pub fn from_bytes(raw: [u8; 512]) -> Self {
         Self { raw }
     }
@@ -90,12 +92,14 @@ impl ExtCsd {
         if v == 0 { None } else { Some(v) }
     }
 
+    /// Decodes the card-type capability bitmap from `DEVICE_TYPE`.
     pub fn device_type(&self) -> DeviceType {
         DeviceType {
             raw: self.raw[ext_csd::DEVICE_TYPE],
         }
     }
 
+    /// Decodes the currently selected bus width from `BUS_WIDTH`.
     pub fn bus_width(&self) -> MmcBusWidth {
         match self.raw[ext_csd::BUS_WIDTH] {
             0 => MmcBusWidth::Sdr1,
@@ -107,6 +111,7 @@ impl ExtCsd {
         }
     }
 
+    /// Decodes the low nibble of `HS_TIMING` as the active timing mode.
     pub fn timing(&self) -> MmcTiming {
         match self.raw[ext_csd::HS_TIMING] & 0x0F {
             0 => MmcTiming::Compat,
@@ -144,6 +149,83 @@ impl ExtCsd {
         self.cache_size_kib() != 0 && self.raw[ext_csd::CACHE_CTRL] & 1 != 0
     }
 
+    /// Whether the card implements the eMMC command queue protocol.
+    pub fn command_queue_supported(&self) -> bool {
+        self.revision() >= 8
+            && self.raw[ext_csd::CMDQ_SUPPORT] & 1 != 0
+            && self.command_queue_depth() > 2
+    }
+
+    /// Number of data-task slots implemented by the card.
+    ///
+    /// JESD84 encodes the maximum zero-based task index. CQHCI reserves its
+    /// final host slot for direct commands, so callers still need to clamp
+    /// this value to the host's data-slot count.
+    pub fn command_queue_depth(&self) -> usize {
+        usize::from(self.raw[ext_csd::CMDQ_DEPTH] & 0x1f) + 1
+    }
+
+    /// Whether command queue mode is currently selected on the card.
+    pub fn command_queue_enabled(&self) -> bool {
+        self.raw[ext_csd::CMDQ_MODE_EN] & 1 != 0
+    }
+
+    /// Whether standard insecure TRIM is declared by SEC_GB_CL_EN.
+    pub fn supports_trim(&self) -> bool {
+        self.revision() >= 4 && self.raw[ext_csd::SEC_FEATURE_SUPPORT] & (1 << 4) != 0
+    }
+
+    /// Explicitly erased byte value; reserved encodings remain unknown.
+    pub fn erased_byte(&self) -> Option<u8> {
+        match self.raw[ext_csd::ERASED_MEM_CONT] {
+            0 => Some(0),
+            1 => Some(0xff),
+            _ => None,
+        }
+    }
+
+    /// Active HC erase-group size in 512-byte blocks. Legacy CSD geometry
+    /// and a zero HC size are deliberately unsupported by this accessor.
+    pub fn hc_erase_group_blocks(&self) -> Option<u32> {
+        let size = self.raw[ext_csd::HC_ERASE_GRP_SIZE];
+        if self.raw[ext_csd::ERASE_GROUP_DEF] & 1 == 0 || size == 0 {
+            return None;
+        }
+        Some(u32::from(size) * 1024)
+    }
+
+    /// Busy budget for restoring the volatile HC erase definition, if needed.
+    /// Old cards, missing HC geometry, and already selected geometry are left
+    /// unchanged. Undefined CMD6 timing uses Linux's conservative 500 ms default.
+    #[cfg(feature = "sdio")]
+    pub(crate) fn hc_erase_group_switch_timeout_ms(&self) -> Option<u64> {
+        if self.revision() < 3
+            || self.raw[ext_csd::HC_ERASE_GRP_SIZE] == 0
+            || self.raw[ext_csd::ERASE_GROUP_DEF] & 1 != 0
+        {
+            return None;
+        }
+        let multiplier = self.raw[ext_csd::GENERIC_CMD6_TIME];
+        Some(if self.revision() >= 6 && multiplier != 0 {
+            u64::from(multiplier) * 10
+        } else {
+            500
+        })
+    }
+
+    /// Records ERASE_GROUP_DEF=1 only after CMD6 and ready-state confirmation.
+    #[cfg(feature = "sdio")]
+    pub(crate) fn set_hc_erase_group_enabled(&mut self) {
+        self.raw[ext_csd::ERASE_GROUP_DEF] = 1;
+    }
+
+    /// Maximum standard TRIM busy time per affected erase group in ms.
+    /// Zero is unspecified and must not be used as an immediate deadline.
+    pub fn trim_timeout_ms(&self) -> Option<u32> {
+        let multiplier = self.raw[ext_csd::TRIM_MULT];
+        (self.revision() >= 4 && multiplier != 0).then_some(u32::from(multiplier) * 300)
+    }
+
     #[cfg(any(feature = "sdio", test))]
     pub(crate) fn set_cache_enabled(&mut self, enabled: bool) {
         if enabled {
@@ -155,18 +237,23 @@ impl ExtCsd {
 }
 
 impl DeviceType {
+    /// Returns whether high-speed 52 MHz operation is supported.
     pub fn supports_hs_52(&self) -> bool {
         self.raw & ext_csd::device_type::HS_52 != 0
     }
+    /// Returns whether high-speed 26 MHz operation is supported.
     pub fn supports_hs_26(&self) -> bool {
         self.raw & ext_csd::device_type::HS_26 != 0
     }
+    /// Returns whether HS200 at 1.8 V is supported.
     pub fn supports_hs200_18v(&self) -> bool {
         self.raw & ext_csd::device_type::HS200_18V != 0
     }
+    /// Returns whether HS200 at 1.2 V is supported.
     pub fn supports_hs200_12v(&self) -> bool {
         self.raw & ext_csd::device_type::HS200_12V != 0
     }
+    /// Returns whether HS200 is supported at either 1.8 V or 1.2 V.
     pub fn supports_hs200(&self) -> bool {
         self.supports_hs200_18v() || self.supports_hs200_12v()
     }
@@ -228,5 +315,32 @@ mod tests {
 
         ext_csd.set_cache_enabled(true);
         assert!(ext_csd.cache_enabled());
+    }
+
+    #[test]
+    fn command_queue_fields_decode_capability_depth_and_mode() {
+        let mut raw = [0u8; 512];
+        raw[ext_csd::REV] = 8;
+        raw[ext_csd::CMDQ_SUPPORT] = 1;
+        raw[ext_csd::CMDQ_DEPTH] = 30;
+        raw[ext_csd::CMDQ_MODE_EN] = 1;
+        let ext_csd = ExtCsd::from_bytes(raw);
+
+        assert!(ext_csd.command_queue_supported());
+        assert_eq!(ext_csd.command_queue_depth(), 31);
+        assert!(ext_csd.command_queue_enabled());
+    }
+
+    #[test]
+    fn command_queue_rejects_pre_51_and_inefficient_depths() {
+        let mut raw = [0u8; 512];
+        raw[ext_csd::REV] = 7;
+        raw[ext_csd::CMDQ_SUPPORT] = 1;
+        raw[ext_csd::CMDQ_DEPTH] = 31;
+        assert!(!ExtCsd::from_bytes(raw).command_queue_supported());
+
+        raw[ext_csd::REV] = 8;
+        raw[ext_csd::CMDQ_DEPTH] = 1;
+        assert!(!ExtCsd::from_bytes(raw).command_queue_supported());
     }
 }

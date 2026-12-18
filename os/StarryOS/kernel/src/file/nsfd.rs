@@ -1,20 +1,17 @@
-use alloc::{borrow::Cow, sync::Arc};
+use alloc::{borrow::Cow, format, sync::Arc};
 
-use ax_fs_ng::MountNamespace as FsMountNamespace;
+use axfs_ng_vfs::MountNamespace;
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
     CLONE_NEWUTS,
 };
 
-use super::FileLike;
+use super::{FileLike, StatfsIdentity};
 use crate::{
     StarryResult,
-    namespace::{
-        CgroupNamespace, IpcNamespace, MntNamespace as ProxyMntNamespace, NetNamespace,
-        UserNamespace, UtNamespace,
-    },
-    sync::IrqMutex,
+    namespace::{CgroupNamespace, IpcNamespace, NetNamespace, UserNamespace, UtNamespace},
+    sync::RawSpinLock,
 };
 
 /// A file descriptor that references a specific kernel namespace.
@@ -22,25 +19,34 @@ use crate::{
 /// Created by opening a file under `/proc/<pid>/ns/<type>`.  The fd is
 /// passed to `setns(2)` to join the referenced namespace.
 pub enum NsFd {
-    Uts(Arc<IrqMutex<UtNamespace>>),
-    Ipc(Arc<IrqMutex<IpcNamespace>>),
-    Mnt {
-        ns: Arc<IrqMutex<ProxyMntNamespace>>,
-        fs_ns: Arc<FsMountNamespace>,
-    },
+    Uts(Arc<RawSpinLock<UtNamespace>>),
+    Ipc(Arc<RawSpinLock<IpcNamespace>>),
+    Mnt(Arc<MountNamespace>),
     Pid(crate::namespace::PidNamespaceRef),
-    Net(Arc<IrqMutex<NetNamespace>>),
-    User(Arc<IrqMutex<UserNamespace>>),
-    Cgroup(Arc<IrqMutex<CgroupNamespace>>),
+    Net(Arc<RawSpinLock<NetNamespace>>),
+    User(Arc<RawSpinLock<UserNamespace>>),
+    Cgroup(Arc<RawSpinLock<CgroupNamespace>>),
 }
 
 impl NsFd {
+    pub(crate) fn inode(&self) -> u64 {
+        match self {
+            NsFd::Uts(ns) => ns.lock_irqsave().id,
+            NsFd::Ipc(ns) => ns.lock_irqsave().ns_id,
+            NsFd::Mnt(ns) => ns.id().get(),
+            NsFd::Pid(ns) => ns.id().get(),
+            NsFd::Net(ns) => ns.lock_irqsave().ns_id,
+            NsFd::User(ns) => ns.lock_irqsave().id,
+            NsFd::Cgroup(ns) => ns.lock_irqsave().id(),
+        }
+    }
+
     /// Return the `CLONE_NEW*` constant for this namespace.
     pub fn ns_type(&self) -> u32 {
         match self {
             NsFd::Uts(_) => CLONE_NEWUTS,
             NsFd::Ipc(_) => CLONE_NEWIPC,
-            NsFd::Mnt { .. } => CLONE_NEWNS,
+            NsFd::Mnt(_) => CLONE_NEWNS,
             NsFd::Pid(_) => CLONE_NEWPID,
             NsFd::Net(_) => CLONE_NEWNET,
             NsFd::User(_) => CLONE_NEWUSER,
@@ -50,30 +56,30 @@ impl NsFd {
 }
 
 impl FileLike for NsFd {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(linux_raw_sys::general::NSFS_MAGIC))
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        Err(crate::StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
-        match self {
-            NsFd::Uts(_) => "anon_inode:[uts_ns]".into(),
-            NsFd::Ipc(_) => "anon_inode:[ipc_ns]".into(),
-            NsFd::Mnt { .. } => "anon_inode:[mnt_ns]".into(),
-            NsFd::Pid(_) => "anon_inode:[pid_ns]".into(),
-            NsFd::Net(_) => "anon_inode:[net_ns]".into(),
-            NsFd::User(_) => "anon_inode:[user_ns]".into(),
-            NsFd::Cgroup(_) => "anon_inode:[cgroup_ns]".into(),
-        }
+        let kind = match self {
+            NsFd::Uts(_) => "uts",
+            NsFd::Ipc(_) => "ipc",
+            NsFd::Mnt(_) => "mnt",
+            NsFd::Pid(_) => "pid",
+            NsFd::Net(_) => "net",
+            NsFd::User(_) => "user",
+            NsFd::Cgroup(_) => "cgroup",
+        };
+        format!("{kind}:[{}]", self.inode()).into()
     }
 
     fn stat(&self) -> StarryResult<super::Kstat> {
-        let ino = match self {
-            NsFd::Uts(ns) => ns.lock().id,
-            NsFd::Ipc(ns) => ns.lock().ns_id,
-            NsFd::Mnt { ns, .. } => ns.lock().id(),
-            NsFd::Pid(ns) => ns.id().get(),
-            NsFd::Net(ns) => ns.lock().ns_id,
-            NsFd::User(ns) => ns.lock().id,
-            NsFd::Cgroup(ns) => ns.lock().id(),
-        };
         Ok(super::Kstat {
-            ino,
+            ino: self.inode(),
             mode: 0o100_444, // S_IFREG | 0444
             nlink: 1,
             blksize: 4096,

@@ -1,5 +1,90 @@
 use super::*;
 
+#[cfg(feature = "rdif")]
+#[test]
+fn mmc_init_restores_hc_erase_geometry_before_publishing_trim() {
+    use crate::cmd::ext_csd as e;
+
+    for (switch_reply, geometry_enabled, fatal) in [
+        (Ok(ok_r1()), true, false),
+        (Ok(Response::R1(R1Response { raw: 1 << 7 })), false, false),
+        (
+            Err(Error::Crc(ErrorContext::for_cmd(Phase::CommandSend, 6))),
+            false,
+            true,
+        ),
+    ] {
+        let mut cid = [0; 16];
+        cid[0] = 0x15;
+        cid[1..3].copy_from_slice(&0x0100_u16.to_be_bytes());
+        cid[3..9].copy_from_slice(b"ABCDEF");
+        let replies = std::vec![
+            Ok(ok_r1()),                // CMD0
+            Ok(ocr_ready_mmc_sector()), // CMD1
+            Ok(Response::R2(cid)),      // CMD2
+            Ok(ok_r1()),                // CMD3
+            Ok(csd_v2_response()),      // CMD9
+            Ok(ok_r1()),                // CMD7
+            Ok(ok_r1()),                // CMD8 SEND_EXT_CSD
+            switch_reply,               // CMD6 ERASE_GROUP_DEF=1
+            Ok(r1_tran_ready()),        // CMD13 confirms the definition
+            Ok(ok_r1()),                // CMD6 BUS_WIDTH=8
+            Ok(r1_tran_ready()),        // CMD13
+            Ok(ok_r1()),                // CMD6 HS_TIMING=1
+            Ok(r1_tran_ready()),        // CMD13
+        ];
+        let mut host = MockHost::with_results(replies);
+        let mut ext_csd = ext_csd_blob();
+        ext_csd[e::REV] = 8;
+        ext_csd[e::HC_ERASE_GRP_SIZE] = 1;
+        ext_csd[e::SEC_FEATURE_SUPPORT] = 0x10;
+        ext_csd[e::TRIM_MULT] = 5;
+        ext_csd[e::CMDQ_SUPPORT] = 1;
+        ext_csd[e::CMDQ_DEPTH] = 31;
+        // Reset discarded the volatile definition while the card still
+        // advertises its HC geometry and read-zero TRIM capability.
+        ext_csd[e::ERASE_GROUP_DEF] = 0;
+        host.next_read_payload = Some(ext_csd);
+        let mut driver = SdMmcCard::new(host);
+        let result =
+            poll_init_to_completion_with_preference(&mut driver, CardInitPreference::MmcFirst);
+        let commands = &driver.host().commands;
+        if fatal {
+            assert!(matches!(result, Err(Error::Crc(_))));
+            assert!(
+                !commands.iter().any(|command| {
+                    command.index == 6 && (command.argument >> 16) & 0xff == e::BUS_WIDTH as u32
+                }),
+                "an uncertain switch result must abort before bus configuration"
+            );
+            continue;
+        }
+        let info = result.expect("MMC initialization confirms or explicitly rejects HC geometry");
+        let definition_argument = (3u32 << 24) | ((e::ERASE_GROUP_DEF as u32) << 16) | (1 << 8);
+        let definition = commands
+            .iter()
+            .position(|command| command.index == 6 && command.argument == definition_argument)
+            .expect("initialization must restore the volatile HC erase definition");
+        assert_eq!(commands[definition + 1].index, 13);
+        assert_eq!(commands[definition + 2].index, 6);
+        assert_eq!(
+            (commands[definition + 2].argument >> 16) & 0xff,
+            e::BUS_WIDTH as u32,
+            "card configuration continues only after the ready status"
+        );
+        assert_eq!(
+            crate::rdif::MmcTrimSupport::for_card(
+                info.ext_csd.as_ref().unwrap(),
+                info.cid.as_ref().unwrap(),
+                info.high_capacity,
+            )
+            .is_some(),
+            geometry_enabled,
+            "only a confirmed definition may publish TRIM capability"
+        );
+    }
+}
+
 #[test]
 fn init_falls_back_to_mmc_when_cmd8_and_acmd41_fail() {
     // Canonical eMMC bring-up: CMD8 returns nothing (host reports
@@ -13,6 +98,7 @@ fn init_falls_back_to_mmc_when_cmd8_and_acmd41_fail() {
         cmd8_timeout(),             // CMD8 — eMMC ignores
         Ok(ok_r1()),                // CMD55 (ACMD41 prologue)
         acmd41_timeout(),           // ACMD41 — eMMC ignores
+        Ok(ok_r1()),                // CMD0 — MMC fallback reset
         Ok(ocr_ready_mmc_sector()), // CMD1 — card reports ready
         Ok(cid_response()),         // CMD2
         Ok(ok_r1()),                // CMD3 (host-assigned RCA, R1 ack)
@@ -43,6 +129,30 @@ fn init_falls_back_to_mmc_when_cmd8_and_acmd41_fail() {
     let cmd3 = cmds.iter().find(|c| c.index == 3).expect("CMD3 issued");
     assert_eq!(cmd3.argument, 1u32 << 16);
     assert!(cmds.iter().any(|c| c.index == 1), "CMD1 issued");
+    assert_eq!(
+        cmds.iter().filter(|command| command.index == 0).count(),
+        2,
+        "MMC fallback must reset the card with CMD0 after the failed SD probe"
+    );
+    assert_eq!(
+        driver
+            .host()
+            .bus_ops
+            .iter()
+            .filter(|op| matches!(op, sdmmc_host::BusOp::ResetAll))
+            .count(),
+        2,
+        "MMC fallback must reset the host before issuing CMD1"
+    );
+    assert!(driver.host().bus_ops.windows(2).any(|ops| {
+        matches!(
+            ops,
+            [
+                sdmmc_host::BusOp::ResetAll,
+                sdmmc_host::BusOp::SetClock(ClockSpeed::Identification)
+            ]
+        )
+    }));
 
     // Two CMD6 SWITCHes — one for BUS_WIDTH, one for HS_TIMING.
     let cmd6s: Vec<&Command> = cmds.iter().filter(|c| c.index == 6).collect();
@@ -65,6 +175,7 @@ fn mmc_init_enables_an_advertised_write_cache_before_completion() {
         cmd8_timeout(),             // CMD8
         Ok(ok_r1()),                // CMD55
         acmd41_timeout(),           // ACMD41
+        Ok(ok_r1()),                // CMD0 — MMC fallback reset
         Ok(ocr_ready_mmc_sector()), // CMD1
         Ok(cid_response()),         // CMD2
         Ok(ok_r1()),                // CMD3
@@ -114,6 +225,7 @@ fn mmc_init_falls_back_to_4bit_when_host_refuses_8bit() {
         cmd8_timeout(),             // CMD8
         Ok(ok_r1()),                // CMD55
         acmd41_timeout(),           // ACMD41
+        Ok(ok_r1()),                // CMD0 — MMC fallback reset
         Ok(ocr_ready_mmc_sector()), // CMD1
         Ok(cid_response()),         // CMD2
         Ok(ok_r1()),                // CMD3
@@ -196,6 +308,7 @@ fn mmc_init_picks_hs200_when_card_and_host_agree() {
         cmd8_timeout(),             // CMD8
         Ok(ok_r1()),                // CMD55
         acmd41_timeout(),           // ACMD41
+        Ok(ok_r1()),                // CMD0 — MMC fallback reset
         Ok(ocr_ready_mmc_sector()), // CMD1
         Ok(cid_response()),         // CMD2
         Ok(ok_r1()),                // CMD3
@@ -261,17 +374,15 @@ fn mmc_init_picks_hs200_when_card_and_host_agree() {
 }
 
 #[test]
-fn mmc_init_falls_back_to_hs52_when_tuning_fails() {
-    // Card advertises HS200 + HS @ 52 MHz, but the host's
-    // execute_tuning rejects (e.g. controller couldn't lock onto a
-    // sampling phase). The driver must then re-enter the HS @ 52
-    // MHz path: CMD6 HS_TIMING=1 + set_clock(HighSpeed). The card
-    // ends up in HighSpeed, not Hs200.
+fn mmc_init_requires_confirmed_clock_rollback_before_hs52() {
+    // A tuning failure permits HS52 only after the host confirms the
+    // rollback clock. A rejected or failed rollback must abort initialization.
     let replies = std::vec![
         Ok(ok_r1()),                // CMD0
         cmd8_timeout(),             // CMD8
         Ok(ok_r1()),                // CMD55
         acmd41_timeout(),           // ACMD41
+        Ok(ok_r1()),                // CMD0 — MMC fallback reset
         Ok(ocr_ready_mmc_sector()), // CMD1
         Ok(cid_response()),         // CMD2
         Ok(ok_r1()),                // CMD3
@@ -283,63 +394,104 @@ fn mmc_init_falls_back_to_hs52_when_tuning_fails() {
         // try_hs200 attempts HS_TIMING=2 + tuning, then fails:
         Ok(ok_r1()),         // CMD6 HS_TIMING=2
         Ok(r1_tran_ready()), // CMD13 (post-switch)
-        // tuning fails — driver falls through to HS @ 52 MHz:
+        // Successful rollback permits HS @ 52 MHz:
         Ok(ok_r1()),         // CMD6 HS_TIMING=1
         Ok(r1_tran_ready()), // CMD13 (post-switch)
     ];
-    let mut host = MockHost::with_results(replies);
-    host.next_read_payload = Some(ext_csd_blob_hs200());
-    host.tuning_result = Some(Error::BadResponse(ErrorContext::for_cmd(Phase::Init, 21)));
-    host.multi_step_hs200_rollback = true;
-    let mut driver = SdMmcCard::new(host);
-    let _info =
-        poll_init_to_completion(&mut driver).expect("init succeeds even when HS200 tuning fails");
+    for (failure, expected_error) in [
+        (None, None),
+        (
+            Some(MockBusFailure::Submit(sdmmc_host::Error::Busy)),
+            Some(Error::Busy),
+        ),
+        (
+            Some(MockBusFailure::Complete(sdmmc_host::Error::InvalidArgument)),
+            Some(Error::InvalidArgument),
+        ),
+    ] {
+        let mut host = MockHost::with_results(replies.clone());
+        host.next_read_payload = Some(ext_csd_blob_hs200());
+        host.tuning_result = Some(Error::BadResponse(ErrorContext::for_cmd(Phase::Init, 21)));
+        host.multi_step_hs200_rollback = true;
+        let mut driver = SdMmcCard::new(host);
+        let mut request = driver.submit_init().expect("initialization starts");
+        let mut failure_to_arm = failure;
+        let result = loop {
+            // Earlier initialization also uses Default; inject only after HS200.
+            if driver.host().last_clock == Some(ClockSpeed::Hs200)
+                && let Some(failure) = failure_to_arm.take()
+            {
+                driver.host_mut().bus_op_failure =
+                    Some((sdmmc_host::BusOp::SetClock(ClockSpeed::Default), failure));
+            }
+            match advance_init_once(&mut driver, &mut request) {
+                Ok(OperationProgress::Pending) => {}
+                Ok(OperationProgress::Complete(info)) => break Ok(info),
+                Err(error) => break Err(error),
+            }
+        };
+        assert!(
+            failure_to_arm.is_none(),
+            "HS200 must be reached: {failure:?}"
+        );
+        assert!(
+            driver.host().bus_op_failure.is_none(),
+            "rollback must consume the injected failure: {failure:?}"
+        );
+        assert_eq!(
+            driver.host().last_tuning,
+            Some((21, crate::cmd::MMC_TUNING_BLOCK_SIZE_8BIT as u16))
+        );
+        let hs_timing_writes: Vec<u8> = driver
+            .host()
+            .commands
+            .iter()
+            .filter(|c| c.index == 6 && ((c.argument >> 16) & 0xFF) as u8 == 185)
+            .map(|c| ((c.argument >> 8) & 0xFF) as u8)
+            .collect();
 
-    // We *did* attempt HS200 — voltage switched to 1.8 V, tuning called,
-    // then the rollback reverted voltage to 3.3 V so the controller's
-    // 1.8 V sampling reference doesn't bleed into the HS@52 retry.
-    let voltage_switches: Vec<SignalVoltage> = driver
-        .host()
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            MockEvent::Voltage(v) => Some(*v),
-            _ => None,
-        })
-        .collect();
-    // Voltage events look like: [V330 (init defensive reset), V180
-    // (HS200 attempt), V330 (HS200 rollback)]. The leading V330 is the
-    // abort_init cleanup that `submit_init` runs upfront to guarantee a
-    // known controller state.
-    assert_eq!(
-        voltage_switches,
-        std::vec![
-            SignalVoltage::V330,
-            SignalVoltage::V180,
-            SignalVoltage::V330
-        ]
-    );
-    assert_eq!(
-        driver.host().last_tuning,
-        Some((21, crate::cmd::MMC_TUNING_BLOCK_SIZE_8BIT as u16))
-    );
-    // But ended up at HighSpeed, not Hs200.
-    assert_eq!(driver.host().last_clock, Some(ClockSpeed::HighSpeed));
-
-    // Two CMD6 SWITCHes for HS_TIMING: first =2 (HS200, failed),
-    // then =1 (HS @ 52 MHz, succeeded).
-    let hs_timing_writes: Vec<u8> = driver
-        .host()
-        .commands
-        .iter()
-        .filter(|c| c.index == 6 && ((c.argument >> 16) & 0xFF) as u8 == 185)
-        .map(|c| ((c.argument >> 8) & 0xFF) as u8)
-        .collect();
-    assert_eq!(hs_timing_writes, std::vec![0x02, 0x01]);
-    assert!(
-        driver.host().aborted_bus_ops.is_empty(),
-        "HS200 fallback must drive every rollback bus operation to completion"
-    );
+        if let Some(expected_error) = expected_error {
+            assert_eq!(
+                result.expect_err("failed clock rollback must abort initialization"),
+                expected_error,
+                "rollback failure must reach the caller: {failure:?}"
+            );
+            assert_eq!(hs_timing_writes, std::vec![0x02]);
+            assert!(
+                !driver
+                    .host()
+                    .events
+                    .contains(&MockEvent::Clock(ClockSpeed::HighSpeed)),
+                "failed rollback must not enter HS52: {failure:?}"
+            );
+            assert_eq!(driver.rca(), 0);
+            assert!(!driver.is_high_capacity());
+            assert_eq!(driver.bus_width, BusWidth::Bit1);
+        } else {
+            result.expect("confirmed clock rollback permits HS52 initialization");
+            // Timing fallback retains the successfully selected 1.8 V signal.
+            // A fixed-rail eMMC board cannot switch its VCCQ to 3.3 V.
+            let voltage_switches: Vec<SignalVoltage> = driver
+                .host()
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    MockEvent::Voltage(v) => Some(*v),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                voltage_switches,
+                std::vec![SignalVoltage::V330, SignalVoltage::V180]
+            );
+            assert_eq!(driver.host().last_clock, Some(ClockSpeed::HighSpeed));
+            assert_eq!(hs_timing_writes, std::vec![0x02, 0x01]);
+            assert!(
+                driver.host().aborted_bus_ops.is_empty(),
+                "HS200 fallback must drive every rollback bus operation to completion"
+            );
+        }
+    }
 }
 
 #[test]
@@ -357,6 +509,7 @@ fn mmc_init_skips_hs200_when_host_refuses_voltage_switch() {
         cmd8_timeout(),             // CMD8
         Ok(ok_r1()),                // CMD55
         acmd41_timeout(),           // ACMD41
+        Ok(ok_r1()),                // CMD0 — MMC fallback reset
         Ok(ocr_ready_mmc_sector()), // CMD1
         Ok(cid_response()),         // CMD2
         Ok(ok_r1()),                // CMD3

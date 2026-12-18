@@ -1,21 +1,44 @@
 #!/usr/bin/env python3
 
+import contextlib
 import importlib.util
+import io
+import itertools
+import json
+import os
+import re
+import shlex
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any
 
 MODULE_PATH = Path(__file__).with_name("ci_plan.py")
 sys.path.insert(0, str(MODULE_PATH.parent))
+
+from ci_impact import analyze_changed_paths
+from ci_suite import SUITE_ROOTS
+from check_ci_routing import mapping_block, named_step_block
+IMPACT_SPEC = importlib.util.spec_from_file_location(
+    "ci_impact", MODULE_PATH.with_name("ci_impact.py")
+)
+assert IMPACT_SPEC is not None and IMPACT_SPEC.loader is not None
+ci_impact = importlib.util.module_from_spec(IMPACT_SPEC)
+IMPACT_SPEC.loader.exec_module(ci_impact)
 SPEC = importlib.util.spec_from_file_location("ci_plan", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
 ci_plan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci_plan)
+import ci_runner_profiles
 
-MAIN_TEST_PREFIXES = ("workspace", "arceos", "starry", "axvisor")
-MAIN_TEST_GROUPS = ("Workspace", "ArceOS", "Starry", "AxVisor")
+# Keep matrix assertions tied to the planner's registered capabilities.  A new
+# test group therefore does not require updating this test's fixture list.
+MAIN_TEST_GROUPS = tuple(ci_plan.TEST_GROUP_OUTPUT_PREFIXES)
+MAIN_TEST_PREFIXES = tuple(ci_plan.TEST_GROUP_OUTPUT_PREFIXES.values())
 
 
 def main_test_rows(plan: dict) -> list[dict]:
@@ -26,12 +49,255 @@ def main_test_rows(plan: dict) -> list[dict]:
     ]
 
 
+def board_type_by_board_name() -> dict[str, str]:
+    """Map registered board routes to their physical board_type declarations."""
+    board_types: dict[str, str] = {}
+    for suite_root in SUITE_ROOTS.values():
+        for config in (ci_plan.WORKSPACE_ROOT / suite_root).rglob("board-*.toml"):
+            name = config.stem.removeprefix("board-")
+            board_types.setdefault(name, tomllib.loads(config.read_text()).get("board_type", ""))
+    return board_types
+
+
+def selected_test_cases(command: str) -> set[str]:
+    tokens = shlex.split(command, comments=True)
+    cases = set()
+    for index, token in enumerate(tokens):
+        if token == "--test-case" and index + 1 < len(tokens):
+            cases.update(tokens[index + 1].split(","))
+        elif token.startswith("--test-case="):
+            cases.update(token.partition("=")[2].split(","))
+    return cases
+
+
 class CiPlanTests(unittest.TestCase):
+    def test_manual_starry_app_selection_preserves_execution_and_rejects_missing_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "apps.toml"
+            manifest.write_text('''schema_version = 3
+phase = "starry_apps"
+group = "Starry Apps"
+
+[[check]]
+id = "smoke-x"
+name = "X smoke"
+cache_key = "fixture-x"
+command = "cargo xtask starry app qemu --all --arch x86_64"
+
+[[check]]
+id = "smoke-a"
+name = "A smoke"
+cache_key = "fixture-a"
+command = "cargo xtask starry app qemu --all --arch aarch64"
+
+[[check]]
+id = "nix-host"
+name = "Nix host"
+runner = "ubuntu-host"
+command = "cargo xtask starry app qemu -t nixos --arch x86_64 --cap nix"
+
+[[check]]
+id = "full-lint"
+name = "Full lint"
+events = ["schedule"]
+enable_boolean_input = "run_clippy_all"
+command = "cargo xtask clippy --all"
+''')
+            for app, arches in (("alpha", ("x86_64", "aarch64")), ("tools/beta", ("x86_64",))):
+                case = root / "apps/starry" / app
+                case.mkdir(parents=True)
+                for arch in arches:
+                    (case / f"qemu-{arch}.toml").write_text("args = []\n")
+            manual = ci_plan.PlanContext(
+                repository="example/project", repository_owner="example",
+                event_name="workflow_dispatch",
+            )
+            scheduled = ci_plan.replace(manual, event_name="schedule")
+            with patch.object(ci_plan, "WORKSPACE_ROOT", root), patch.object(ci_plan, "STARRY_APPS_MANIFEST", manifest):
+                def rows(context=manual, apps=(), arches=()):
+                    return ci_plan.build_starry_apps_plan(context, apps, arches)["starry_apps_matrix"]["include"]
+
+                original = rows()
+                self.assertEqual(len(original), 3)
+                self.assertEqual(len(rows(scheduled)), 4)
+                selected = rows(apps=("alpha", "alpha"))
+                self.assertEqual(len(selected), 2)
+                self.assertEqual(len({row["id"] for row in selected}), 2)
+                for row, template in zip(selected, original[:2]):
+                    arch = template["command"].split()[-1]
+                    self.assertEqual(row["command"], f"cargo xtask starry app qemu -t alpha --arch {arch}")
+                    self.assertEqual(
+                        {k: v for k, v in row.items() if k not in {"id", "name", "command"}},
+                        {k: v for k, v in template.items() if k not in {"id", "name", "command"}},
+                    )
+                self.assertEqual(rows(arches=("aarch64",)), [original[1]])
+                self.assertEqual(rows(arches=("x86_64",)), [original[0], original[2]])
+                self.assertEqual(rows(apps=("nixos",)), [original[2]])
+                self.assertEqual(len(rows(apps=("tools/beta",))), 1)
+                self.assertEqual(len(rows(apps=("alpha",), arches=("aarch64",))), 1)
+                lint = ci_plan.replace(manual, enabled_boolean_inputs=frozenset({"run_clippy_all"}))
+                self.assertEqual(rows(lint, apps=("alpha",))[-1]["command"], "cargo xtask clippy --all")
+                for apps, arches in (
+                    (("missing",), ()), (("../alpha",), ()), (("alpha;true",), ()),
+                    (("tools",), ()), (("tools/beta",), ("aarch64",)),
+                    (("alpha",), ("unknown",)), (("nixos",), ("aarch64",)),
+                ):
+                    with self.subTest(apps=apps, arches=arches), self.assertRaises(ci_plan.PlanError):
+                        rows(apps=apps, arches=arches)
+                with self.assertRaises(ci_plan.PlanError):
+                    rows(scheduled, apps=("alpha",))
+                with self.assertRaises(ci_plan.PlanError):
+                    rows(scheduled, arches=("aarch64",))
+
+    def test_starry_apps_plan_excludes_performance_checks(self):
+        benchmark_ids = {
+            check["id"]
+            for check in ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
+        }
+        context = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="schedule",
+        )
+        plan = ci_plan.build_starry_apps_plan(context)
+
+        self.assertEqual(set(plan), {"starry_apps_matrix"})
+        rows = plan["starry_apps_matrix"]["include"]
+        self.assertTrue(rows)
+        self.assertTrue(all(row["group"] == "Starry Apps" for row in rows))
+        self.assertTrue({row["id"] for row in rows}.isdisjoint(benchmark_ids))
+        self.assertFalse(any(row["performance_report"] for row in rows))
+
+    def test_axvisor_nightly_plan_excludes_performance_checks(self):
+        benchmark_ids = {
+            check["id"]
+            for check in ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
+        }
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                context = ci_plan.PlanContext(
+                    repository="rcore-os/tgoskits",
+                    repository_owner="rcore-os",
+                    event_name=event,
+                )
+                plan = ci_plan.build_axvisor_nightly_plan(context)
+                rows = plan["axvisor_matrix"]["include"]
+
+                self.assertEqual(set(plan), {"axvisor_matrix"})
+                self.assertTrue(rows)
+                self.assertTrue({row["id"] for row in rows}.isdisjoint(benchmark_ids))
+                self.assertFalse(any(row["performance_report"] for row in rows))
+                self.assertTrue(all(row["group"] == "AxVisor" for row in rows))
+
+                # The default main CI matrix never schedules nightly or benchmark rows.
+                main = ci_plan.build_main_plan(context)
+                main_ids = {
+                    row["id"] for row in main["axvisor_matrix"]["include"]
+                }
+                self.assertTrue(main_ids)
+                self.assertTrue(main_ids.isdisjoint({row["id"] for row in rows}))
+
+    def test_benchmarks_plan_owns_every_benchmark_matrix(self):
+        checks = ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
+        expected_ids = {check["id"] for check in checks}
+        context = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="schedule",
+        )
+
+        plan = ci_plan.build_benchmarks_plan(context)
+
+        self.assertEqual(
+            set(plan),
+            {
+                "prepare_matrix",
+                "axvisor_performance_matrix",
+                "starry_performance_matrix",
+                "starry_board_performance_matrix",
+            },
+        )
+        axvisor_rows = plan["axvisor_performance_matrix"]["include"]
+        starry_qemu_rows = plan["starry_performance_matrix"]["include"]
+        starry_board_rows = plan["starry_board_performance_matrix"]["include"]
+        self.assertTrue(axvisor_rows)
+        self.assertTrue(starry_qemu_rows)
+        self.assertTrue(starry_board_rows)
+
+        rows = axvisor_rows + starry_qemu_rows + starry_board_rows
+        self.assertEqual(len(rows), len(expected_ids))
+        self.assertEqual({row["id"] for row in rows}, expected_ids)
+        self.assertTrue(all(row["performance_report"] for row in rows))
+        self.assertTrue(
+            all(
+                row["group"] == ci_plan.AXVISOR_BENCHMARK_GROUP
+                for row in axvisor_rows
+            )
+        )
+        starry_rows = starry_qemu_rows + starry_board_rows
+        self.assertTrue(
+            all(
+                row["group"] == ci_plan.STARRY_APPS_BENCHMARK_GROUP
+                for row in starry_rows
+            )
+        )
+        self.assertTrue(
+            all("board" not in row["runs_on"] for row in starry_qemu_rows)
+        )
+        self.assertTrue(
+            all("board" in row["runs_on"] for row in starry_board_rows)
+        )
+        self.assertTrue(
+            all(row["download_xtask_bin_artifact"] for row in starry_rows)
+        )
+        self.assertTrue(
+            all(
+                row["performance_artifact_prefix"] == "axvisor-nightly-performance"
+                for row in axvisor_rows
+            )
+        )
+        self.assertTrue(
+            all(
+                row["performance_artifact_prefix"]
+                == "starry-apps-nightly-performance"
+                for row in starry_rows
+            )
+        )
+        producer, = plan["prepare_matrix"]["include"]
+        self.assertTrue(producer["upload_xtask_bin_artifact"])
+        self.assertEqual(producer["command"], "cargo build -p tg-xtask")
+        for row in starry_rows:
+            self.assertEqual(
+                row["xtask_bin_artifact_name"],
+                producer["xtask_bin_artifact_name"],
+            )
+
+        with self.assertRaises(ci_plan.PlanError):
+            ci_plan.build_benchmarks_plan(
+                ci_plan.replace(context, event_name="pull_request")
+            )
+
+    def test_axvisor_nightly_rejects_incremental_pr_mode(self):
+        with self.assertRaises(ci_plan.PlanError):
+            ci_plan.build_axvisor_nightly_plan(self.upstream)
+
+    def test_axvisor_nightly_preserves_runner_owner_restrictions(self):
+        context = ci_plan.PlanContext(
+            repository="example/tgoskits",
+            repository_owner="example",
+            event_name="workflow_dispatch",
+        )
+        rows = ci_plan.build_axvisor_nightly_plan(context)["axvisor_matrix"]["include"]
+        self.assertTrue(rows)
+        self.assertTrue(all("self-hosted" not in row["runs_on"] for row in rows))
+
     def setUp(self) -> None:
         self.upstream = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
             repository_owner="rcore-os",
             event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
             base_ref="dev",
         )
 
@@ -60,106 +326,303 @@ class CiPlanTests(unittest.TestCase):
     def test_pull_request_crate_impact_selects_every_check_for_matching_os(
         self,
     ) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            base_ref="dev",
+        common = {
+            "name": "Synthetic check",
+            "group": "Workspace",
+            "phase": "test",
+            "command": "true",
+            "environment": "host",
+            "runs_on": ["ubuntu-latest"],
+            "source": "fixture.toml",
+        }
+        checks = [
+            dict(common, id="static", phase="static"),
+            dict(common, id="shared"),
+            dict(
+                common,
+                id="local",
+                group="ArceOS",
+                impact_targets=["arceos:x86_64"],
+            ),
+            # Display groups do not own OS impact. An OS-wide change also
+            # selects a dependent check hosted by another group/architecture.
+            dict(
+                common,
+                id="cross-group",
+                group="AxVisor",
+                impact_targets=["arceos:riscv64"],
+            ),
+            dict(
+                common,
+                id="unrelated",
+                group="Starry",
+                impact_targets=["starry:x86_64"],
+            ),
+        ]
+        context = ci_plan.replace(
+            self.upstream,
             impact=ci_plan.CiImpact(
                 full=False,
                 reason="fixture",
-                changed_paths=("os/arceos/modules/axhal/src/lib.rs",),
-                changed_packages=("ax-hal",),
-                affected_packages=("ax-hal",),
+                changed_paths=("components/shared-hal/src/lib.rs",),
+                changed_packages=("shared-hal",),
+                affected_packages=("shared-hal",),
                 affected_oses=("arceos",),
-                targets=tuple(
-                    f"arceos:{arch}"
-                    for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
-                ),
+                targets=("arceos:x86_64",),
             ),
         )
 
-        plan = ci_plan.build_main_plan(context)
+        plan = ci_plan._build_main_plan(checks, context)
         rows = self.assert_unique_ids(main_test_rows(plan))
 
-        self.assert_selects_full_group(rows, "Workspace")
-        self.assert_selects_full_group(rows, "ArceOS")
-        self.assertEqual(
-            {row["group"] for row in rows.values()},
-            {"Workspace", "ArceOS"},
-        )
+        self.assertEqual(set(rows), {"shared", "local", "cross-group"})
         self.assertTrue(plan["workspace_required"])
         self.assertTrue(plan["arceos_required"])
         self.assertFalse(plan["starry_required"])
-        self.assertFalse(plan["axvisor_required"])
+        self.assertTrue(plan["axvisor_required"])
 
-    def test_incremental_clippy_uses_bounded_history_without_changing_other_checks(
-        self,
-    ) -> None:
-        plan = ci_plan.build_main_plan(self.upstream)
-        static_rows = self.assert_unique_ids(plan["static_matrix"]["include"])
-        test_rows = self.assert_unique_ids(main_test_rows(plan))
+    def test_workspace_package_inputs_select_standalone_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checks = root / "checks.toml"
+            manifest = """\
+schema_version = 3
+phase = "test"
+group = "AxVisor"
 
-        self.assertEqual(test_rows["run-clippy"]["fetch_depth"], "100")
-        self.assertEqual(static_rows["check-formatting"]["fetch_depth"], "1")
-        self.assertEqual(test_rows["test-with-std"]["fetch_depth"], "1")
+[[check]]
+id = "workspace"
+name = "Workspace checks"
+group = "Workspace"
+command = "run-workspace"
 
-    def test_pull_request_impact_package_selects_standalone_check(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("bootloader/axloader/src/main.rs",),
-                changed_packages=("axloader",),
-                affected_packages=("axloader",),
-            ),
+[[check]]
+id = "run-image"
+name = "Image boot"
+command = "prepare-image && run-image"
+impact_packages = ["image-app", "runtime-fixture", "managed-app", "suite-fixture"]
+
+[[check]]
+id = "starry-suite"
+name = "Starry suite"
+group = "Starry"
+command = "cargo xtask starry test qemu --arch aarch64"
+impact_targets = ["starry:aarch64"]
+impact_packages = ["suite-fixture"]
+[[check.suite]]
+kind = "starry-qemu"
+arch = "aarch64"
+"""
+            checks.write_text(manifest)
+            prepare = root / "static.toml"
+            prepare.write_text("""\
+schema_version = 3
+phase = "static"
+group = "Static"
+[[check]]
+id = "prepare"
+name = "Prepare"
+command = "build-tool"
+upload_xtask_bin_artifact = true
+""")
+            suite = Path("test-suit/starryos/qemu/example/qemu-aarch64.toml")
+            (root / suite.parent).mkdir(parents=True)
+            (root / suite).touch()
+            (root / suite.parent / "build-aarch64-unknown-none-softfloat.toml").touch()
+            suite_command = "cargo xtask starry test qemu --arch aarch64"
+            exact_command = f"{suite_command} --test-case qemu/example"
+
+            package_dirs = {
+                "image-app": "apps/image",
+                "ordinary-app": "apps/image-ordinary",
+                "managed-app": "apps/managed",
+                "runtime-fixture": "fixtures/runtime",
+                "external-fixture": "fixtures/external",
+                "suite-fixture": str(suite.parent / "payload"),
+                **{name: name for name in ci_impact.OS_ROOT_PACKAGES.values()},
+            }
+            packages = [
+                {
+                    "id": name,
+                    "name": name,
+                    "manifest_path": str(root / path / "Cargo.toml"),
+                }
+                for name, path in package_dirs.items()
+            ]
+            members = [name for name in package_dirs if name != "external-fixture"]
+            metadata = {"workspace_members": members, "packages": packages}
+            graph = dict(metadata, resolve={"nodes": [{"id": name} for name in members]})
+            graphs = dict.fromkeys(ci_impact.ARCH_TARGETS, graph)
+            metadata_result = subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(metadata), stderr="",
+            )
+            output = root / "outputs"
+            argv = [
+                "ci_plan.py", "--mode", "main",
+                "--repository", "rcore-os/tgoskits", "--repository-owner", "rcore-os",
+                "--event-name", "pull_request", "--since-ref", "base",
+                "--output-file", str(output), "--summary-file", str(root / "summary"),
+            ]
+
+            def run(paths: list[Path]) -> tuple[int, str]:
+                output.unlink(missing_ok=True)
+                stderr = io.StringIO()
+                with (
+                    patch.object(ci_plan, "WORKSPACE_ROOT", root),
+                    patch.object(ci_plan, "MAIN_PLAN_MANIFESTS", (prepare, checks)),
+                    patch.object(sys, "argv", argv),
+                    patch("ci_impact.changed_paths_since", return_value=paths),
+                    patch("ci_impact.load_metadata_by_arch", return_value=graphs),
+                    patch(
+                        "ci_impact.CI_OWNED_APP_INPUTS",
+                        ((Path("apps/managed"), "starry:qemu:aarch64"),),
+                    ),
+                    patch.object(subprocess, "run", return_value=metadata_result),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    result = ci_plan.main()
+                return result, stderr.getvalue()
+
+            source = Path("apps/image/src/main.rs")
+            config = Path("fixtures/runtime/build.toml")
+            shared = Path("test-suit/host-initramfs/marker")
+            ordinary = Path("apps/image-ordinary/src/main.rs")
+            for paths, selects_image, expected_suite in (
+                ([source], True, None),
+                ([Path("apps/image/build.toml")], True, None),
+                ([config], True, None),
+                ([Path("apps/managed/src/main.rs")], True, suite_command),
+                ([suite.parent / "payload/src/main.rs"], True, suite_command),
+                ([shared], True, suite_command),
+                ([ordinary], False, None),
+                ([suite], False, exact_command),
+                ([suite, source, config, ordinary], True, exact_command),
+            ):
+                with self.subTest(paths=paths):
+                    result, stderr = run(paths)
+                    self.assertEqual(result, 0, stderr)
+                    plan = {
+                        name: json.loads(value)
+                        for name, value in (
+                            line.split("=", 1) for line in output.read_text().splitlines()
+                        )
+                    }
+                    rows = self.assert_unique_ids(main_test_rows(plan))
+                    self.assertEqual("run-image" in rows, selects_image)
+                    if selects_image:
+                        self.assertEqual(
+                            rows["run-image"]["command"], "prepare-image && run-image"
+                        )
+                    self.assertEqual(
+                        [row["command"] for row in rows.values() if row["group"] == "Starry"],
+                        [expected_suite] if expected_suite else [],
+                    )
+
+            checks.write_text(
+                manifest.replace('"image-app"', '"missing", "external-fixture"')
+            )
+            result, stderr = run([source])
+            self.assertEqual(result, 1)
+            self.assertIn("unknown workspace packages", stderr)
+            self.assertIn("external-fixture", stderr)
+            self.assertIn("missing", stderr)
+
+    def test_change_verification_cli_shares_topic_scope_and_keeps_full_branches(self) -> None:
+        incremental = ci_plan.CiImpact(
+            full=False,
+            reason="fixture",
+            changed_paths=("components/shared/src/lib.rs",),
         )
-
-        plan = ci_plan.build_main_plan(context)
-        ids = {row["id"] for row in main_test_rows(plan)}
-
-        self.assertIn("test-axloader-http-smoke", ids)
-        self.assertFalse(any(check_id.startswith("test-arceos-") for check_id in ids))
-        self.assertFalse(any(check_id.startswith("test-starry-") for check_id in ids))
-
-    def test_incremental_pr_uses_std_since_but_full_pr_does_not(self) -> None:
-        incremental = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("components/shared/src/lib.rs",),
-            ),
+        whitelist = analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT, [Path("scripts/test/std_crates.csv")], {}
         )
-        full = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            impact=ci_plan.CiImpact.full_selection("fixture"),
-        )
+        self.assertTrue(whitelist.full)
 
-        incremental_rows = self.assert_unique_ids(
-            main_test_rows(ci_plan.build_main_plan(incremental))
-        )
-        full_rows = self.assert_unique_ids(
-            main_test_rows(ci_plan.build_main_plan(full))
-        )
+        reference = None
+        for event, git_ref, impact, uses_since in (
+            ("pull_request", "refs/pull/1/merge", incremental, True),
+            ("push", "refs/heads/topic", incremental, True),
+            ("push", "refs/heads/topic", whitelist, False),
+            ("push", "refs/heads/dev", incremental, False),
+            ("push", "refs/heads/main", incremental, False),
+            ("push", "refs/tags/v1", incremental, False),
+            ("push", "", incremental, False),
+            ("workflow_dispatch", "refs/heads/topic", incremental, False),
+        ):
+            with self.subTest(event=event, git_ref=git_ref, uses_since=uses_since):
+                with tempfile.TemporaryDirectory() as temporary:
+                    output = Path(temporary) / "outputs"
+                    argv = [
+                        "ci_plan.py", "--mode", "main",
+                        "--repository", "rcore-os/tgoskits",
+                        "--repository-owner", "rcore-os",
+                        "--head-repository", "rcore-os/tgoskits",
+                        "--event-name", event, "--base-ref", "dev",
+                        "--since-ref", "fixture-base", "--output-file", str(output),
+                    ]
+                    with (
+                        patch.dict(os.environ, {"GITHUB_REF": git_ref}),
+                        patch.object(sys, "argv", argv),
+                        patch.object(ci_plan, "analyze_pull_request", return_value=impact),
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        self.assertEqual(ci_plan.main(), 0)
+                    plan = {
+                        name: json.loads(value)
+                        for name, value in (
+                            line.split("=", 1) for line in output.read_text().splitlines()
+                        )
+                    }
+                rows = self.assert_unique_ids(plan["workspace_matrix"]["include"])
+                self.assertEqual(
+                    "$SINCE_REF" in shlex.split(rows["test-with-std"]["command"], comments=True),
+                    uses_since,
+                )
+                selected = {(row["id"], row["command"]) for row in main_test_rows(plan)}
+                if event == "pull_request":
+                    reference = selected
+                elif event == "push" and git_ref == "refs/heads/topic" and not impact.full:
+                    self.assertEqual(selected, reference)
 
-        self.assertIn(
-            '--since "$SINCE_REF"', incremental_rows["test-with-std"]["command"]
+    def test_workspace_checks_share_the_planner_checkout_depth_and_artifact(self) -> None:
+        workflow = (ci_plan.WORKSPACE_ROOT / ".github/workflows/ci.yml").read_text(
+            encoding="utf-8"
         )
-        self.assertNotIn("--since", full_rows["test-with-std"]["command"])
+        depth = re.search(
+            r"(?m)^  CI_INCREMENTAL_FETCH_DEPTH: '([1-9][0-9]*)'$",
+            mapping_block(workflow, "env", 0),
+        )
+        self.assertIsNotNone(depth)
+        checkout = named_step_block(mapping_block(workflow, "plan_ci", 2), "Checkout code")
+        self.assertIn("fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}", checkout)
+
+        with patch.dict(os.environ):
+            os.environ.pop("CI_INCREMENTAL_FETCH_DEPTH", None)
+            default = ci_plan.build_main_plan(self.upstream)
+            os.environ["CI_INCREMENTAL_FETCH_DEPTH"] = "37"
+            configured = ci_plan.build_main_plan(self.upstream)
+
+        for plan, expected_depth in ((default, depth[1]), (configured, "37")):
+            rows = self.assert_unique_ids(plan["workspace_matrix"]["include"])
+            producers = [
+                row["xtask_bin_artifact_name"]
+                for row in plan["static_matrix"]["include"]
+                if row["upload_xtask_bin_artifact"]
+            ]
+            for check_id in ("run-clippy", "test-with-std"):
+                row = rows[check_id]
+                with self.subTest(check=check_id, depth=expected_depth):
+                    self.assertEqual(row["fetch_depth"], expected_depth)
+                    self.assertTrue(row["download_xtask_bin_artifact"])
+                    self.assertEqual(producers, [row["xtask_bin_artifact_name"]])
 
     def test_app_only_impact_does_not_select_runtime_checks(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
             repository_owner="rcore-os",
             event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
             base_ref="dev",
             impact=ci_plan.CiImpact(
                 full=False,
@@ -172,8 +635,20 @@ class CiPlanTests(unittest.TestCase):
         plan = ci_plan.build_main_plan(context)
         rows = self.assert_unique_ids(main_test_rows(plan))
 
-        self.assert_selects_full_group(rows, "Workspace")
-        self.assertEqual({row["group"] for row in rows.values()}, {"Workspace"})
+        catalog = {
+            check["id"]: check
+            for check in ci_plan.load_catalog(ci_plan.MAIN_MANIFESTS)
+        }
+        expected_workspace = {
+            check_id
+            for check_id, check in catalog.items()
+            if check["phase"] == "test"
+            and check["group"] == "Workspace"
+            and not check.get("impact_targets")
+            and not check.get("impact_packages")
+            and not check.get("impact_paths")
+        }
+        self.assertEqual(set(rows), expected_workspace)
         self.assertTrue(plan["workspace_required"])
         for prefix in ("arceos", "starry", "axvisor"):
             self.assertFalse(plan[f"{prefix}_required"])
@@ -183,7 +658,7 @@ class CiPlanTests(unittest.TestCase):
         impact = ci_plan.CiImpact(
             full=False,
             reason="must be ignored outside pull requests",
-            changed_paths=("virtualization/arm_vcpu/src/lib.rs",),
+            changed_paths=("components/axcpu/src/arch/aarch64/mod.rs",),
             targets=("axvisor:aarch64",),
         )
         for event_name in ("push", "workflow_dispatch"):
@@ -207,83 +682,146 @@ class CiPlanTests(unittest.TestCase):
                 self.assertEqual(with_impact, baseline)
                 self.assert_unique_ids(main_test_rows(with_impact))
 
-    def test_pure_test_suite_change_runs_only_the_exact_registered_case(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            base_ref="dev",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("test-suit/starryos/qemu/system/qemu-aarch64.toml",),
-                test_suite_paths=("test-suit/starryos/qemu/system/qemu-aarch64.toml",),
-                exclusive=True,
-            ),
+    def test_axvisor_board_build_change_groups_cases_by_build_config(self) -> None:
+        suite_trees = (
+            "apps/axvisor/normal",
+            "test-suit/axvisor",
+            "benchmarks/axvisor",
         )
+        for suite_tree, independent in itertools.product(suite_trees, (False, True)):
+            with (
+                self.subTest(suite_tree=suite_tree, independent=independent),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                root = Path(temp_dir)
+                suite_root = root / suite_tree / "board-demo"
+                (suite_root / "smoke").mkdir(parents=True)
+                (suite_root / "ping").mkdir(parents=True)
+                build_dir = suite_root / "ping" if independent else suite_root
+                build_config = build_dir / "build-aarch64-unknown-none-softfloat.toml"
+                build_config.write_text("target = 'aarch64-unknown-none-softfloat'\n")
+                (suite_root / "smoke/board-demo.toml").write_text("\n")
+                (suite_root / "ping/board-demo.toml").write_text("\n")
+                app_case = suite_tree.startswith("apps/")
+                selector = ("board-demo/ping" if independent else "board-demo/ping,board-demo/smoke") if app_case else ("board-demo/ping" if independent else "ping,smoke")
+                checks = [
+                    {
+                        "id": "axvisor-board-demo",
+                        "name": "Board Demo · Suites",
+                        "suite": [{
+                            "kind": "axvisor-board",
+                            "board": "demo",
+                            "cases": selector.split(","),
+                        }],
+                    }
+                ]
 
-        plan = ci_plan.build_main_plan(context)
+                ci_plan.validate_suite_catalog(root, checks)
+                selections = ci_plan.resolve_suite_selections(
+                    root,
+                    checks,
+                    [build_config.relative_to(root).as_posix()],
+                )
 
-        self.assertFalse(plan["static_required"])
-        self.assertEqual(plan["static_matrix"]["include"], [])
-        self.assertFalse(plan["workspace_required"])
-        self.assertFalse(plan["arceos_required"])
-        self.assertTrue(plan["starry_required"])
-        self.assertFalse(plan["axvisor_required"])
-        self.assertEqual(
-            [row["name"] for row in plan["starry_matrix"]["include"]],
-            ["QEMU aarch64 · qemu/system"],
-        )
-        self.assertEqual(
-            plan["starry_matrix"]["include"][0]["command"],
-            "cargo xtask starry test qemu --arch aarch64 --test-case qemu/system",
-        )
+                self.assertEqual(len(selections), 1)
+                self.assertEqual(
+                    selections[0].command,
+                    ("cargo xtask axvisor app board --group normal --app " if app_case else
+                     "cargo xtask axvisor test board --test-case ")
+                    + f"{selector} --board demo",
+                )
 
-    def test_pure_board_suite_change_runs_only_the_exact_board_case(self) -> None:
-        path = (
-            "test-suit/starryos/board-orangepi-5-plus/"
-            "native-hardware-smoke/board-orangepi-5-plus.toml"
-        )
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            base_ref="dev",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(path,),
-                test_suite_paths=(path,),
-                exclusive=True,
-            ),
-        )
+    def test_generic_driver_suite_routes_source_and_rejects_missing_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            case = root / "test-suit/arceos/drivers/packet-link"
+            (case / "src").mkdir(parents=True)
+            (case / "build-x86_64-unknown-none.toml").write_text("features = []\n")
+            (case / "qemu-x86_64.toml").write_text("args = []\n")
+            second_case = root / "test-suit/arceos/drivers/packet-datagram"
+            (second_case / "src").mkdir(parents=True)
+            (second_case / "build-x86_64-unknown-none.toml").write_text(
+                "features = []\n"
+            )
+            (second_case / "qemu-x86_64.toml").write_text("args = []\n")
+            source = "test-suit/arceos/drivers/packet-link/src/main.rs"
+            (root / source).write_text("fn main() {}\n")
+            second_source = "test-suit/arceos/drivers/packet-datagram/src/main.rs"
+            (root / second_source).write_text("fn main() {}\n")
+            registration = {"kind": "arceos-qemu", "arch": "x86_64", "group": "drivers"}
+            checks = [{"id": "driver-suite", "name": "drivers", "suite": [registration]}]
 
-        plan = ci_plan.build_main_plan(context)
+            ci_plan._validate_suite_registrations([registration], "synthetic")
+            with self.assertRaisesRegex(ci_plan.PlanError, "unsupported"):
+                ci_plan._validate_suite_registrations(
+                    [{**registration, "group": []}], "synthetic"
+                )
+            ci_plan.validate_suite_catalog(root, checks)
+            selections = ci_plan.resolve_suite_selections(
+                root, checks, [source, second_source]
+            )
+            self.assertEqual(
+                {selection.source_path for selection in selections},
+                {source, second_source},
+            )
+            self.assertEqual(len({selection.row_id for selection in selections}), 2)
+            selection = next(
+                selection for selection in selections if selection.source_path == source
+            )
+            self.assertEqual(selection.template_id, "driver-suite")
+            self.assertEqual(
+                selection.command,
+                "cargo xtask arceos test qemu --arch x86_64 "
+                "--test-group drivers --test-case packet-link",
+            )
+            registration["cases"] = ["missing-endpoint"]
+            with self.assertRaisesRegex(ci_plan.SuiteRouteError, "missing"):
+                ci_plan.validate_suite_catalog(root, checks)
 
-        self.assertFalse(plan["static_required"])
-        self.assertEqual(
-            [row["name"] for row in plan["starry_matrix"]["include"]],
-            ["Board OrangePi 5 Plus · native-hardware-smoke"],
-        )
-        self.assertEqual(
-            plan["starry_matrix"]["include"][0]["command"],
-            "cargo xtask starry test board --test-case native-hardware-smoke "
-            "--board orangepi-5-plus",
-        )
+    def test_board_suite_changes_share_one_build_configuration_row(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            wrapper = root / "test-suit/starryos/board-demo"
+            (wrapper / "build-aarch64-unknown-none-softfloat.toml").parent.mkdir(
+                parents=True
+            )
+            (wrapper / "build-aarch64-unknown-none-softfloat.toml").write_text(
+                "features = []\n"
+            )
+            first = wrapper / "first/board-demo.toml"
+            second = wrapper / "second/board-demo.toml"
+            first.parent.mkdir()
+            second.parent.mkdir()
+            first.write_text("board = 'demo'\n")
+            second.write_text("board = 'demo'\n")
+            registration = {"kind": "starry-board", "board": "demo"}
+            checks = [{"id": "board-suite", "name": "Board demo", "suite": [registration]}]
+            ci_plan.validate_suite_catalog(root, checks)
+
+            sources = [
+                first.relative_to(root).as_posix(),
+                second.relative_to(root).as_posix(),
+            ]
+            selections = ci_plan.resolve_suite_selections(root, checks, sources)
+
+            self.assertEqual(len(selections), 1)
+            self.assertEqual(selections[0].template_id, "board-suite")
+            self.assertIn("first,second", selections[0].command)
 
     def test_unregistered_test_suite_fails_planning(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
             repository_owner="rcore-os",
             event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
             impact=ci_plan.CiImpact(
                 full=False,
                 reason="fixture",
                 changed_paths=(
-                    "test-suit/starryos/board-rock-4d/boot/board-rock-4d.toml",
+                    "test-suit/starryos/generated-suite/config.toml",
                 ),
                 test_suite_paths=(
-                    "test-suit/starryos/board-rock-4d/boot/board-rock-4d.toml",
+                    "test-suit/starryos/generated-suite/config.toml",
                 ),
                 exclusive=True,
             ),
@@ -292,14 +830,42 @@ class CiPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ci_plan.PlanError, "not registered"):
             ci_plan.build_main_plan(context)
 
-    def test_unsupported_test_group_fails_planning(self) -> None:
-        with self.assertRaisesRegex(
-            ci_plan.PlanError,
-            "unsupported group 'Future OS'",
-        ):
-            ci_plan._build_test_group_outputs(
-                [{"id": "future-os-check", "group": "Future OS"}]
+    def test_manual_axvisor_app_paths_do_not_require_ci_registration(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            group = Path("apps/axvisor/normal")
+            manual_app = group / "manual-demo"
+            marker = manual_app / "ci.toml"
+            case = manual_app / "functional/board-example.toml"
+            build = case.with_name("build-aarch64-unknown-none-softfloat.toml")
+            shared_config = manual_app / "configs/guest.toml"
+            for path in (marker, case, build, shared_config):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("", encoding="utf-8")
+            (root / marker).write_text('mode = "manual"\n', encoding="utf-8")
+
+            self.assertEqual(
+                ci_plan.resolve_suite_selections(
+                    root, [], [path.as_posix() for path in (marker, case, shared_config)],
+                ),
+                [],
             )
+            with self.assertRaisesRegex(ci_plan.SuiteRouteError, "not registered in CI"):
+                ci_plan.resolve_suite_selections(
+                    root, [], [(group / "unregistered-demo/config.toml").as_posix()],
+                )
+
+            checks = [{
+                "id": "registered-demo",
+                "name": "Board example",
+                "suite": [{
+                    "kind": "axvisor-board",
+                    "board": "example",
+                    "cases": ["manual-demo/functional"],
+                }],
+            }]
+            selections = ci_plan.resolve_suite_selections(root, checks, [case.as_posix()])
+            self.assertEqual([selection.template_id for selection in selections], ["registered-demo"])
 
     def test_manifest_rejects_unsupported_test_group(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -324,104 +890,16 @@ command = "true"
             ):
                 ci_plan._load_manifest(manifest)
 
-    def test_multiple_test_suite_changes_form_a_stable_exact_union(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(
-                    "test-suit/axvisor/normal/qemu-acpi/direct-acpi/qemu-x86_64-vmx.toml",
-                    "test-suit/starryos/qemu/system/qemu-aarch64.toml",
-                ),
-                test_suite_paths=(
-                    "test-suit/axvisor/normal/qemu-acpi/direct-acpi/qemu-x86_64-vmx.toml",
-                    "test-suit/starryos/qemu/system/qemu-aarch64.toml",
-                ),
-                exclusive=True,
-            ),
-        )
-
-        plan = ci_plan.build_main_plan(context)
-        axvisor_rows = plan["axvisor_matrix"]["include"]
-        starry_rows = plan["starry_matrix"]["include"]
-
-        self.assertEqual(
-            [row["name"] for row in axvisor_rows],
-            ["VMX x86_64 · direct-acpi-vmx"],
-        )
-        self.assertEqual(
-            [row["name"] for row in starry_rows],
-            ["QEMU aarch64 · qemu/system"],
-        )
-        self.assertTrue(
-            all(
-                not row["download_xtask_bin_artifact"]
-                for row in axvisor_rows + starry_rows
-            )
-        )
-
-    def test_starry_grouped_subcase_runs_only_that_subcase_on_registered_arches(
-        self,
-    ) -> None:
-        path = "test-suit/starryos/qemu/system/test-pivot-root/src/main.c"
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(path,),
-                test_suite_paths=(path,),
-                exclusive=True,
-            ),
-        )
-
-        rows = ci_plan.build_main_plan(context)["starry_matrix"]["include"]
-
-        self.assertEqual(len(rows), 4)
-        self.assertEqual(
-            {row["name"] for row in rows},
-            {
-                f"QEMU {arch} · qemu/test-pivot-root"
-                for arch in ("aarch64", "loongarch64", "riscv64", "x86_64")
-            },
-        )
-        self.assertTrue(
-            all("--test-case qemu/test-pivot-root" in row["command"] for row in rows)
-        )
-
-    def test_precise_board_input_does_not_select_same_arch_qemu(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("os/StarryOS/configs/board/visionfive2.toml",),
-                input_selections=("starry:board:visionfive2",),
-                targets=("starry:riscv64",),
-            ),
-        )
-
-        ids = {
-            row["id"]
-            for row in main_test_rows(ci_plan.build_main_plan(context))
-        }
-
-        self.assertIn("test-starry-self-hosted-board-visionfive2", ids)
-        self.assertNotIn("test-starry-riscv64-qemu", ids)
-
     def test_suite_plus_os_wide_crate_uses_the_broader_os_checks(self) -> None:
-        path = "test-suit/starryos/qemu/system/qemu-aarch64.toml"
+        # The suite path is deliberately synthetic: because the OS-wide crate
+        # impact already covers Starry, planner routing must not depend on a
+        # particular registered case being present.
+        path = "test-suit/starryos/qemu/generated-suite/config.toml"
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
             repository_owner="rcore-os",
             event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
             impact=ci_plan.CiImpact(
                 full=False,
                 reason="fixture",
@@ -432,7 +910,7 @@ command = "true"
                 test_suite_paths=(path,),
                 targets=tuple(
                     f"starry:{arch}"
-                    for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
+                    for arch in ci_plan.ARCH_TARGETS
                 ),
             ),
         )
@@ -449,10 +927,11 @@ command = "true"
             repository="rcore-os/tgoskits",
             repository_owner="rcore-os",
             event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
             impact=ci_plan.CiImpact(
                 full=False,
                 reason="fixture",
-                changed_paths=("os/StarryOS/configs/board/future-board.toml",),
+                changed_paths=("os/StarryOS/configs/board/future-board-board.toml",),
                 input_selections=("starry:board:future-board",),
             ),
         )
@@ -461,50 +940,314 @@ command = "true"
         rows = self.assert_unique_ids(main_test_rows(plan))
 
         self.assert_selects_full_group(rows, "Starry")
-        self.assertFalse(
-            any(row["group"] in {"ArceOS", "AxVisor"} for row in rows.values())
-        )
+        self.assertTrue(any(row["group"] == "AxVisor" for row in rows.values()))
         self.assertEqual(plan["arceos_matrix"]["include"], [])
-        self.assertEqual(plan["axvisor_matrix"]["include"], [])
 
-    def test_fork_repository_filters_owner_checks_and_falls_back_from_qcs(
-        self,
-    ) -> None:
-        context = ci_plan.PlanContext(
-            repository="contributor/tgoskits",
-            repository_owner="contributor",
-            event_name="push",
-        )
-        plan = ci_plan.build_main_plan(context)
-        static_rows = self.assert_unique_ids(plan["static_matrix"]["include"])
-        test_rows = self.assert_unique_ids(main_test_rows(plan))
-
-        self.assertTrue(
-            {
-                "run-clippy",
-                "test-with-std",
-                "test-arceos-aarch64-qemu-app-suites",
-                "test-axvisor-aarch64-qemu-panic-http-control-plane-ivc",
-                "test-starry-aarch64-qemu",
-            }.issubset(test_rows)
-        )
-        self.assertFalse(any("board" in row["id"] for row in test_rows.values()))
-        self.assertTrue(
-            all(
-                row["runs_on"] == ["ubuntu-latest"]
-                for row in (*static_rows.values(), *test_rows.values())
+    def test_precise_board_input_does_not_select_same_os_qemu(self) -> None:
+        catalog = ci_plan.load_catalog(ci_plan.MAIN_MANIFESTS)
+        board_check = next(
+            check
+            for check in catalog
+            if any(
+                registration["kind"].endswith("-board")
+                for registration in check.get("suite", ())
             )
         )
-        self.assertEqual(static_rows["check-formatting"]["runs_on"], ["ubuntu-latest"])
-        self.assertEqual(
-            static_rows["check-formatting"]["container_image"],
-            "ghcr.io/contributor/tgoskits-container:latest",
+        board_registration = next(
+            registration
+            for registration in board_check["suite"]
+            if registration["kind"].endswith("-board")
         )
-        self.assertFalse(static_rows["check-formatting"]["download_xtask_bin_artifact"])
-        clippy = test_rows["run-clippy"]
-        self.assertEqual(clippy["runs_on"], ["ubuntu-latest"])
-        self.assertEqual(clippy["fetch_depth"], "100")
-        self.assertTrue(clippy["download_xtask_bin_artifact"])
+        os_name = board_registration["kind"].partition("-")[0]
+        board = board_registration["board"]
+        qemu_ids = {
+            check["id"]
+            for check in catalog
+            if any(
+                registration["kind"] == f"{os_name}-qemu"
+                for registration in check.get("suite", ())
+            )
+        }
+        self.assertTrue(qemu_ids)
+
+        context = ci_plan.replace(
+            self.upstream,
+            impact=ci_plan.CiImpact(
+                full=False,
+                reason="precise board input fixture",
+                changed_paths=(),
+                input_selections=(f"{os_name}:board:{board}",),
+            ),
+        )
+        rows = self.assert_unique_ids(main_test_rows(ci_plan.build_main_plan(context)))
+
+        self.assertIn(board_check["id"], rows)
+        self.assertTrue(qemu_ids.isdisjoint(rows))
+
+    def test_runner_policy_preserves_fork_and_profile_boundaries(self) -> None:
+        common = {
+            "name": "Synthetic check",
+            "group": "Workspace",
+            "command": "true",
+            "environment": "host",
+            "source": "fixture.toml",
+        }
+        checks = [
+            dict(common, id="static", phase="static", runs_on=["ubuntu-latest"]),
+            dict(common, id="hosted", phase="test", runs_on=["ubuntu-latest"]),
+        ]
+        board = dict(
+            common,
+            phase="test",
+            runs_on=["self-hosted", "linux", "board"],
+            required_owner="rcore-os",
+        )
+        checks.extend(
+            (
+                dict(board, id="board-opt-in", allow_fork_pull_request=True),
+                dict(board, id="board-default"),
+                dict(
+                    board,
+                    id="board-wifi",
+                    allow_fork_pull_request=True,
+                    wifi_secrets=True,
+                ),
+                dict(
+                    common,
+                    id="qcs-fallback",
+                    phase="test",
+                    runs_on=["self-hosted", "linux", "qcs"],
+                    self_hosted_owner="rcore-os",
+                    fallback_environment="base",
+                ),
+                dict(
+                    board,
+                    id="kvm",
+                    runs_on=["self-hosted", "linux", "kvm"],
+                ),
+            )
+        )
+        fork_pr = ci_plan.replace(
+            self.upstream, head_repository="contributor/tgoskits"
+        )
+        all_self_hosted = {
+            "board-opt-in", "board-default", "board-wifi", "qcs-fallback", "kvm"
+        }
+        for context, expected in (
+            (self.upstream, all_self_hosted),
+            (fork_pr, {"board-opt-in"}),
+            (ci_plan.replace(fork_pr, head_repository=""), set()),
+            (
+                ci_plan.replace(fork_pr, repository="rcore-os/another-project"),
+                set(),
+            ),
+            (
+                ci_plan.replace(fork_pr, repository_owner="contributor"),
+                set(),
+            ),
+            (
+                ci_plan.replace(
+                    fork_pr,
+                    repository="contributor/tgoskits",
+                    repository_owner="contributor",
+                ),
+                set(),
+            ),
+            (
+                ci_plan.replace(
+                    fork_pr,
+                    repository="contributor/tgoskits",
+                    repository_owner="contributor",
+                    event_name="push",
+                ),
+                set(),
+            ),
+        ):
+            with self.subTest(context=context):
+                rows = main_test_rows(ci_plan._build_main_plan(checks, context))
+                self.assertEqual(
+                    {row["id"] for row in rows if "self-hosted" in row["runs_on"]},
+                    expected,
+                )
+                self.assertTrue(any(row["id"] == "hosted" for row in rows))
+                if not expected or context == fork_pr:
+                    fallback = next(row for row in rows if row["id"] == "qcs-fallback")
+                    self.assertEqual(fallback["runs_on"], ["ubuntu-latest"])
+                    self.assertTrue(fallback["download_xtask_bin_artifact"])
+
+        disabled = [dict(check, allow_fork_pull_request=False) for check in checks]
+        rows = main_test_rows(ci_plan._build_main_plan(disabled, fork_pr))
+        self.assertTrue(all("self-hosted" not in row["runs_on"] for row in rows))
+
+    def test_cli_reports_actual_runner_allocation_and_secret_exclusions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            summary_file = Path(temp_dir) / "summary.md"
+            outputs_file = Path(temp_dir) / "outputs"
+            inherited_output = Path(temp_dir) / "inherited-output"
+            result = subprocess.run(
+                [
+                    sys.executable, str(MODULE_PATH), "--mode", "main",
+                    "--repository", "rcore-os/tgoskits",
+                    "--repository-owner", "rcore-os",
+                    "--event-name", "pull_request",
+                    "--head-repository", "contributor/tgoskits",
+                    "--base-ref", "dev", "--since-ref", "invalid-fixture-ref",
+                    "--summary-file", str(summary_file),
+                    "--output-file", str(outputs_file),
+                ],
+                env={**os.environ, "GITHUB_OUTPUT": str(inherited_output)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs = dict(
+                (name, json.loads(value))
+                for line in outputs_file.read_text(encoding="utf-8").splitlines()
+                for name, _, value in (line.partition("="),)
+            )
+            self.assertFalse(inherited_output.exists())
+            rows = main_test_rows(outputs)
+            self_hosted_rows = [row for row in rows if "self-hosted" in row["runs_on"]]
+            self.assertTrue(self_hosted_rows)
+            summary = summary_file.read_text(encoding="utf-8")
+            self.assertIn(f"Self-hosted checks selected: {len(self_hosted_rows)}", summary)
+            for row in self_hosted_rows:
+                self.assertIn(f"`{row['id']}`: `self-hosted, linux, board`", summary)
+            for check in ci_plan.load_catalog(ci_plan.MAIN_MANIFESTS):
+                if check.get("wifi_secrets", False):
+                    self.assertIn(
+                        f"`{check['id']}`: Wi-Fi repository secrets are unavailable",
+                        summary,
+                    )
+
+    def test_runner_profile_fork_opt_in_requires_board_and_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manifest = Path(temp_dir) / "runners.toml"
+            for flag, labels, owner, error in (
+                ("true", ["self-hosted", "linux", "board"], "rcore-os", None),
+                ('"true"', ["self-hosted", "board"], "rcore-os", "must be boolean"),
+                ("true", ["ubuntu-latest", "board"], "rcore-os", "requires a self-hosted board"),
+                ("true", ["self-hosted", "qcs"], "rcore-os", "requires a self-hosted board"),
+                ("true", ["self-hosted", "board"], None, "required_owner"),
+            ):
+                with self.subTest(flag=flag, labels=labels, owner=owner):
+                    owner_line = f'required_owner = "{owner}"' if owner else ""
+                    manifest.write_text(
+                        'schema_version = 3\n'
+                        '[profile.ubuntu-base]\nruns_on = ["ubuntu-latest"]\nenvironment = "base"\n'
+                        '[profile.fixture]\n'
+                        f'runs_on = {json.dumps(labels)}\nenvironment = "host"\n'
+                        f'{owner_line}\nallow_fork_pull_request = {flag}\n',
+                        encoding="utf-8",
+                    )
+                    if error:
+                        with self.assertRaisesRegex(ci_runner_profiles.RunnerProfileError, error):
+                            ci_runner_profiles.load_runner_profiles(manifest)
+                    else:
+                        ci_runner_profiles.load_runner_profiles(manifest)
+
+    def test_board_checks_declare_a_resource_group_and_qemu_does_not(self) -> None:
+        context = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="schedule",
+        )
+        main_rows = main_test_rows(ci_plan.build_main_plan(context))
+        nightly_rows = ci_plan.build_axvisor_nightly_plan(context)["axvisor_matrix"][
+            "include"
+        ]
+        benchmark_plan = ci_plan.build_benchmarks_plan(context)
+        benchmark_rows = (
+            benchmark_plan["axvisor_performance_matrix"]["include"]
+            + benchmark_plan["starry_performance_matrix"]["include"]
+            + benchmark_plan["starry_board_performance_matrix"]["include"]
+        )
+        catalog = {
+            check["id"]: check
+            for check in ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        }
+        declared_groups = {
+            check["resource_group"]
+            for check in catalog.values()
+            if check.get("resource_group")
+        }
+        board_types = board_type_by_board_name()
+        board_groups: dict[str, set[str]] = {}
+        for row in (*main_rows, *nightly_rows, *benchmark_rows):
+            check = catalog[row["id"]]
+            boards = {
+                registration["board"]
+                for registration in check.get("suite", ())
+                if "board" in registration
+            }
+            if boards:
+                self.assertIn("board", row["runs_on"])
+                for board in boards:
+                    board_groups.setdefault(board, set()).add(
+                        row["resource_group"]
+                    )
+                possible_groups = set.intersection(
+                    *(
+                        {
+                            group
+                            for group in declared_groups
+                            # The suite name can identify a shared runner group
+                            # even when the case leases a registered board alias.
+                            if any(
+                                name.lower() == group.lower()
+                                or name.lower().startswith(f"{group.lower()}-")
+                                for name in (board, board_types.get(board, board))
+                            )
+                        }
+                        for board in boards
+                    )
+                )
+                if possible_groups:
+                    self.assertTrue(
+                        row["resource_group"],
+                        f"board checks must declare a resource group: {boards}",
+                    )
+                    self.assertIn(row["resource_group"], possible_groups)
+                else:
+                    self.assertEqual(row["resource_group"], "")
+                self.assertEqual(
+                    row["resource_group"], check.get("resource_group", "")
+                )
+            else:
+                self.assertNotIn("board", row["runs_on"])
+                self.assertEqual(row["resource_group"], "")
+
+        for board, groups in board_groups.items():
+            self.assertLessEqual(
+                len(groups),
+                1,
+                f"one registered board must use one resource group: {board}",
+            )
+
+    def test_manifest_rejects_invalid_node_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manifest = Path(temp_dir) / "node.toml"
+            manifest.write_text(
+                """\
+schema_version = 3
+phase = "test"
+group = "AxVisor"
+
+[[check]]
+id = "node-check"
+name = "Node check"
+command = "true"
+node_version = "latest"
+""",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(
+                ci_plan.PlanError,
+                "node_version must be a Node version",
+            ):
+                ci_plan.load_catalog((manifest,))
 
     def test_event_and_boolean_input_select_checks_independently(self) -> None:
         check = {"events": ["schedule"], "enable_boolean_input": "run_optional"}
@@ -522,6 +1265,168 @@ command = "true"
                     enabled_boolean_inputs=enabled,
                 )
                 self.assertEqual(ci_plan._is_enabled(check, context), expected)
+
+    def test_suite_selection_uses_the_complete_pull_request_override(self) -> None:
+        suite_command = "cargo xtask example test board --test-case synthetic-case"
+        override = f"build-synthetic-guest --config synthetic-guest-build.toml && {suite_command}"
+        template = {
+            "id": "synthetic-board-check",
+            "name": "Synthetic board check",
+            "group": "AxVisor",
+            "phase": "test",
+            "runs_on": ["self-hosted", "linux", "board"],
+            "environment": "host",
+            "command": "run-synthetic-board-suite",
+            "pull_request_command": override,
+            "source": "synthetic.toml",
+        }
+        selection = ci_plan.SuiteSelection(
+            template_id="synthetic-board-check",
+            row_id="suite-synthetic-board-check-synthetic-case",
+            leaf_name="Board · synthetic-case",
+            command=suite_command,
+            source_path="test-suit/axvisor/synthetic/board-synthetic.toml",
+        )
+        incremental = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
+            base_ref="dev",
+            impact=ci_plan.CiImpact(
+                full=False, reason="fixture", changed_paths=(selection.source_path,)
+            ),
+        )
+
+        # The override replaces the row command completely: prerequisite and
+        # board run are both intact, and the board run is not repeated.
+        row = ci_plan._normalize_suite_selection(template, selection, incremental)
+        self.assertEqual(row["command"], override)
+        self.assertEqual(row["command"].count(suite_command), 1)
+
+        # Anywhere the override does not apply the exact selection still runs.
+        del template["pull_request_command"]
+        for context in (
+            ci_plan.replace(incremental, event_name="push"),
+            ci_plan.replace(
+                incremental,
+                impact=ci_plan.CiImpact(
+                    full=True, reason="fixture", changed_paths=(selection.source_path,)
+                ),
+            ),
+            incremental,
+        ):
+            with self.subTest(event=context.event_name, full=context.impact.full):
+                self.assertEqual(
+                    ci_plan._normalize_suite_selection(template, selection, context)[
+                        "command"
+                    ],
+                    selection.command,
+                )
+
+    def test_manifest_defaults_and_impact_paths(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(ci_plan, "WORKSPACE_ROOT", Path(temp_dir)),
+            patch.object(ci_plan, "validate_suite_catalog"),
+        ):
+            root = Path(temp_dir)
+            static_manifest = root / "static.toml"
+            static_manifest.write_text(
+                """\
+schema_version = 3
+phase = "static"
+group = "Static"
+
+[[check]]
+id = "static-producer"
+name = "Static producer"
+upload_xtask_bin_artifact = true
+command = "true"
+""",
+                encoding="utf-8",
+            )
+            test_manifest = root / "workspace.toml"
+            test_manifest.write_text(
+                """\
+schema_version = 3
+phase = "test"
+group = "Workspace"
+
+[defaults]
+apk_region = "us"
+download_xtask_bin_artifact = true
+node_version = "24"
+
+[[check]]
+id = "inherits-defaults"
+name = "Inherits defaults"
+command = "true"
+
+[[check]]
+id = "path-gated"
+name = "Path gated"
+download_xtask_bin_artifact = false
+apk_region = "local"
+node_version = ""
+impact_paths = ["tools/demo"]
+command = "true"
+""",
+                encoding="utf-8",
+            )
+            checks = ci_plan.load_catalog((static_manifest, test_manifest))
+            context = ci_plan.PlanContext(
+                repository="rcore-os/tgoskits",
+                repository_owner="rcore-os",
+                event_name="pull_request",
+                head_repository="rcore-os/tgoskits",
+                impact=ci_plan.CiImpact(
+                    full=False,
+                    reason="unrelated",
+                    changed_paths=("components/other/src/lib.rs",),
+                ),
+            )
+            unrelated_plan = ci_plan._build_main_plan(checks, context)
+            unrelated_rows = self.assert_unique_ids(main_test_rows(unrelated_plan))
+            self.assertEqual(set(unrelated_rows), {"inherits-defaults"})
+            self.assertEqual(unrelated_rows["inherits-defaults"]["apk_region"], "us")
+            self.assertEqual(unrelated_rows["inherits-defaults"]["node_version"], "24")
+            self.assertTrue(unrelated_rows["inherits-defaults"]["download_xtask_bin_artifact"])
+
+            matching_context = ci_plan.replace(
+                context,
+                impact=ci_plan.CiImpact(
+                    full=False,
+                    reason="matching",
+                    changed_paths=("tools/demo/src/lib.rs",),
+                ),
+            )
+            matching_rows = self.assert_unique_ids(
+                main_test_rows(ci_plan._build_main_plan(checks, matching_context))
+            )
+            self.assertEqual(set(matching_rows), {"inherits-defaults", "path-gated"})
+            self.assertEqual(matching_rows["path-gated"]["apk_region"], "local")
+            self.assertEqual(matching_rows["path-gated"]["node_version"], "")
+            self.assertFalse(matching_rows["path-gated"]["download_xtask_bin_artifact"])
+
+            bad_defaults = root / "bad-defaults.toml"
+            bad_defaults.write_text(
+                'schema_version = 3\nphase = "test"\ngroup = "Workspace"\n'
+                '[defaults]\nid = "forbidden"\n'
+                '[[check]]\nid = "a"\nname = "A"\ncommand = "true"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ci_plan.PlanError, "defaults has unsupported fields"):
+                ci_plan.load_catalog((bad_defaults,))
+
+            bad_paths = root / "bad-paths.toml"
+            bad_paths.write_text(
+                'schema_version = 3\nphase = "test"\ngroup = "Workspace"\n'
+                '[[check]]\nid = "a"\nname = "A"\nimpact_paths = ["../outside"]\ncommand = "true"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ci_plan.PlanError, "relative repository paths"):
+                ci_plan.load_catalog((bad_paths,))
 
     def assert_unique_ids(
         self, rows: list[dict[str, Any]]

@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.39](https://github.com/rcore-os/tgoskits/compare/starryos-v0.5.38...starryos-v0.5.39) - 2026-09-22
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.5.38](https://github.com/rcore-os/tgoskits/compare/starryos-v0.5.37...starryos-v0.5.38) - 2026-09-21
+
+### Added
+
+- *(pwm)* unify BSP-backed drivers and Starry integration ([#2437](https://github.com/rcore-os/tgoskits/pull/2437))
+
+## [0.5.37](https://github.com/rcore-os/tgoskits/compare/starryos-v0.5.36...starryos-v0.5.37) - 2026-09-18
+
+### Other
+
+- *(starry)* simplify feature selection ([#2436](https://github.com/rcore-os/tgoskits/pull/2436))
+
+### Changed
+
+- [**breaking**] 移除 StarryOS 和两个 LKM 包的 `qemu` Cargo feature，以及 StarryOS 的 `smp` Cargo feature。QEMU 设备需在构建配置中通过 `ax-driver/*` 显式选择；需要图形初始化时还需显式启用 `ax-runtime/display`。
+
+## [0.5.36](https://github.com/rcore-os/tgoskits/compare/starryos-v0.5.35...starryos-v0.5.36) - 2026-09-13
+
+### Other
+
+- updated the following local packages: ax-driver, axplat-dyn, ax-hal, axbuild, ax-runtime, ax-std
+
+## [0.5.35](https://github.com/rcore-os/tgoskits/compare/starryos-v0.5.34...starryos-v0.5.35) - 2026-09-12
+
+### Other
+
+- updated the following local packages: ax-runtime, axbuild, ax-std
+
+## [0.5.34](https://github.com/rcore-os/tgoskits/compare/starryos-v0.5.33...starryos-v0.5.34) - 2026-09-11
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.5.33](https://github.com/rcore-os/tgoskits/compare/starryos-v0.5.32...starryos-v0.5.33) - 2026-09-09
 
 ### Other

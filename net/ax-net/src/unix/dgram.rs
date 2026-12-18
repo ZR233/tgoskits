@@ -27,7 +27,7 @@ use core::{
 use async_channel::TryRecvError;
 use ax_hal::time::wall_time;
 use ax_io::{Read, Write};
-use ax_sync::{SpinLock, SpinRwLock as RwLock};
+use ax_sync::{RawSpinLock, RawSpinRwLock};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 
@@ -35,7 +35,7 @@ use crate::{
     CMsgData, NetError, NetResult, RecvFlags, RecvOptions, SendOptions, SocketAddrEx, SocketCmsg,
     general::GeneralOptions,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
-    unix::{Transport, TransportOps, UnixSocketAddr, with_slot},
+    unix::{AbstractSocketKind, Transport, TransportOps, UnixSocketAddr, with_slot},
 };
 
 struct Packet {
@@ -169,22 +169,22 @@ impl SeqBind {
 /// Datagram transport for Unix domain sockets.
 pub struct DgramTransport {
     /// Receiver installed when the socket is bound or paired.
-    data_rx: SpinLock<Option<(async_channel::Receiver<Packet>, Arc<PollSet>)>>,
+    data_rx: RawSpinLock<Option<(async_channel::Receiver<Packet>, Arc<PollSet>)>>,
     /// Direct peer channel for connected datagram sockets.
-    connected: RwLock<Option<Channel>>,
+    connected: RawSpinRwLock<Option<Channel>>,
     /// Address reported as sender on outgoing datagrams.
-    local_addr: RwLock<UnixSocketAddr>,
+    local_addr: RawSpinRwLock<UnixSocketAddr>,
     /// Packet held back by a `MSG_PEEK` recv, consumed by the next recv.
     ///
     /// The async channel has no peek primitive, so a peeking receiver pops one
     /// packet, copies it out, and parks it here; the next recv drains this slot
     /// before touching the channel, preserving record boundaries and order.
-    peeked: SpinLock<Option<Packet>>,
+    peeked: RawSpinLock<Option<Packet>>,
     /// True for `SOCK_SEQPACKET`, which is connection-oriented (bind/listen/
     /// accept/connect) unlike connectionless `SOCK_DGRAM`.
     is_seqpacket: bool,
     /// Connection-request queue installed by a seqpacket listener's bind.
-    conn_rx: SpinLock<Option<(async_channel::Receiver<SeqConnRequest>, Arc<PollSet>)>>,
+    conn_rx: RawSpinLock<Option<(async_channel::Receiver<SeqConnRequest>, Arc<PollSet>)>>,
     /// True after a bound seqpacket socket enters listening state.
     listening: Arc<AtomicBool>,
     /// Poll set for local state changes.
@@ -206,6 +206,10 @@ impl DgramTransport {
         Self::new_typed(credentials.into(), 2) // SOCK_DGRAM
     }
 
+    pub(super) fn is_seqpacket(&self) -> bool {
+        self.is_seqpacket
+    }
+
     pub(super) fn wake_connected(&self) {
         // Connected peer state is published before waking local pollers.
         unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
@@ -222,12 +226,12 @@ impl DgramTransport {
 
     fn new_typed(credentials: UnixCredentials, socket_type: i32) -> Self {
         DgramTransport {
-            data_rx: SpinLock::new(None),
-            connected: RwLock::new(None),
-            local_addr: RwLock::new(UnixSocketAddr::Unnamed),
-            peeked: SpinLock::new(None),
+            data_rx: RawSpinLock::new(None),
+            connected: RawSpinRwLock::new(None),
+            local_addr: RawSpinRwLock::new(UnixSocketAddr::Unnamed),
+            peeked: RawSpinLock::new(None),
             is_seqpacket: socket_type == 5,
-            conn_rx: SpinLock::new(None),
+            conn_rx: RawSpinLock::new(None),
             listening: Arc::new(AtomicBool::new(false)),
             poll_state: Arc::default(),
             general: GeneralOptions::new(socket_type, 1, 0),
@@ -246,12 +250,12 @@ impl DgramTransport {
         receive_credentials: Arc<AtomicBool>,
     ) -> Self {
         DgramTransport {
-            data_rx: SpinLock::new(Some(data_rx)),
-            connected: RwLock::new(Some(connected)),
-            local_addr: RwLock::new(UnixSocketAddr::Unnamed),
-            peeked: SpinLock::new(None),
+            data_rx: RawSpinLock::new(Some(data_rx)),
+            connected: RawSpinRwLock::new(Some(connected)),
+            local_addr: RawSpinRwLock::new(UnixSocketAddr::Unnamed),
+            peeked: RawSpinLock::new(None),
             is_seqpacket: socket_type == 5,
-            conn_rx: SpinLock::new(None),
+            conn_rx: RawSpinLock::new(None),
             listening: Arc::new(AtomicBool::new(false)),
             poll_state: Arc::default(),
             general: GeneralOptions::new(socket_type, 1, 0),
@@ -516,10 +520,18 @@ impl TransportOps for DgramTransport {
         let sender = self.local_addr.read().clone();
         let mut cmsg = core::mem::take(&mut options.cmsg);
         let sender_credentials = options.sender_credentials.clone();
+        // Declared before any socket guard: a packet rejected by a full or
+        // closed queue is parked here and dropped after the guards are
+        // released, because its control messages may hold the last references
+        // to files passed with SCM_RIGHTS, and releasing those files can block.
+        let mut rejected = Vec::new();
 
-        let wake_poll = if let Some(addr) = options.to.clone() {
-            let addr = addr.into_unix()?;
-            with_slot(&addr, |slot| {
+        // Only SOCK_DGRAM can select a destination per message. Linux
+        // SOCK_SEQPACKET ignores it and sends through the connected channel.
+        let target = options.to.as_ref().filter(|_| !self.is_seqpacket);
+        let wake_poll = if let Some(addr) = target {
+            let addr = addr.clone().into_unix()?;
+            with_slot(&addr, AbstractSocketKind::Datagram, |slot| {
                 if let Some(bind) = slot.dgram.lock().as_ref() {
                     if bind.receive_credentials.load(Ordering::Acquire)
                         && let Some(credentials) = sender_credentials.clone()
@@ -528,16 +540,17 @@ impl TransportOps for DgramTransport {
                     }
                     let packet = Packet {
                         data: message,
-                        cmsg,
+                        cmsg: core::mem::take(&mut cmsg),
                         sender,
                         received_at: bind
                             .receive_timestamp
                             .load(Ordering::Acquire)
                             .then(wall_time),
                     };
-                    bind.data_tx
-                        .try_send(packet)
-                        .map_err(|_| NetError::BrokenPipe)?;
+                    if let Err(error) = bind.data_tx.try_send(packet) {
+                        rejected.push(error.into_inner());
+                        return Err(NetError::BrokenPipe);
+                    }
                     Ok(bind.poll_update.clone())
                 } else {
                     Err(NetError::NotConnected)
@@ -551,16 +564,17 @@ impl TransportOps for DgramTransport {
             }
             let packet = Packet {
                 data: message,
-                cmsg,
+                cmsg: core::mem::take(&mut cmsg),
                 sender,
                 received_at: chan
                     .receive_timestamp
                     .load(Ordering::Acquire)
                     .then(wall_time),
             };
-            chan.data_tx
-                .try_send(packet)
-                .map_err(|_| NetError::BrokenPipe)?;
+            if let Err(error) = chan.data_tx.try_send(packet) {
+                rejected.push(error.into_inner());
+                return Err(NetError::BrokenPipe);
+            }
             chan.poll_update.clone()
         } else {
             return Err(NetError::NotConnected);
@@ -595,7 +609,16 @@ impl TransportOps for DgramTransport {
             }
         };
 
-        let count = dst.write(&packet.data)?;
+        let count = match dst.write(&packet.data) {
+            Ok(count) => count,
+            Err(error) => {
+                // Release the parked-packet lock before the packet is dropped:
+                // its control messages may hold the last references to files
+                // passed with SCM_RIGHTS, and releasing those files can block.
+                drop(peeked);
+                return Err(error.into());
+            }
+        };
         let full_len = packet.data.len();
         // Surface truncation in the returned `msg_flags` (MSG_TRUNC).
         if count < full_len
@@ -627,10 +650,16 @@ impl TransportOps for DgramTransport {
                 }
             }
             *peeked = Some(packet);
-        } else if let Some(dst) = options.cmsg.as_mut() {
-            dst.extend(packet.cmsg);
-            if receive_timestamp && let Some(timestamp) = packet.received_at {
-                dst.push(Box::new(SocketCmsg::Timestamp(timestamp)));
+        } else {
+            // The record has been consumed: release the parked-packet lock
+            // before any leftover control messages are dropped, since they may
+            // hold the last references to files passed with SCM_RIGHTS.
+            drop(peeked);
+            if let Some(dst) = options.cmsg.as_mut() {
+                dst.extend(packet.cmsg);
+                if receive_timestamp && let Some(timestamp) = packet.received_at {
+                    dst.push(Box::new(SocketCmsg::Timestamp(timestamp)));
+                }
             }
         }
 
@@ -710,7 +739,12 @@ impl DgramTransport {
 
 impl Drop for DgramTransport {
     fn drop(&mut self) {
-        if let Some(chan) = self.connected.write().take() {
+        // The write lock is released before `chan` is dropped below: dropping
+        // the channel releases any queued datagrams, which may hold the last
+        // references to files passed with SCM_RIGHTS, and releasing those files
+        // can block.
+        let chan = self.connected.write().take();
+        if let Some(chan) = chan {
             let peer_poll = chan.poll_update.clone();
 
             // Publish channel closure before a woken reader can retry. On SMP,

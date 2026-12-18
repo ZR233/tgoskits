@@ -104,6 +104,7 @@ impl_task_runtime! {
             if cpu != unsafe { Self::current_cpu_id() } {
                 return RuntimeStatus::InvalidArgument;
             }
+            ax_hal::irq::reopen_global_irq_target(ax_hal::irq::CpuId(cpu.as_u32() as usize));
             crate::clock_event_runtime::init_timer();
             RuntimeStatus::Success
         }
@@ -114,11 +115,13 @@ impl_task_runtime! {
             if cpu != unsafe { Self::current_cpu_id() } {
                 return RuntimeStatus::InvalidArgument;
             }
-            #[cfg(feature = "paging")]
-            if let Err(error) = crate::kernel_mapping::retry_kernel_tlb_reclaims() {
-                error!("failed to retry kernel TLB quarantine before CPU offline: {error}");
-                return RuntimeStatus::Platform;
+            if ax_hal::irq::close_global_irq_target(ax_hal::irq::CpuId(cpu.as_u32() as usize)).is_err() {
+                return RuntimeStatus::Busy;
             }
+            // Global TLB quarantine retains its own frames until acknowledged.
+            // Its retries belong to ordinary MM mutation/reclaim paths: taking
+            // kernel_aspace or waiting for remote shootdowns here would invert
+            // the IRQ-off scheduler registry transaction against another CPU.
             // No recoverable work may follow this publication: it installs the
             // safe root, clears the CPU-local active handle, and releases the
             // logical address-space lease in one direction.
@@ -128,18 +131,36 @@ impl_task_runtime! {
         }
 
         fn local_irq_save_and_disable() -> LocalIrqState {
-            let was_enabled = ax_hal::asm::irqs_enabled();
-            ax_hal::asm::disable_irqs();
-            // SAFETY: the provider restores only the boolean state encoded by
-            // this implementation's matching restore operation.
-            unsafe { LocalIrqState::from_raw(usize::from(was_enabled)) }
+            #[cfg(any(test, feature = "host-test"))]
+            {
+                // Host-only runtime tests have no ArceOS hardware IRQ source.
+                // This empty-domain token belongs to the runtime adapter, not
+                // to a simulated CPU interrupt-enable register.
+                // SAFETY: the matching restore accepts exactly this zero token.
+                unsafe { LocalIrqState::from_raw(0) }
+            }
+            #[cfg(not(any(test, feature = "host-test")))]
+            {
+                let was_enabled = ax_cpu::interrupt::irqs_enabled();
+                ax_cpu::interrupt::disable_irqs();
+                // SAFETY: the matching restore operation interprets only this
+                // boolean state while the caller retains the same CPU.
+                unsafe { LocalIrqState::from_raw(usize::from(was_enabled)) }
+            }
         }
 
         unsafe fn local_irq_restore(state: LocalIrqState) {
-            if state.into_raw() != 0 {
-                ax_hal::asm::enable_irqs();
-            } else {
-                ax_hal::asm::disable_irqs();
+            #[cfg(any(test, feature = "host-test"))]
+            {
+                debug_assert_eq!(state.into_raw(), 0);
+            }
+            #[cfg(not(any(test, feature = "host-test")))]
+            {
+                if state.into_raw() != 0 {
+                    ax_cpu::interrupt::enable_irqs();
+                } else {
+                    ax_cpu::interrupt::disable_irqs();
+                }
             }
         }
 
@@ -379,7 +400,7 @@ impl_task_runtime! {
             // interrupt may publish need-resched, but its return path cannot
             // switch away before this scope restores the stopped tick.
             let idle_exit_guard = crate::task::sync::PreemptGuard::new();
-            ax_hal::asm::disable_irqs();
+            ax_cpu::interrupt::disable_irqs();
             unsafe {
                 // SAFETY: local IRQs remain disabled through the immediately
                 // following task-work and clockevent recheck, matching Linux
@@ -387,6 +408,20 @@ impl_task_runtime! {
                 ax_task::runtime::cpu::finish_current_cpu_idle_polling()
             }
             .expect("idle handoff requires an initialized current CPU");
+            #[cfg(feature = "fault-injection")]
+            let injected_probe = super::creation_probe::publish_idle_probe_at_wait();
+            #[cfg(feature = "fault-injection")]
+            if super::creation_probe::idle_probe_pending() {
+                // The probe mailbox is persistent work, like Linux's
+                // need_resched condition. An already-consumed IPI is not a
+                // substitute for this final IRQ-off observation before WFI.
+                crate::clock_event_runtime::restart_current_scheduler_tick_after_idle(
+                    crate::clock_event_runtime::monotonic_now(),
+                );
+                ax_cpu::interrupt::enable_irqs();
+                drop(idle_exit_guard);
+                return;
+            }
             let mut now = crate::clock_event_runtime::monotonic_now();
             let mut needs_reschedule = ax_task::runtime::cpu::current_cpu_needs_resched()
                 .expect("idle handoff requires an initialized current CPU");
@@ -394,7 +429,7 @@ impl_task_runtime! {
                 || crate::clock_event_runtime::local_clock_event_has_immediate_work(now)
             {
                 crate::clock_event_runtime::restart_current_scheduler_tick_after_idle(now);
-                ax_hal::asm::enable_irqs();
+                ax_cpu::interrupt::enable_irqs();
                 drop(idle_exit_guard);
                 return;
             }
@@ -411,12 +446,15 @@ impl_task_runtime! {
                 || crate::clock_event_runtime::local_clock_event_has_immediate_work(now)
             {
                 crate::clock_event_runtime::restart_current_scheduler_tick_after_idle(now);
-                ax_hal::asm::enable_irqs();
+                ax_cpu::interrupt::enable_irqs();
                 drop(idle_exit_guard);
                 return;
             }
 
-            ax_hal::asm::wait_for_irqs_disabled();
+            #[cfg(feature = "fault-injection")]
+            assert!(!injected_probe || !super::creation_probe::idle_probe_pending(),
+                "idle must recheck pending owner probe before WFI");
+            ax_cpu::interrupt::wait_for_irqs_disabled();
 
             // A non-scheduling interrupt may leave the CPU in the idle loop,
             // in which case the tick stays stopped just as in Linux do_idle().
@@ -552,8 +590,13 @@ impl_task_runtime! {
             unsafe { switch_runtime_context(plan) };
         }
 
+        #[cfg(feature = "scheduler-tick-pause")]
+        fn on_current_thread_exit(thread: ax_task::thread::ThreadId) {
+            crate::clock_event_runtime::resume_scheduler_tick(thread);
+        }
+
         fn flush_tlb_local(_start: usize, _size: usize) {
-            ax_hal::asm::flush_tlb(None);
+            ax_cpu::mmu::flush_tlb(None);
         }
 
         fn trace_sched_switch(record: SchedSwitchRecord) -> Option<fn()> {
@@ -571,7 +614,7 @@ impl_task_runtime! {
         }
 
         fn emergency_console_write(message: &str) {
-            ax_hal::console::write_bytes(message.as_bytes());
+            crate::emergency_console::write_fmt(format_args!("{message}"));
         }
 
         fn fatal_invariant(code: u32, argument: usize) -> ! {

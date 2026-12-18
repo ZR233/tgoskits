@@ -11,23 +11,17 @@ edition.workspace = true
 license.workspace = true
 name = "starryos"
 repository.workspace = true
-version = "0.5.33"
+version = "0.5.39"
 
 [features]
 default = []
 nixos = []
-qemu = [
-  "ax-runtime/rtc",
-  "ax-runtime/display",
-  "starry-kernel/input",
-  "starry-kernel/vsock", # auxiliary features
-]
 # The profiling command selects this package-level preset; axbuild must not assemble the
 # individual driver feature list at runtime.
 qperf = ["ax-driver/nvme", "ax-driver/virtio-net", "ax-driver/virtio-socket"]
 qperf-metrics = ["starry-kernel/qperf-metrics"]
-smp = ["ax-runtime/smp", "axplat-dyn/smp", "ax-hal/smp", "starry-kernel/ipi"]
 lockdep = ["ax-std/lockdep"]
+axtest-coverage = ["starry-kernel/axtest-coverage"]
 
 k230 = [
   "starry-kernel/k230-kpu",
@@ -36,10 +30,9 @@ k230 = [
 ]
 
 rknpu = ["ax-driver/rknpu", "starry-kernel/rknpu"]
+uvc = ["starry-kernel/uvc"]
 jpeg = ["ax-driver/jpeg", "starry-kernel/jpeg"]
-rk3588-pwm = ["starry-kernel/rk3588-pwm"]
 rga = ["ax-driver/rga", "starry-kernel/rga"]
-stack-protector = ["ax-std/stack-protector", "starry-kernel/stack-protector"]
 
 [[bin]]
 name = "starryos"
@@ -59,18 +52,20 @@ ax-std = { workspace = true, default-features = false, features = [
   "fd",
   "ext-ld",
   "fs",
+  "paging",
 ] }
 ax-driver.workspace = true
-ax-hal.workspace = true
-ax-runtime = { workspace = true, features = ["ext-ld"] }
-axplat-dyn.workspace = true
-starry-kernel = { workspace = true, features = ["dev-log", "ext4"] }
+ax-fs-ng = { workspace = true, features = ["vfs"] }
+ax-hal = { workspace = true, features = ["smp"] }
+ax-runtime = { workspace = true, features = ["ext-ld", "paging", "smp", "starry-init"] }
+axplat-dyn = { workspace = true, features = ["smp"] }
+starry-kernel = { workspace = true, features = ["dev-log", "ext4", "fat"] }
 
 [target.'cfg(any(windows, all(unix, not(target_env = "musl"))))'.dependencies]
 anyhow = { workspace = true, features = ["std"] }
 axbuild = { workspace = true }
-clap = { version = "4.6", features = ["derive"] }
-tokio = { version = "1.0", features = ["full"] }
+clap = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["full"] }
 
 [package.metadata.vendor-filter]
 all-features = true

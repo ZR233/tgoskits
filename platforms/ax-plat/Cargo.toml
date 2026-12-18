@@ -1,6 +1,6 @@
 [package]
 name = "ax-plat"
-version = "0.14.0"
+version = "0.15.0"
 repository = "https://github.com/rcore-os/tgoskits"
 description = "This crate provides a unified abstraction layer for diverse hardware platforms."
 keywords = ["arceos", "os", "hal", "embedded"]
@@ -15,10 +15,11 @@ smp = []
 [dependencies]
 ax-memory-addr = { workspace = true }
 ax-lazyinit.workspace = true
-bitflags = "2.6"
+bitflags.workspace = true
 ax-crate-interface = { workspace = true }
 irq-framework = { workspace = true }
 rdif-intc.workspace = true
+rdif-serial.workspace = true
 const-str = "1.0"
 ax-plat-macros = { workspace = true }
 ax-sync = { workspace = true }

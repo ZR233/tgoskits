@@ -26,6 +26,7 @@
 //!
 //! - `service`: owns the smoltcp interface and control plane.
 //! - `poll_runtime`: owns generation-based protocol scheduling.
+//! - `observe`: owns the narrow observation ports the events are reported on.
 //! - `queue_runtime`: owns IRQ affinity domains and queue executors.
 //! - `router`: aggregates protocol ports, route lookup, and loopback.
 //! - `socket`, `tcp`, `udp`, `raw`: POSIX-like IP socket surface.
@@ -51,6 +52,7 @@ mod error;
 mod general;
 mod ip_tos;
 mod listen_table;
+mod observe;
 /// Socket option types and the [`Configurable`](options::Configurable) trait.
 pub mod options;
 mod orphan;
@@ -70,6 +72,8 @@ pub mod tcp;
 pub mod udp;
 /// Unix domain socket implementation.
 pub mod unix;
+/// Physical NIC layer-2 uplink bridge for hypervisor guest NICs.
+pub mod uplink;
 /// Vsock socket implementation.
 #[cfg(feature = "vsock")]
 pub mod vsock;
@@ -91,12 +95,16 @@ use axpoll_set::PollSet;
 pub use error::{NetError, NetResult};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
-pub use rd_net::{WifiLinkPolicy, WifiOperation, WifiTransaction, Wpa2Pmk};
+pub use rd_net::{
+    NetPollGroupId, NetRxMode, WifiLinkPolicy, WifiOperation, WifiTransaction, Wpa2Pmk,
+};
 use smoltcp::{
     socket::dns::{self, GetQueryResultError, StartQueryError},
     wire::{DnsQueryType, EthernetAddress, IpAddress, Ipv4Address, Ipv4Cidr},
 };
 
+#[cfg(all(feature = "vsock", axtest))]
+pub use self::device::VsockEventWorker;
 #[cfg(feature = "vsock")]
 pub use self::device::{VsockDevice, VsockDeviceInput, VsockDeviceList, VsockRuntimeError};
 use self::{
@@ -113,11 +121,26 @@ pub use self::{
         DeviceBinding, InterfaceConfig, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind,
         InterfaceMatcher, Ipv4InterfaceConfig, NetworkConfig, RouteInfo, StaticIpConfig,
     },
-    device::{ArpEntry, EthernetFramePort, EthernetFramePortList, NetDeviceError, NetDeviceResult},
+    device::{
+        ArpEntry, EthernetFramePort, EthernetFramePortList, NetDeviceError, NetDeviceResult,
+        TunShared,
+    },
+    observe::{
+        ProtoYieldObserver, ProtoYieldReason, ProtoYieldReport, install_proto_yield_observer,
+        publish_proto_yield_gate,
+    },
     queue_runtime::{
-        NetQueueStats, NetworkDeviceInput, NetworkQueueRuntime, NetworkRuntimeBuilder,
-        NetworkRuntimeError, PinnedNetIrqAction, PinnedNetIrqError, PinnedNetIrqOutcome,
-        PinnedNetIrqRegistrar, PinnedNetIrqRegistration, ResolvedNetIrqSource, TxQueueDiscipline,
+        NetQueueIdentity, NetQueueSnapshot, NetQueueStats, NetworkDeviceInput, NetworkQueueRuntime,
+        NetworkRuntimeBuilder, NetworkRuntimeError, PinnedNetIrqAction, PinnedNetIrqError,
+        PinnedNetIrqOutcome, PinnedNetIrqRegistrar, PinnedNetIrqRegistration,
+        QueueBackpressureObserver, QueueBackpressureReason, QueueBackpressureReport,
+        QueueBackpressureStage, QueuePollObserver, QueuePollOutcome, QueuePollReport,
+        QueueRearmObserver, QueueRearmOutcome, QueueRearmReport, ResolvedNetIrqSource,
+        RxPublishObserver, RxPublishReport, TxQueueDiscipline, TxSubmitObserver, TxSubmitReport,
+        install_queue_backpressure_observer, install_queue_poll_observer,
+        install_queue_rearm_observer, install_rx_publish_observer, install_tx_submit_observer,
+        publish_queue_backpressure_gate, publish_queue_poll_gate, publish_queue_rearm_gate,
+        publish_rx_publish_gate, publish_tx_submit_gate,
     },
     readiness::poll_socket_io,
     router::NetDevStats,
@@ -132,15 +155,20 @@ static SOCKET_SET: LazyLock<SocketSetWrapper> = LazyLock::new(SocketSetWrapper::
 
 static SERVICE: OnceLock<Mutex<Service>> = OnceLock::new();
 static NET_CONTROL: OnceLock<Arc<NetControl>> = OnceLock::new();
-static QUEUE_RUNTIME: OnceLock<Mutex<NetworkQueueRuntime>> = OnceLock::new();
+static QUEUE_RUNTIME: OnceLock<Mutex<Option<NetworkQueueRuntime>>> = OnceLock::new();
 static WIFI_INTERFACES: OnceLock<Vec<WifiInterfaceControl>> = OnceLock::new();
 static WIFI_ENTROPY: OnceLock<Mutex<WifiEntropy>> = OnceLock::new();
 static PROTOCOL_POLL: ProtocolPollRuntime = ProtocolPollRuntime::new();
+static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+static PROTOCOL_EXECUTOR: Mutex<Option<ax_task::thread::ThreadHandle>> = Mutex::new(None);
 static PROTOCOL_AFFINITY_STATUS: AtomicU8 = AtomicU8::new(0);
 type DeferredPollEntry = (Arc<PollSet>, IoEvents);
 static DEFERRED_POLL_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static DEFERRED_POLL_WAKES: LazyLock<Mutex<Vec<DeferredPollEntry>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
+/// `/dev/net/tun` state of every TUN and TAP interface, so `TUNSETIFF` can
+/// reattach a persistent one by name.
+static TUN_DEVICES: LazyLock<Mutex<Vec<Arc<TunShared>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 struct WifiInterfaceControl {
     ifname: alloc::string::String,
@@ -375,7 +403,7 @@ mod wifi_entropy_tests {
 ///
 /// Panics if called more than once, or if the configuration contains invalid values.
 pub fn init_network(
-    queue_runtime: NetworkQueueRuntime,
+    mut queue_runtime: NetworkQueueRuntime,
     mut frame_ports: EthernetFramePortList,
     config: NetworkConfig,
 ) {
@@ -387,7 +415,7 @@ pub fn init_network(
 
     validate_config(&config);
 
-    let routes: SharedRouteTable = Arc::new(ax_sync::SpinRwLock::new(RouteTable::new()));
+    let routes: SharedRouteTable = Arc::new(ax_sync::RawSpinRwLock::new(RouteTable::new()));
     let mut router = Router::new(routes.clone());
     let mut interfaces = Vec::new();
     let mut dns = Vec::new();
@@ -403,6 +431,7 @@ pub fn init_network(
     let mut eth_ips = Vec::new();
     let mut wifi_dhcp_servers = Vec::new();
     let mut wifi_interfaces = Vec::new();
+    let mut published_interfaces = Vec::with_capacity(frame_ports.len());
 
     for (order, dev) in frame_ports.drain(..).enumerate() {
         info!("  use NIC {}: {:?}", order, dev.device_name());
@@ -422,6 +451,7 @@ pub fn init_network(
             panic!("interface name conflict: {}", name);
         }
         let id = InterfaceId::new((order as u32) + 2);
+        published_interfaces.push(id);
         let metric = cfg.map_or(100, |cfg| cfg.metric);
         let wifi_policy = queue_runtime.initial_wifi_policy(order);
         let static_ip = cfg.and_then(|cfg| cfg.static_ip.as_ref());
@@ -437,7 +467,10 @@ pub fn init_network(
             (!cfg.gateway.is_unspecified()).then(|| Ipv4Address::from(cfg.gateway.octets()))
         });
         let dhcp_enabled = cfg.map_or(wifi_policy.is_none(), |cfg| cfg.dhcp);
-        let eth_dev = router.add_device(id, Box::new(EthernetDevice::new(name.clone(), dev, ipv4)));
+        let eth_dev = router.add_device(
+            id,
+            Box::new(EthernetDevice::new(id, name.clone(), dev, ipv4)),
+        );
 
         if let Some(handle) = queue_runtime.wifi_handle(order) {
             info!(
@@ -538,10 +571,11 @@ pub fn init_network(
     }
     let dhcp_enabled = service.dhcp_enabled();
     let protocol_owner_cpu = queue_runtime.protocol_owner_cpu();
+    queue_runtime.bind_published_interfaces(published_interfaces);
     NET_CONTROL.call_once(|| control);
     SERVICE.call_once(|| Mutex::new(service));
     WIFI_INTERFACES.call_once(|| wifi_interfaces);
-    QUEUE_RUNTIME.call_once(|| Mutex::new(queue_runtime));
+    QUEUE_RUNTIME.call_once(|| Mutex::new(Some(queue_runtime)));
     start_protocol_executor(protocol_owner_cpu);
     if dhcp_enabled {
         wait_for_dhcp_bootstrap();
@@ -690,6 +724,8 @@ pub fn init_vsock(
         .get()
         .expect("vsock initialization requires the network queue runtime")
         .lock()
+        .as_ref()
+        .ok_or(VsockRuntimeError::InvalidTopology)?
         .protocol_owner_cpu();
     if !active_cpus.contains(ax_task::sched::CpuId::new(owner_cpu as u32)) {
         return Err(VsockRuntimeError::InvalidTopology);
@@ -700,14 +736,21 @@ pub fn init_vsock(
 fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
     loop {
         let more = get_service().poll(&mut SOCKET_SET.inner.lock());
-        if budget.consume(ax_hal::time::monotonic_time_nanos()) {
+        if let Some(reason) = budget.consume(ax_hal::time::monotonic_time_nanos()) {
+            // The protocol executor runs on the protocol owner CPU, and the
+            // executor thread is pinned there, so the current CPU is its owner.
+            observe::report_proto_yield(observe::ProtoYieldReport {
+                owner_cpu: ax_hal::percpu::this_cpu_id(),
+                reason,
+                work_pending: more,
+            });
             // Device owners share this CPU with the protocol executor. Deliver
             // readiness and release CPU ownership with all network locks dropped.
             drain_deferred_poll_wakes();
             yield_network_thread();
             budget.reset(ax_hal::time::monotonic_time_nanos());
         }
-        if !more {
+        if !more || PROTOCOL_POLL.stopped() {
             return;
         }
     }
@@ -777,6 +820,25 @@ pub fn net_dev_stats() -> Vec<NetDevStats> {
     get_service().net_dev_stats()
 }
 
+/// Returns one snapshot per surviving poll group.
+///
+/// Each snapshot carries the group's immutable identity, the interface its
+/// device is published as, and the group's counters; the counters are read
+/// field by field, so they are independent samples rather than one instant.
+/// Identify a group by its identity rather than by position in the list.
+///
+/// The list is empty while the network runtime is not published (no network
+/// configuration, or initialization that has not finished), so an empty list
+/// means "nothing to report", not "no queues exist".
+pub fn net_queue_snapshots() -> Vec<NetQueueSnapshot> {
+    QUEUE_RUNTIME.get().map_or_else(Vec::new, |runtime| {
+        runtime
+            .lock()
+            .as_ref()
+            .map_or_else(Vec::new, NetworkQueueRuntime::queue_snapshots)
+    })
+}
+
 /// Returns a snapshot of all configured network interfaces.
 pub fn interfaces() -> Vec<InterfaceInfo> {
     get_control().interfaces()
@@ -790,6 +852,23 @@ pub fn interface_by_name(name: &str) -> Option<InterfaceInfo> {
 /// Looks up an interface snapshot by stable interface id.
 pub fn interface_by_id(id: InterfaceId) -> Option<InterfaceInfo> {
     get_control().interface_by_id(id)
+}
+
+/// Applies a receive filtering mode to the interface `id`.
+///
+/// The request is routed to the published device's own control endpoint, so
+/// the capability and register window belong to that exact instance instead
+/// of a name- or address-based guess. A driver without the requested mode
+/// reports [`NetError::OperationNotSupported`], allowing a caller to try a
+/// different interface.
+pub fn set_interface_rx_mode(id: InterfaceId, mode: NetRxMode) -> NetResult {
+    let runtime = QUEUE_RUNTIME.get().ok_or(NetError::NoSuchDevice)?;
+    runtime
+        .lock()
+        .as_mut()
+        .ok_or(NetError::NoSuchDevice)?
+        .set_interface_rx_mode(id, mode)
+        .map_err(map_driver_net_error)
 }
 
 /// Returns the IPv4 configuration for an interface by name.
@@ -815,6 +894,100 @@ pub fn remove_interface_ipv4(interface_id: InterfaceId, ip: Ipv4Addr, prefix_len
     }
     request_poll();
     Ok(())
+}
+
+/// Creates a TUN or TAP interface driven by a `/dev/net/tun` file.
+pub fn create_tun(name: &str, kind: InterfaceKind) -> NetResult<Arc<TunShared>> {
+    let shared = get_service().create_tun(name, kind)?;
+    TUN_DEVICES.lock().push(shared.clone());
+    Ok(shared)
+}
+
+/// Finds the `/dev/net/tun` state of an existing TUN or TAP interface.
+pub fn tun_shared_by_name(name: &str) -> Option<Arc<TunShared>> {
+    TUN_DEVICES
+        .lock()
+        .iter()
+        .find(|shared| shared.name() == name)
+        .cloned()
+}
+
+/// Unregisters a TUN or TAP interface once its last file is closed without
+/// `IFF_PERSIST`.
+pub fn destroy_tun(name: &str) {
+    let removed = {
+        let mut devices = TUN_DEVICES.lock();
+        devices
+            .iter()
+            .position(|shared| shared.name() == name)
+            .map(|index| devices.swap_remove(index))
+    };
+    if removed.is_none() {
+        return;
+    }
+    if let Some(interface) = interface_by_name(name) {
+        get_service().remove_tun_interface(interface.id);
+    }
+    request_poll();
+}
+
+/// Brings a TUN or TAP interface up or down (`SIOCSIFFLAGS`).
+pub fn set_interface_up(interface_id: InterfaceId, up: bool) -> NetResult {
+    let name = get_control().set_tun_up(interface_id, up)?;
+    if let Some(shared) = tun_shared_by_name(&name) {
+        shared.set_up(up);
+    }
+    request_poll();
+    Ok(())
+}
+
+/// Sets the MTU of a TUN or TAP interface (`SIOCSIFMTU`).
+pub fn set_interface_mtu(interface_id: InterfaceId, mtu: usize) -> NetResult {
+    let name = get_control().set_tun_mtu(interface_id, mtu)?;
+    if let Some(shared) = tun_shared_by_name(&name) {
+        shared.set_mtu(mtu);
+    }
+    Ok(())
+}
+
+/// Adds an IPv4 route through an interface (`SIOCADDRT`).
+pub fn add_route(
+    interface_id: InterfaceId,
+    destination: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+) -> NetResult {
+    let destination = route_destination(destination, prefix_len)?;
+    let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
+    get_service().add_route(interface_id, destination, gateway)?;
+    request_poll();
+    Ok(())
+}
+
+/// Removes an IPv4 route from an interface (`SIOCDELRT`).
+pub fn del_route(
+    interface_id: InterfaceId,
+    destination: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+) -> NetResult {
+    let destination = route_destination(destination, prefix_len)?;
+    let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
+    get_service().del_route(interface_id, destination, gateway)?;
+    request_poll();
+    Ok(())
+}
+
+/// `rtentry_to_fib_config` rejects a destination with host bits set.
+fn route_destination(destination: Ipv4Addr, prefix_len: u8) -> NetResult<Ipv4Cidr> {
+    if prefix_len > 32 {
+        return Err(NetError::InvalidInput);
+    }
+    let cidr = Ipv4Cidr::new(Ipv4Address::from(destination.octets()), prefix_len);
+    if cidr.network() != cidr {
+        return Err(NetError::InvalidInput);
+    }
+    Ok(cidr)
 }
 
 /// Returns public snapshots of configured IPv4 default routes.
@@ -857,7 +1030,7 @@ fn start_protocol_executor(owner_cpu: usize) {
             protocol_executor_main();
         })
         .unwrap_or_else(|error| panic!("failed to spawn network protocol executor: {error}"));
-    worker.detach_permanent();
+    *PROTOCOL_EXECUTOR.lock() = Some(worker);
     while PROTOCOL_AFFINITY_STATUS.load(Ordering::Acquire) == 0 {
         yield_network_thread();
     }
@@ -881,10 +1054,40 @@ fn protocol_executor_main() {
         poll_protocol_until_idle(&mut budget);
         PROTOCOL_POLL.complete(completed);
         drain_deferred_poll_wakes();
+        if PROTOCOL_POLL.stopped() {
+            return;
+        }
         if PROTOCOL_POLL.finish_cycle(|| DEFERRED_POLL_WAKE_PENDING.load(Ordering::Acquire)) {
             continue;
         }
     }
+}
+
+/// Permanently stops the protocol and device executors for a kernel handoff.
+///
+/// The application must first close sockets and stop all network users. This
+/// terminal operation cannot resume networking, including when it returns an
+/// error. IRQ synchronization, worker join and DMA failures remain observable.
+pub fn shutdown_network() -> Result<(), NetworkRuntimeError> {
+    if SHUTDOWN_STARTED.swap(true, Ordering::AcqRel) {
+        return Err(NetworkRuntimeError::ShutdownAlreadyStarted);
+    }
+    // The protocol owner performs one final poll for pending sends/closes.
+    // Its stop state also bounds that drain under continuous external traffic.
+    PROTOCOL_POLL.stop();
+    let worker = PROTOCOL_EXECUTOR.lock().take();
+    if let Some(worker) = worker {
+        worker.join().map_err(NetworkRuntimeError::WorkerJoin)?;
+    }
+    let runtime = QUEUE_RUNTIME
+        .get()
+        .and_then(|runtime| runtime.lock().take());
+    if let Some(mut runtime) = runtime {
+        // Never join a worker while holding a mutex it could reach through
+        // diagnostics or an installed queue observer.
+        runtime.shutdown()?;
+    }
+    Ok(())
 }
 
 /// Returns the list of configured DNS servers.
@@ -994,6 +1197,23 @@ fn wait_for_dhcp_bootstrap() {
         return;
     }
     warn!("DHCP bootstrap timed out");
+}
+
+#[cfg(test)]
+pub(crate) fn ensure_loopback_service_for_test() {
+    SERVICE.call_once(|| {
+        let routes = Arc::new(ax_sync::RawSpinRwLock::new(RouteTable::new()));
+        let mut router = Router::new(routes.clone());
+        let mut interfaces = Vec::new();
+        let lo_ip = register_loopback(&mut router, &mut interfaces);
+        let control = Arc::new(NetControl::new(interfaces, routes, Vec::new()));
+        let mut service = Service::new(router, control.clone());
+        service.iface.update_ip_addrs(|ip_addrs| {
+            ip_addrs.push(lo_ip.into()).unwrap();
+        });
+        NET_CONTROL.call_once(|| control);
+        Mutex::new(service)
+    });
 }
 
 #[cfg(test)]

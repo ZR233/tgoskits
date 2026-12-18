@@ -2,156 +2,434 @@
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
 
-from scripts.test.check_ci_routing import mapping_block, named_step_block
-
-
+from scripts.test.check_ci_routing import (
+    check_mirrored_payload_consistency,
+    mapping_block,
+    named_step_block,
+)
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci.yml"
+STARRY_APPS_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/starry-apps.yml"
+AXVISOR_NIGHTLY_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/axvisor-nightly.yml"
 REUSABLE_CHECK_MATRIX = (
     WORKSPACE_ROOT / ".github/workflows/reusable-check-matrix.yml"
 )
-PR_CLEANUP_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci-pr-cleanup.yml"
 
 
-class ReleasePrerequisiteTests(unittest.TestCase):
-    def test_semver_checks_install_libudev_before_release_plz(self) -> None:
-        workflow = (
-            WORKSPACE_ROOT / ".github/workflows/release-plz.yml"
-        ).read_text(encoding="utf-8")
-        job = mapping_block(workflow, "release-plz-pr", 2)
-        setup = named_step_block(job, "Install semver-check system dependencies")
+class MirroredPayloadTests(unittest.TestCase):
+    def test_shared_payload_discovery_does_not_need_case_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            smoke = root / "apps/starry/generated-case"
+            benchmark = root / "benchmarks/starry/generated-case"
+            smoke.mkdir(parents=True)
+            benchmark.mkdir(parents=True)
+            (smoke / "payload.sh").write_text("same\n", encoding="utf-8")
+            (benchmark / "payload.sh").write_text("same\n", encoding="utf-8")
+            self.assertEqual(check_mirrored_payload_consistency(root), [])
+            (benchmark / "payload.sh").write_text("changed\n", encoding="utf-8")
+            errors = check_mirrored_payload_consistency(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("generated-case/payload.sh", errors[0])
 
-        self.assertTrue(setup, "semver checks require the libudev development files")
-        self.assertIn("sudo apt-get update", setup)
-        self.assertRegex(
-            setup,
-            r"sudo apt-get install --yes (?:pkg-config libudev-dev|libudev-dev pkg-config)",
-        )
-        self.assertLess(job.index(setup), job.index("- name: Run release-plz"))
+            (smoke / "payload.sh").unlink()
+            errors = check_mirrored_payload_consistency(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("missing mirrored benchmark payload file", errors[0])
+
+    def test_shared_build_configuration_must_remain_consistent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            smoke = root / "apps/starry/generated-case"
+            benchmark = root / "benchmarks/starry/generated-case"
+            smoke.mkdir(parents=True)
+            benchmark.mkdir(parents=True)
+            (smoke / "build-x86_64-unknown-none.toml").write_text(
+                "features = []\n", encoding="utf-8"
+            )
+            (benchmark / "build-x86_64-unknown-none.toml").write_text(
+                "features = []\n", encoding="utf-8"
+            )
+            (smoke / "qemu-x86_64.toml").write_text("{}\n", encoding="utf-8")
+            (benchmark / "qemu-x86_64-benchmark.toml").write_text(
+                "{}\n", encoding="utf-8"
+            )
+
+            self.assertEqual(check_mirrored_payload_consistency(root), [])
+            (benchmark / "build-x86_64-unknown-none.toml").write_text(
+                "features = ['changed']\n", encoding="utf-8"
+            )
+            errors = check_mirrored_payload_consistency(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("build-x86_64-unknown-none.toml", errors[0])
+            (benchmark / "build-x86_64-unknown-none.toml").unlink()
+            errors = check_mirrored_payload_consistency(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("missing mirrored benchmark payload file", errors[0])
 
 
 class RunnerTrustTests(unittest.TestCase):
-    def test_cleanup_reuses_planning_runner(self) -> None:
-        self.assertFalse(
-            PR_CLEANUP_WORKFLOW.exists(),
-            "stale-run cleanup must not allocate a separate workflow runner",
-        )
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        job = mapping_block(workflow, "plan_ci", 2)
-        cleanup = named_step_block(job, "Cancel older queued or running runs")
-        self.assertTrue(cleanup)
-        self.assertIn("actions: write", mapping_block(job, "permissions", 4))
-        self.assertLess(
-            job.index("- name: Cancel older queued or running runs"),
-            job.index("- name: Checkout code"),
-        )
-        self.assertNotIn("steps.route.outputs.should_run", cleanup)
-
-    def test_cross_repository_pr_can_enter_planning_and_matrix_allocation(
+    def test_container_workspace_persists_exact_checkout_trust_for_later_git(
         self,
     ) -> None:
-        for workflow_path, job_name, scheduled in (
-            (CI_WORKFLOW, "plan_ci", False),
-            (REUSABLE_CHECK_MATRIX, "run", True),
-        ):
-            with self.subTest(workflow=workflow_path.name):
-                workflow = workflow_path.read_text(encoding="utf-8")
-                job = mapping_block(workflow, job_name, 2)
-                condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
-                expected = (
-                    "github.event_name == 'push' || "
-                    "github.event_name == 'workflow_dispatch' || "
-                    + ("github.event_name == 'schedule' || " if scheduled else "")
-                    + "github.event_name == 'pull_request'"
+        workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
+        prep_script = workflow_step_script_in(workflow, "Prepare container workspace")
+        command_script = workflow_step_script_in(workflow, "Run command")
+        self.assertTrue(prep_script)
+        self.assertTrue(command_script)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            unrelated = root / "unrelated"
+            home = root / "home"
+            runner_temp = root / "runner-temp"
+            checkout.mkdir()
+            unrelated.mkdir()
+            home.mkdir()
+            runner_temp.mkdir()
+
+            env = os.environ.copy()
+            for name in tuple(env):
+                if name.startswith(
+                    (
+                        "GIT_CONFIG_",
+                        "GIT_TEST_ASSUME_DIFFERENT_OWNER",
+                        "XDG_CONFIG_HOME",
+                    )
+                ):
+                    env.pop(name)
+            env.update(
+                {
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "HOME": str(home),
+                }
+            )
+
+            subprocess.run(
+                ["git", "init", "--quiet", str(checkout)],
+                env=env,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "init", "--quiet", str(unrelated)],
+                env=env,
+                check=True,
+            )
+            (checkout / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(checkout), "add", "tracked.txt"],
+                env=env,
+                check=True,
+            )
+
+            env.update(
+                {
+                    "GITHUB_WORKSPACE": str(checkout),
+                    "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
+                    "PERFORMANCE_REPORT": "false",
+                    "REUSABLE_COMMAND": (
+                        "git ls-files --cached --others --exclude-standard"
+                    ),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "TGOSKITS_PREBUILT_CONTAINER": "1",
+                    "USE_XTASK_BIN": "false",
+                    "WIFI_SECRETS": "false",
+                }
+            )
+
+            untrusted = subprocess.run(
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+                cwd=checkout,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                untrusted.returncode,
+                128,
+                "fixture did not trigger different-owner protection:\n"
+                f"{untrusted.stderr}",
+            )
+
+            prep = subprocess.run(
+                ["bash", "-e", "-c", prep_script],
+                cwd=checkout,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                prep.returncode,
+                0,
+                f"container workspace prep failed:\n{prep.stderr}",
+            )
+
+            command = subprocess.run(
+                ["bash", "-e", "-c", command_script],
+                cwd=checkout,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                command.returncode,
+                0,
+                f"later Run command lost checkout trust:\n{command.stderr}",
+            )
+            self.assertEqual(command.stdout.splitlines(), ["tracked.txt"])
+
+            unrelated_result = subprocess.run(
+                ["git", "rev-parse", "--is-inside-work-tree"],
+                cwd=unrelated,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                unrelated_result.returncode,
+                128,
+                "container workspace prep must not trust repositories other than "
+                "GITHUB_WORKSPACE",
+            )
+
+    def test_run_command_xtask_shim_rewrites_multiline_and_passes_cargo_through(
+        self,
+    ) -> None:
+        workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
+        command_script = workflow_step_script_in(workflow, "Run command")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            runner_temp = root / "runner-temp"
+            bin_dir = root / "bin"
+            (workspace / "target/debug").mkdir(parents=True)
+            runner_temp.mkdir()
+            bin_dir.mkdir()
+
+            xtask_bin = workspace / "target/debug/tg-xtask"
+            xtask_bin.write_text('#!/bin/sh\nprintf "XTASK:%s\\n" "$*"\n', encoding="utf-8")
+            xtask_bin.chmod(0o755)
+
+            real_cargo = bin_dir / "cargo"
+            real_cargo.write_text('#!/bin/sh\nprintf "CARGO:%s\\n" "$*"\n', encoding="utf-8")
+            real_cargo.chmod(0o755)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "GITHUB_WORKSPACE": str(workspace),
+                    "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+                    "PERFORMANCE_REPORT": "false",
+                    "REUSABLE_COMMAND": (
+                        "cargo xtask first --flag\n"
+                        "cargo metadata --no-deps\n"
+                        "cargo xtask second\n"
+                        'printf "ENV:%s\\n" "$XTASK_BIN"'
+                    ),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "USE_XTASK_BIN": "true",
+                    "WIFI_SECRETS": "false",
+                }
+            )
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", command_script],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout.splitlines(),
+                [
+                    "XTASK:first --flag",
+                    "CARGO:metadata --no-deps",
+                    "XTASK:second",
+                    f"ENV:{xtask_bin}",
+                ],
+            )
+
+
+class NightlyResultPropagationTests(unittest.TestCase):
+    def _result_scripts(self) -> dict[str, str]:
+        # Verify each caller's with: mapping, then execute the actual shell body
+        # from the composite action so its inputs and failure propagation stay
+        # coupled to the implementation under test.
+        action = (
+            WORKSPACE_ROOT / ".github/actions/ci-result/action.yml"
+        ).read_text(encoding="utf-8")
+        action_step = named_step_block(action, "Render result")
+        run_lines = action_step.splitlines()
+        run_index = next(
+            index for index, line in enumerate(run_lines) if line.strip() == "run: |"
+        )
+        action_script = textwrap.dedent("\n".join(run_lines[run_index + 1 :]))
+        scripts = {}
+        expected = (
+            (
+                "starry-apps",
+                STARRY_APPS_WORKFLOW,
+                ("Plan=${{ needs.plan.result }}", "Apps=${{ needs.checks.result }}"),
+                ("Plan", "Apps"),
+            ),
+            (
+                "axvisor-nightly",
+                AXVISOR_NIGHTLY_WORKFLOW,
+                ("Plan=${{ needs.plan.result }}", "Checks=${{ needs.checks.result }}"),
+                ("Plan", "Checks"),
+            ),
+        )
+        for label, workflow_path, stages, required in expected:
+            workflow = workflow_path.read_text(encoding="utf-8")
+            result_step = named_step_block(workflow, "Report result")
+            self.assertIn("uses: ./.github/actions/ci-result", result_step)
+            inputs = mapping_block(result_step, "with", 8)
+            for stage in stages:
+                self.assertIn(stage, inputs)
+            for required_stage in required:
+                self.assertIn(f"            {required_stage}", inputs)
+            scripts[label] = (
+                f"export STAGES=\"$(printf 'Plan=%s\\n{required[1]}=%s' "
+                '"$PLAN_RESULT" "$CHECKS_RESULT")"\n'
+                f"export REQUIRED_STAGES=\"$(printf 'Plan\\n{required[1]}')\"\n"
+                + action_script
+            )
+        return scripts
+
+    def test_result_jobs_propagate_a_failed_plan(self) -> None:
+        for label, script in self._result_scripts().items():
+            with self.subTest(workflow=label):
+                completed = run_result_summary_step(
+                    script, PLAN_RESULT="failure"
                 )
-                self.assertEqual(" ".join(condition.split()), expected)
+                self.assertNotEqual(completed.returncode, 0)
 
-    def test_fork_push_keeps_its_own_workflow_entry(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        triggers = mapping_block(workflow, "on", 0)
-        push = mapping_block(triggers, "push", 2)
-        self.assertTrue(push)
-        self.assertFalse(mapping_block(push, "branches", 4))
-        job = mapping_block(workflow, "plan_ci", 2)
-        condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
-        self.assertIn("github.event_name == 'push'", condition)
-        self.assertNotIn("rcore-os", condition)
+    def test_result_jobs_propagate_failed_checks(self) -> None:
+        for label, script in self._result_scripts().items():
+            with self.subTest(workflow=label):
+                completed = run_result_summary_step(
+                    script, CHECKS_RESULT="failure"
+                )
+                self.assertNotEqual(completed.returncode, 0)
 
-
-class ConcurrencyRoutingTests(unittest.TestCase):
-    def test_main_and_dev_use_distinct_fifo_groups(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        concurrency = mapping_block(workflow, "concurrency", 0)
-
-        self.assertIn("github.event_name != 'pull_request'", concurrency)
-        self.assertIn("github.ref == 'refs/heads/main'", concurrency)
-        self.assertIn("github.ref == 'refs/heads/dev'", concurrency)
-        self.assertIn(
-            "format('ci-{0}-{1}', github.workflow, github.ref)", concurrency
-        )
-        self.assertIn(
-            "format('ci-{0}-{1}', github.workflow, github.run_id)", concurrency
-        )
-        self.assertIn("queue: max", concurrency)
+    def test_result_jobs_succeed_when_every_stage_passes(self) -> None:
+        for label, script in self._result_scripts().items():
+            with self.subTest(workflow=label):
+                completed = run_result_summary_step(script)
+                self.assertEqual(completed.returncode, 0)
 
 
-class MatrixParallelismTests(unittest.TestCase):
-    def test_self_hosted_matrix_waits_for_preflight_then_runs_in_parallel(
-        self,
-    ) -> None:
-        ci_workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        jobs = mapping_block(ci_workflow, "jobs", 0)
+class CommandEnvironmentRoutingTests(unittest.TestCase):
+    def test_matrix_environment_preserves_runner_defaults_and_explicit_overrides(self) -> None:
+        import ci_plan
 
-        for job_name in (
-            "workspace_checks",
-            "arceos_checks",
-            "starry_checks",
-            "axvisor_checks",
-        ):
-            with self.subTest(job_name=job_name):
-                job = mapping_block(jobs, job_name, 2)
-                needs = mapping_block(job, "needs", 4)
-                self.assertIn("- plan_ci", needs)
-                self.assertIn("- static_checks", needs)
-
-        reusable_workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
-        strategy = mapping_block(reusable_workflow, "strategy", 4)
-        self.assertIn("max-parallel: ${{ inputs.max_parallel }}", strategy)
-        self.assertRegex(
-            reusable_workflow,
-            r"(?ms)^      max_parallel:\n.*?^        default: (?:[2-9]|[1-9][0-9]+)$",
-        )
-
-
-class WifiSecretRoutingTests(unittest.TestCase):
-    def test_non_wifi_matrix_rows_remove_empty_wifi_environment(self) -> None:
         workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
         step = named_step_block(workflow, "Run command")
-
-        self.assertIn("WIFI_SECRETS: ${{ matrix.wifi_secrets }}", step)
-        self.assertIn('if [ "${WIFI_SECRETS}" != "true" ]; then', step)
-        self.assertIn("unset STARRY_WIFI_SSID STARRY_WIFI_PASSWORD", step)
-
-
-class ForkCleanupPermissionTests(unittest.TestCase):
-    def test_main_cleanup_skips_fork_pull_requests(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        cleanup_step = named_step_block(
-            workflow,
-            "Cancel older queued or running runs",
+        script = workflow_step_script_in(workflow, "Run command")
+        bindings = re.findall(
+            r"^\s+([A-Z_]+): \$\{\{ matrix\.([a-z_]+) \}\}$", step, re.M
         )
-
-        self.assertIn(
-            "github.event.pull_request.head.repo.full_name == github.repository",
-            cleanup_step,
+        mirror_vars = (
+            "STARRY_APK_MIRROR", "ALPINE_CDN", "ALPINE_MIRROR",
+            "DNSMASQ_APK_MIRROR", "DROPBEAR_APK_MIRROR",
+            "STARRYWRT_APK_MIRROR", "VISUAL_ALPINE_MIRROR",
         )
-        self.assertIn("github.event_name != 'pull_request'", cleanup_step)
+        tracked = ("STARRY_APK_REGION", *mirror_vars)
+        command = "printf '%s\\n' " + " ".join(
+            f'"${{{name}:-}}"' for name in tracked
+        ) + ' "${STARRY_WIFI_SSID+set}" "${STARRY_WIFI_PASSWORD+set}"'
+        runner = {name: "https://runner.example.test/alpine" for name in mirror_vars}
+        runner.update(
+            STARRY_APK_REGION="local", ALPINE_CDN="https://cdn.example.test/alpine"
+        )
+        explicit_mirror = "https://task.example.test/alpine"
+        custom_mirrors = {name: explicit_mirror for name in mirror_vars}
+        scenarios = (
+            ("unconfigured", {}, {}, {"STARRY_APK_REGION": "china"}),
+            ("runner defaults", {}, runner, runner),
+            (
+                "explicit mirror",
+                {"apk_mirror": explicit_mirror, "wifi_secrets": True},
+                runner,
+                {"STARRY_APK_REGION": "local", **custom_mirrors},
+            ),
+            (
+                "explicit region", {"apk_region": "us"}, runner,
+                {"STARRY_APK_REGION": "us"},
+            ),
+            (
+                "explicit region and mirror",
+                {"apk_region": "us", "apk_mirror": explicit_mirror},
+                runner,
+                {"STARRY_APK_REGION": "us", **custom_mirrors},
+            ),
+            (
+                "hosted fallback",
+                {
+                    "self_hosted_owner": "another-owner",
+                    "fallback_environment": "host",
+                    "apk_region": "local",
+                    "apk_mirror": explicit_mirror,
+                },
+                runner,
+                {"STARRY_APK_REGION": "us"},
+            ),
+        )
+        context = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits", repository_owner="rcore-os",
+            event_name="push",
+        )
+        common = {
+            "name": "Synthetic check", "group": "Workspace",
+            "command": command, "environment": "host", "source": "fixture.toml",
+        }
+        for name, options, inherited, expected in scenarios:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                checks = [
+                    dict(common, id="static", phase="static", runs_on=["ubuntu-latest"]),
+                    dict(
+                        common, id="probe", phase="test",
+                        runs_on=["self-hosted", "linux", "board"], **options,
+                    ),
+                ]
+                plan = ci_plan._build_main_plan(checks, context)
+                row = plan["workspace_matrix"]["include"][0]
+                environment = {key: value for key, value in os.environ.items() if key not in tracked}
+                environment.update(inherited)
+                # Apply the workflow's direct matrix bindings as Actions does,
+                # including empty values that overwrite the runner environment.
+                environment.update(
+                    (key, str(row[field]).lower() if isinstance(row[field], bool) else row[field])
+                    for key, field in bindings
+                )
+                environment.update(
+                    RUNNER_TEMP=temporary,
+                    STARRY_WIFI_SSID="fixture-ssid",
+                    STARRY_WIFI_PASSWORD="fixture-password",
+                )
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", script],
+                    env=environment, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                wifi = "set" if row["wifi_secrets"] else ""
+                self.assertEqual(
+                    result.stdout.splitlines(),
+                    [expected.get(key, "") for key in tracked] + [wifi, wifi],
+                )
 
 
 class DuplicateEventRoutingTests(unittest.TestCase):
@@ -191,8 +469,8 @@ class DuplicateEventRoutingTests(unittest.TestCase):
             any("actions/runs/101/jobs" in call for call in result.gh_calls)
         )
 
-    def test_waiting_and_requested_pushes_suppress_pull_request(self) -> None:
-        for status in ("waiting", "requested"):
+    def test_pending_waiting_and_requested_pushes_suppress_pull_request(self) -> None:
+        for status in ("pending", "waiting", "requested"):
             with self.subTest(status=status):
                 result = run_route(
                     event_name="pull_request",
@@ -626,13 +904,53 @@ def cancelled_runs(result: RouteResult) -> set[int]:
 
 
 def workflow_step_script(step_name: str) -> str:
-    workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+    return workflow_step_script_in(
+        CI_WORKFLOW.read_text(encoding="utf-8"), step_name
+    )
+
+
+def workflow_step_script_in(workflow: str, step_name: str) -> str:
     step = named_step_block(workflow, step_name)
     lines = step.splitlines()
     run_index = next(
         index for index, line in enumerate(lines) if line.strip() == "run: |"
     )
     return textwrap.dedent("\n".join(lines[run_index + 1 :]))
+
+
+def run_result_summary_step(
+    script: str, **env_overrides: str
+) -> subprocess.CompletedProcess:
+    """Execute a workflow's result-summary step against a temporary summary.
+
+    The step only reads stage results from the environment and appends to
+    ``GITHUB_STEP_SUMMARY``, so a local bash run reproduces the workflow's exit
+    status without touching any external state.
+    """
+    with tempfile.TemporaryDirectory() as temp_dir_name:
+        summary = Path(temp_dir_name) / "summary"
+        env = os.environ.copy()
+        env.update(
+            {
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "TITLE": "fixture",
+                "REVISION_LABEL": "tested revision",
+                "PLAN_RESULT": "success",
+                "CHECKS_RESULT": "success",
+                "REVISION": "fixture",
+            }
+        )
+        env.update(env_overrides)
+        # GitHub runs `run:` steps with `bash -e`, so a failing `test` aborts
+        # the step even though the script does not set errexit itself.
+        return subprocess.run(
+            ["bash", "-e", "-c", script],
+            cwd=WORKSPACE_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
 
 FAKE_GH = r'''#!/usr/bin/env python3

@@ -9,14 +9,14 @@ use core::{
 
 use dma_api::DeviceDma;
 use mmio_api::MmioRaw;
-use sdmmc_protocol::error::{Error, ErrorContext, Phase};
+use sdmmc_host::legacy::error::{Error, ErrorContext, Phase};
 
 use crate::{command::CommandState, dma::Adma2DescriptorTable, regs::*};
 
 /// Shape of the single data phase carried by an in-flight command state.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingData {
-    pub direction: sdmmc_protocol::DataDirection,
+    pub direction: sdmmc_host::legacy::DataDirection,
     pub block_size: u32,
     pub block_count: u32,
 }
@@ -27,7 +27,7 @@ pub(crate) use irq_state::IrqCore;
 /// Generic SD Host Controller (SDHCI) backend.
 ///
 /// Owns the MMIO base address of one host controller instance and
-/// implements [`sdmmc_protocol::sdio::SdMmcHost`] so that the protocol
+/// implements [`sdmmc_host::SdMmcHost`] so that the protocol
 /// driver in `sdmmc-protocol` can drive it. Data transfers use the ADMA2
 /// state machine exclusively.
 ///
@@ -498,6 +498,7 @@ impl Sdhci {
         );
     }
 
+    /// Returns whether command, transfer, or error interrupt signaling is enabled.
     pub fn completion_irq_enabled(&self) -> bool {
         let (signals, _) = read_irq_register(self.base_addr, REG_NORMAL_INT_SIGNAL_ENABLE);
         signals & (NORMAL_INT_CMD_COMPLETE | NORMAL_INT_XFER_COMPLETE | NORMAL_INT_ERROR) != 0
@@ -521,6 +522,7 @@ impl Sdhci {
         self.read_u32(REG_CAPABILITIES_LOW) & CAPS_LOW_ADMA2_SUPPORTED != 0
     }
 
+    /// Returns whether the controller advertises 64-bit system bus addressing.
     pub fn supports_64bit_system_addressing(&self) -> bool {
         let capabilities = self.read_u32(REG_CAPABILITIES_LOW);
         if self.v4_mode {
@@ -630,6 +632,10 @@ pub(crate) fn write_irq_register(base_addr: usize, off: usize, normal: u16, erro
 /// [`Sdhci::set_external_clock`]. The driver core only knows that the
 /// callback retunes the controller input clock to the requested SD bus rate.
 pub trait HostClock: Send {
+    /// Retunes the controller input clock to `target_hz`.
+    ///
+    /// Returns an error if the platform cannot provide the requested rate. The
+    /// SD bus clock output remains gated while this callback runs.
     fn set_clock(&self, target_hz: u32) -> Result<(), Error>;
 
     /// Effective bus clock to request from the platform for a protocol speed.
@@ -646,7 +652,8 @@ pub trait HostClock: Send {
     }
 
     /// Configure host-controller side clock glue after the platform input
-    /// clock has been retuned and while SD clock output is still gated off.
+    /// clock has been retuned, the internal clock is stable, and SD clock
+    /// output is still gated off. A failed callback leaves SD output disabled.
     ///
     /// DWCMSHC-style integrations use this for vendor DLL/bypass registers.
     /// Plain SDHCI hosts can rely on the default no-op implementation.
@@ -658,17 +665,28 @@ pub trait HostClock: Send {
 /// Platform hook for SDHCI integrations that need vendor register setup after
 /// controller ResetAll has completed.
 pub trait HostResetHook: Send + Sync {
+    /// Called before controller ResetAll begins.
+    ///
+    /// Returning an error aborts the reset and propagates the error to the
+    /// caller. The default implementation performs no action.
     fn before_reset_all(&self, _host: &mut Sdhci) -> Result<(), Error> {
         Ok(())
     }
 
+    /// Restores vendor state after controller ResetAll has completed.
+    ///
+    /// Returning an error fails the reset operation.
     fn after_reset(&self, host: &mut Sdhci) -> Result<(), Error>;
 }
 
 /// Platform monotonic-time capability used for specification-defined delays.
 pub trait HostTimer: Sync {
+    /// Returns monotonic elapsed time in milliseconds.
     fn now_ms(&self) -> u64;
 
+    /// Returns monotonic elapsed time in nanoseconds.
+    ///
+    /// The default converts [`HostTimer::now_ms`] with saturation.
     fn now_ns(&self) -> u64 {
         self.now_ms().saturating_mul(1_000_000)
     }

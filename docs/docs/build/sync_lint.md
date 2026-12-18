@@ -56,11 +56,12 @@ flowchart LR
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/sync_lint/mod.rs` | CLI 入口、`SyncLintArgs`、结果打印与退出码 |
-| `scripts/axbuild/src/sync_lint/git.rs` | 通过 cargo metadata 枚举 workspace 包和 Rust 源文件；`--since` 增量选择 |
-| `scripts/axbuild/src/sync_lint/parser.rs` | `syn` 语法分析与 `Analyzer` 访问者，产生 `Finding` |
-| `scripts/axbuild/src/sync_lint/rules.rs` | 规则枚举、`AtomicAccess` / `AccessSummary` / `AnalysisResult` 数据模型 |
-| `scripts/axbuild/src/sync_lint/tests.rs` | 每条规则的回归用例 |
+| `scripts/axbuild/src/cli/mod.rs` | `SyncLintArgs` 参数定义与命令分派 |
+| `scripts/axbuild/src/checks/sync_lint/mod.rs` | 检查入口、结果打印与退出码 |
+| `scripts/axbuild/src/checks/sync_lint/git.rs` | 通过 cargo metadata 枚举 workspace 包和 Rust 源文件；`--since` 增量选择 |
+| `scripts/axbuild/src/checks/sync_lint/parser.rs` | `syn` 语法分析与 `Analyzer` 访问者，产生 `Finding` |
+| `scripts/axbuild/src/checks/sync_lint/rules.rs` | 规则枚举、`AtomicAccess` / `AccessSummary` / `AnalysisResult` 数据模型 |
+| `scripts/axbuild/src/checks/sync_lint/tests.rs` | 每条规则的回归用例 |
 
 ## 语法分析架构
 
@@ -117,7 +118,7 @@ struct Analyzer<'a> {
 
 **场景 1：等待闭包**（`check_wait_closure`）
 
-当 `Analyzer` 遇到已知等待函数/方法（如 `spin::SpinLock::wait_while`）的闭包参数时，检查闭包体内是否存在 Relaxed load：
+当 `Analyzer` 遇到已知等待函数/方法（如 `wait_while`）的闭包参数时，检查闭包体内是否存在 Relaxed load：
 
 ```rust
 // 会触发 WaitCondition
@@ -199,11 +200,11 @@ while flag.load(Ordering::Relaxed) == 0 {}
 ## 用法示例
 
 ```bash
-# 全量扫描（CI 默认）
+# 全量扫描（手动）
 cargo xtask sync-lint
 
-# 增量扫描：只检查自 origin/main 以来变更的 Rust 文件
-cargo xtask sync-lint --since origin/main
+# 增量扫描：只检查相对 origin/dev 已提交的 Rust 文件
+cargo xtask sync-lint --since origin/dev
 ```
 
 > sync-lint 是语法层分析，不做跨函数数据流，因此只能识别**局部**可判定的可疑模式。对于真正复杂的同步（跨函数、跨 crate 的 happens-before 推理）仍需依赖 review 和 lockdep/运行时校验。它的设计目标是“零误报地挡住最常见的 Relaxed 误用”，而不是替代人工分析。

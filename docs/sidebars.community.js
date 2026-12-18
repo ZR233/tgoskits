@@ -4,8 +4,7 @@ const sidebars = {
     'introduction',
     'team',
     'contributing',
-    'resources',
-    'sync-lint',
+    'planning',
     'support',
   ],
 };

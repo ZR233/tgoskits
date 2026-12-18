@@ -1,3 +1,5 @@
+//! Dynamic per-CPU layout, initialization, and typed access.
+
 #![cfg_attr(not(feature = "host-test"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("../README.md")]
@@ -9,7 +11,6 @@ mod alignment;
 mod area;
 mod descriptor;
 mod error;
-mod ffi;
 #[cfg(feature = "host-test")]
 pub mod host_test;
 mod initialization;
@@ -42,9 +43,12 @@ pub mod __priv {
     /// Calculates one symbol's offset from the template prefix.
     #[inline(always)]
     pub fn symbol_offset(symbol_address: usize) -> usize {
-        symbol_address
-            .checked_sub(crate::template_base())
-            .expect("per-CPU symbol must follow the loaded template prefix")
+        let template_base = crate::template_base();
+        // Macro-generated symbols and the prefix share the immutable linked
+        // template. Descriptor resolution checks this subtraction and the full
+        // object range before any initialized CPU area can be published.
+        debug_assert!(symbol_address >= template_base);
+        symbol_address.wrapping_sub(template_base)
     }
 
     /// Calculates a symbol pointer covered by an explicit CPU pin.

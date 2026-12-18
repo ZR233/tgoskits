@@ -1,7 +1,10 @@
-use alloc::{string::String, sync::Arc};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ffi::c_char;
 
-use ax_fs_ng::vfs::{OpenOptions, current_fs_context};
+use ax_fs_ng::vfs::{CachedFile, FileBackend, FileFlags};
+use ax_lazyinit::OnceLock;
+use ax_memory_addr::PAGE_SIZE_4K;
+use axfs_ng_vfs::Mountpoint;
 use linux_raw_sys::general::{MFD_CLOEXEC, O_RDWR};
 
 pub(crate) use crate::file::memfd::{
@@ -11,6 +14,7 @@ pub(crate) use crate::file::memfd::{
     on_after_map as memfd_on_after_map,
     prepare_aspace_replace_deltas as memfd_prepare_aspace_replace_deltas,
     prepare_aspace_unmap_deltas as memfd_prepare_aspace_unmap_deltas,
+    prepare_new_mapping_delta as memfd_prepare_new_mapping_delta,
     resync_shared_writable_counts_after_mprotect as memfd_resync_shared_writable_counts_after_mprotect,
 };
 use crate::{
@@ -19,9 +23,11 @@ use crate::{
         File, FileLike, add_file_like,
         memfd::{Memfd, MemfdRef},
     },
-    mm::vm_load_string,
-    pseudofs,
+    mm::vm_load,
 };
+
+// Anonymous shmem files live on an internal mount outside process namespaces.
+static SHMEM: OnceLock<(Arc<Mountpoint>, Arc<axfs_backends::memory::MemoryFs>)> = OnceLock::new();
 
 /// `MFD_ALLOW_SEALING` — bit 1. `linux-raw-sys` does not export it on every
 /// target, so define locally.
@@ -51,22 +57,12 @@ pub fn sys_memfd_create(
     let cloexec = flags & MFD_CLOEXEC != 0;
     let allow_sealing = flags & MFD_ALLOW_SEALING != 0;
 
-    // Load the name argument. Linux rejects overlong names.
-    let name_str: String = vm_load_string(current, name)?;
-    if name_str.len() > MEMFD_NAME_MAX {
-        return Err(StarryError::InvalidInput);
-    }
+    let name_str = load_memfd_name(current, name)?;
 
-    let (mount_path, tmpfs) = if fs_has_dir("/dev/shm") {
-        ("/dev/shm", pseudofs::shm_tmpfs())
-    } else {
-        ("/tmp", pseudofs::tmp_tmpfs())
-    };
-    let tmpfs = tmpfs.ok_or(StarryError::NotFound)?;
-
-    let fs_context = current_fs_context();
-    let fs = fs_context.lock();
-    let mountpoint = fs.resolve(mount_path)?.mountpoint().clone();
+    let (mountpoint, tmpfs) = SHMEM.call_once(|| {
+        let (filesystem, tmpfs) = axfs_backends::memory::tmpfs_with_handle();
+        (Mountpoint::new_root(&filesystem), tmpfs)
+    });
     let cred = current.as_thread().cred();
     // Linux shmem_file_setup creates an executable anonymous inode; the
     // explicit no-exec flag removes its execute bits before publication.
@@ -80,23 +76,39 @@ pub fn sys_memfd_create(
         axfs_ng_vfs::NodePermission::from_bits_truncate(mode),
         cred.fsuid,
         cred.fsgid,
+    )?;
+    let loc = axfs_ng_vfs::Location::new(mountpoint.clone(), entry);
+
+    // Like Linux alloc_file_pseudo(), the initial anonymous file does not
+    // acquire pathname-open write access. A later open of its procfs fd does.
+    let file = ax_fs_ng::File::new(
+        FileBackend::Cached(CachedFile::get_or_create(loc.clone())?),
+        FileFlags::READ | FileFlags::WRITE,
     );
-    let loc = axfs_ng_vfs::Location::new(mountpoint, entry);
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open_loc(loc.clone())?
-        .into_file()?;
-
-    let inner = Arc::new(File::new(file, O_RDWR));
+    let inner = Arc::new(File::new(file, O_RDWR)?);
     let memfd = Memfd::new(inner, name_str, allow_sealing);
     loc.user_data().insert(MemfdRef(memfd.clone()));
     add_file_like(memfd, cloexec).map(|fd| fd as _)
 }
 
-fn fs_has_dir(path: &str) -> bool {
-    current_fs_context().lock().resolve(path).is_ok()
+fn load_memfd_name(current: &crate::task::UserTaskRef, name: *const c_char) -> StarryResult<String> {
+    let mut cursor = name.cast::<u8>();
+    let limit = MEMFD_NAME_MAX + 1;
+    let mut bytes = Vec::new();
+    while bytes.len() < limit {
+        // Stop at the page boundary so a short name never needs the next page.
+        let page_remaining = PAGE_SIZE_4K - cursor.addr() % PAGE_SIZE_4K;
+        let count = page_remaining.min(limit - bytes.len());
+        let chunk = vm_load(current, cursor, count)?;
+        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
+            bytes.extend_from_slice(&chunk[..end]);
+            return String::from_utf8(bytes).map_err(|_| StarryError::IllegalBytes);
+        }
+        bytes.extend_from_slice(&chunk);
+        cursor = cursor.wrapping_add(count);
+    }
+    Err(StarryError::InvalidInput)
 }
 
 fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {

@@ -99,12 +99,27 @@ impl AddrSpace {
             .map_err(|_| MmError::BadAddress)
     }
 
+    /// Returns the physical address one materialized mapping translates to.
+    pub fn translate(&self, vaddr: VirtAddr) -> MmResult<PhysAddr> {
+        self.pt
+            .query(vaddr)
+            .map(|(paddr, ..)| paddr)
+            .map_err(|_| MmError::BadAddress)
+    }
+
     /// Returns flags and leaf size without exposing page-table ownership.
     pub fn mapping_attributes(&self, vaddr: VirtAddr) -> MmResult<(MappingFlags, usize)> {
         self.pt
             .query(vaddr)
             .map(|(_, flags, size)| (flags, size))
             .map_err(|_| MmError::BadAddress)
+    }
+
+    pub(crate) fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.pt.visit_table_frames(visit)
     }
 
     pub(crate) const fn page_table_mut(&mut self) -> &mut PageTable {
@@ -371,6 +386,12 @@ impl AddrSpace {
                 }
             }
         };
+        // LoongArch may already cache an invalid half of a valid TLB pair.
+        // Publish fresh leaves before users of the new kernel alias run.
+        #[cfg(target_arch = "loongarch64")]
+        if mapping.is_ok() {
+            gather.invalidate(start, size);
+        }
         self.finish_tlb_mutation(gather, mapping)
     }
 
@@ -522,7 +543,7 @@ impl AddrSpace {
             .map_err(Into::into)
     }
 
-    fn exact_kernel_virtual_allocation(
+    pub(crate) fn exact_kernel_virtual_allocation(
         &self,
         id: KernelVirtualAllocationId,
         start: VirtAddr,
@@ -822,7 +843,7 @@ impl AddrSpace {
                 if !handled {
                     return false;
                 }
-                ax_hal::cache::update_mmu_cache(vaddr);
+                ax_cpu::mmu::update_mmu_cache(vaddr);
                 return true;
             }
         }

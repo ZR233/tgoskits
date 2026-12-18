@@ -1,6 +1,6 @@
 use ax_alloc::AllocError;
+use ax_block::BlockError;
 use ax_cgroup::CgroupError;
-use ax_fs_ng::BlockError;
 use ax_hal::{cache::TlbShootdownError, paging::PagingError};
 use ax_io::IoError;
 use ax_memory_set::MappingError;
@@ -200,6 +200,9 @@ impl StarryError {
             Self::Errno(errno) => *errno,
             Self::Vm(error) => vm_errno(*error),
             Self::Signal(SignalError::UserMemory(error)) => vm_errno(*error),
+            #[cfg(target_arch = "aarch64")]
+            Self::Signal(SignalError::InvalidFrame { .. }) => Errno::EFAULT,
+            Self::Signal(SignalError::NoMemory) => Errno::ENOMEM,
             Self::Mm(error) => mm_errno(*error),
             Self::Vfs(error) => vfs_errno(*error),
             Self::Mapping(error) => mapping_errno(error),
@@ -309,6 +312,7 @@ fn cgroup_errno(error: CgroupError) -> Errno {
     match error {
         CgroupError::NotInitialized | CgroupError::InvalidInput => Errno::EINVAL,
         CgroupError::NotFound => Errno::ENOENT,
+        CgroupError::PermissionDenied => Errno::EACCES,
         CgroupError::AlreadyExists => Errno::EEXIST,
         CgroupError::ResourceBusy => Errno::EBUSY,
         CgroupError::LimitExceeded => Errno::EAGAIN,
@@ -333,6 +337,11 @@ fn task_errno(error: TaskError) -> Errno {
         | TaskError::ThreadBusy => Errno::EBUSY,
         TaskError::StaleThreadId => Errno::ESRCH,
         TaskError::TimerCapacity => Errno::ENOMEM,
+        TaskError::RuntimeFailure(status)
+            if status == ax_runtime::task::runtime::RuntimeStatus::NoMemory as u32 =>
+        {
+            Errno::ENOMEM
+        }
         TaskError::UnsafeContext => Errno::EPERM,
         TaskError::CpuOwnerMismatch { .. }
         | TaskError::CpuOwnerBorrowed
@@ -376,6 +385,7 @@ fn vfs_error_from_errno(errno: Errno) -> VfsError {
         Errno::ENOMEM => VfsError::NoMemory,
         Errno::ENODEV => VfsError::NoSuchDevice,
         Errno::ENXIO => VfsError::NoSuchDeviceOrAddress,
+        Errno::ENOTBLK => VfsError::NotABlockDevice,
         Errno::ENOTDIR => VfsError::NotADirectory,
         Errno::ENOTTY => VfsError::NotATty,
         Errno::ENOENT => VfsError::NotFound,
@@ -384,6 +394,7 @@ fn vfs_error_from_errno(errno: Errno) -> VfsError {
         Errno::EACCES => VfsError::PermissionDenied,
         Errno::EDQUOT => VfsError::QuotaExceeded,
         Errno::EROFS => VfsError::ReadOnlyFilesystem,
+        Errno::ETXTBSY => VfsError::TextFileBusy,
         Errno::EBUSY => VfsError::ResourceBusy,
         Errno::ENOSPC => VfsError::StorageFull,
         Errno::ETIMEDOUT => VfsError::TimedOut,
@@ -541,6 +552,7 @@ fn vfs_errno(error: VfsError) -> Errno {
         VfsError::NoMemory => Errno::ENOMEM,
         VfsError::NoSuchDevice => Errno::ENODEV,
         VfsError::NoSuchDeviceOrAddress => Errno::ENXIO,
+        VfsError::NotABlockDevice => Errno::ENOTBLK,
         VfsError::NotADirectory => Errno::ENOTDIR,
         VfsError::NotATty => Errno::ENOTTY,
         VfsError::NotFound => Errno::ENOENT,
@@ -549,6 +561,7 @@ fn vfs_errno(error: VfsError) -> Errno {
         VfsError::PermissionDenied => Errno::EACCES,
         VfsError::QuotaExceeded => Errno::EDQUOT,
         VfsError::ReadOnlyFilesystem => Errno::EROFS,
+        VfsError::TextFileBusy => Errno::ETXTBSY,
         VfsError::ResourceBusy => Errno::EBUSY,
         VfsError::StorageFull => Errno::ENOSPC,
         VfsError::TimedOut => Errno::ETIMEDOUT,
@@ -608,6 +621,7 @@ fn memory_errno_mappings_hold() -> bool {
         (AllocError::NotFound.into(), Errno::ENOENT),
         (CgroupError::NotInitialized.into(), Errno::EINVAL),
         (CgroupError::NotFound.into(), Errno::ENOENT),
+        (CgroupError::PermissionDenied.into(), Errno::EACCES),
         (CgroupError::AlreadyExists.into(), Errno::EEXIST),
         (CgroupError::ResourceBusy.into(), Errno::EBUSY),
         (CgroupError::LimitExceeded.into(), Errno::EAGAIN),
@@ -639,6 +653,7 @@ fn vfs_errno_mappings_hold() -> bool {
         (VfsError::NoMemory.into(), Errno::ENOMEM),
         (VfsError::NoSuchDevice.into(), Errno::ENODEV),
         (VfsError::NoSuchDeviceOrAddress.into(), Errno::ENXIO),
+        (VfsError::NotABlockDevice.into(), Errno::ENOTBLK),
         (VfsError::NotADirectory.into(), Errno::ENOTDIR),
         (VfsError::NotATty.into(), Errno::ENOTTY),
         (VfsError::NotFound.into(), Errno::ENOENT),

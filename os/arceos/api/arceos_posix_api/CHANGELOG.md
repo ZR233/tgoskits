@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.8](https://github.com/rcore-os/tgoskits/compare/ax-posix-api-v0.6.7...ax-posix-api-v0.6.8) - 2026-09-22
+
+### Other
+
+- updated the following local packages: ax-runtime, ax-hal
+
+## [0.6.7](https://github.com/rcore-os/tgoskits/compare/ax-posix-api-v0.6.6...ax-posix-api-v0.6.7) - 2026-09-21
+
+### Other
+
+- updated the following local packages: ax-hal, ax-runtime
+
+## [0.6.6](https://github.com/rcore-os/tgoskits/compare/ax-posix-api-v0.6.5...ax-posix-api-v0.6.6) - 2026-09-18
+
+### Fixed
+
+- *(starry-kernel)* enforce executable inode write exclusion ([#2375](https://github.com/rcore-os/tgoskits/pull/2375))
+
+## [0.6.5](https://github.com/rcore-os/tgoskits/compare/ax-posix-api-v0.6.4...ax-posix-api-v0.6.5) - 2026-09-13
+
+### Other
+
+- updated the following local packages: ax-hal, ax-runtime
+
+## [0.6.4](https://github.com/rcore-os/tgoskits/compare/ax-posix-api-v0.6.3...ax-posix-api-v0.6.4) - 2026-09-12
+
+### Other
+
+- updated the following local packages: ax-runtime
+
+## [0.6.3](https://github.com/rcore-os/tgoskits/compare/ax-posix-api-v0.6.2...ax-posix-api-v0.6.3) - 2026-09-11
+
+### Other
+
+- *(ax-task)* unify thread lifecycle and PREEMPT_RT lock semantics ([#2357](https://github.com/rcore-os/tgoskits/pull/2357))
+
 ## [0.6.2](https://github.com/rcore-os/tgoskits/compare/ax-posix-api-v0.6.1...ax-posix-api-v0.6.2) - 2026-09-09
 
 ### Fixed

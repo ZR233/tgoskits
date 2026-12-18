@@ -7,7 +7,7 @@
 //! wire-compatible with `/dev/cvi_vc_dec0`.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{any::Any, mem::size_of};
+use core::mem::size_of;
 
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use cvi_vdec_uapi::{
@@ -29,8 +29,8 @@ use sg200x_jpu::{
 use super::cvi_jpu::{CviJpu, DecodedJpuFrame};
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     mm::{VmMutPtr, VmPtr, vm_read_slice},
-    pseudofs::DeviceOps,
     sync::Mutex,
 };
 
@@ -190,6 +190,11 @@ impl VdecState {
 
         let inspected =
             inspect_jpeg_layout(&self.stream_scratch, self.scale).map_err(map_inspect_error)?;
+        // Bound the native DMA allocation separately from the compact output.
+        if inspected.total_len > MAX_FRAME_BYTES {
+            return Err(StarryError::StorageFull);
+        }
+        let inspected = inspected.yuv420_layout().map_err(map_layout_error)?;
         validate_layout(&inspected, &self.attr, &self.param)?;
         let decoded = jpu.decode_vdec(&self.stream_scratch, self.scale)?;
         if decoded.layout != inspected {
@@ -326,7 +331,7 @@ impl CviVdec {
     }
 }
 
-impl DeviceOps for CviVdec {
+impl DeviceDriver for CviVdec {
     fn read_at(&self, destination: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.read_frame(destination, offset).map_err(VfsError::from)
     }
@@ -350,10 +355,6 @@ impl DeviceOps for CviVdec {
         if state.phase != ChannelPhase::Uncreated {
             let _ = state.destroy(&self.jpu);
         }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

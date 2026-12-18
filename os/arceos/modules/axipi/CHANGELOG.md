@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.5](https://github.com/rcore-os/tgoskits/compare/ax-ipi-v0.6.4...ax-ipi-v0.6.5) - 2026-09-22
+
+### Other
+
+- updated the following local packages: ax-hal
+
+## [0.6.4](https://github.com/rcore-os/tgoskits/compare/ax-ipi-v0.6.3...ax-ipi-v0.6.4) - 2026-09-21
+
+### Other
+
+- updated the following local packages: ax-hal
+
+## [0.6.3](https://github.com/rcore-os/tgoskits/compare/ax-ipi-v0.6.2...ax-ipi-v0.6.3) - 2026-09-18
+
+### Other
+
+- updated the following local packages: ax-hal
+
+## [0.6.2](https://github.com/rcore-os/tgoskits/compare/ax-ipi-v0.6.1...ax-ipi-v0.6.2) - 2026-09-13
+
+### Other
+
+- updated the following local packages: ax-hal
+
+## [0.6.1](https://github.com/rcore-os/tgoskits/compare/ax-ipi-v0.6.0...ax-ipi-v0.6.1) - 2026-09-11
+
+### Other
+
+- updated the following local packages: ax-hal
+
 ## [0.6.0](https://github.com/rcore-os/tgoskits/compare/ax-ipi-v0.5.31...ax-ipi-v0.6.0) - 2026-09-09
 
 ### Other

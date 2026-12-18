@@ -88,7 +88,7 @@ The design is compared against Linux v7.1 commit
   supplies the `buffer_head` uptodate/dirty and synchronous writeback model;
 - [`block/bdev.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/block/bdev.c)
   supplies the one-address-space-per-block-device ownership model;
-- [`fs/sync.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/sync.c#L97-L113)
+- [`fs/sync.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/sync.c)
   supplies the best-effort global `sync(2)` rule, including its unconditional
   successful syscall return;
 - [`block/fops.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/block/fops.c)
@@ -165,22 +165,23 @@ later without changing the registry or `FsBlockDevice` API.
 ## Layering and Dependency Direction
 
 - `rdif-block` and hardware drivers remain unaware of filesystem caches.
-- `ax-fs-ng::block::runtime` owns request planning, DMA, submission windows,
+- `ax-block::block::runtime` owns request planning, DMA, submission windows,
   terminal completion, barriers, and device handles.
-- `ax-fs-ng::block::cache` wraps `FsBlockDevice`, owns folios and the per-device
+- `ax-block::block::cache` wraps `BlockDevice`, owns folios and the per-device
   registry, and depends only on the synchronous block capability.
 - ext4 and FAT adapters consume the wrapper but do not reach into cache state.
 - `rsext4` keeps journal and metadata ownership; it hands block traffic to the
-  wrapper and never depends on `ax-fs-ng` cache types.
+  wrapper and never depends on physical-cache implementation types.
 - StarryOS calls the exported device-wide sync operation after its page-cache
   and filesystem stages; cache types do not depend on StarryOS.
 
-No new crate or reverse dependency is introduced.
+The physical runtime and cache now reside in `ax-block`; filesystem adapters
+depend on that service without a reverse dependency on VFS.
 
 ## Ownership and Lifetime
 
 The registry is keyed by the allocation identity of a live
-`BlockDeviceHandle`. A live `BlockCacheShared` owns:
+`DeviceRef`. A live `BlockCacheShared` owns:
 
 - a weakly registered identity entry;
 - one bounded `BlockAddressSpace`;
@@ -309,9 +310,10 @@ Deterministic host tests must cover:
 
 The runnable `block-io-bench` validates deterministic contents for repeated
 reads and truncate/rewrite generations observed through an already-open file
-descriptor. QEMU validation covers the public StarryOS syscall and application
-paths. CI must additionally pass formatting, targeted clippy configurations,
-workspace host tests, and the StarryOS architecture matrix.
+descriptor. The host regressions exercise `sync_all_block_caches()` and the
+`sys_sync()` stage ordering directly. CI must additionally pass formatting,
+targeted clippy configurations, workspace host tests, and the StarryOS
+architecture matrix.
 
 The author-side commands and required observations are:
 
@@ -328,16 +330,22 @@ cargo xtask clippy --package starry-kernel
   -> every configured check passes with warnings denied
 cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-sync
   -> test-sync reaches STARRY_SYSTEM_TEST_PASSED and the grouped runner passes
-cargo xtask starry app qemu -t block-io-bench --arch x86_64
+cargo xtask starry app qemu -t benchmark/block-io-bench --arch x86_64
   -> every initial/coherence generation verifies and BLOCK_BENCH_APP_PASSED appears
 ```
 
 The helper-level sync regression injects errors into all three stages and
-requires every closure to run while the result remains `Ok(0)`. The direct
-QEMU syscall case verifies the public success path. Fault-injected device and
-multi-mount durability remain separate infrastructure work because the current
-QEMU test environment exposes neither a controllable block-error endpoint nor
-a second independently recoverable mount.
+requires every closure to run while the result remains `Ok(0)`. There is no
+direct QEMU durability claim: the retained `syscall-test-syncfs` case checks
+that the public `sync(2)` ABI dispatches and returns zero, but it cannot prove
+writeback. The former dedicated probe also checked page-cache readback, which
+still passed when `sync(2)` performed no writeback. Fixed LTP `sync01` is the
+intended system-level durability replacement because it observes block-device
+writeout, but the current guest lacks the `/sys/block` interface required by
+that case. Fault-injected device and multi-mount durability remain separate
+infrastructure work because the current QEMU test environment exposes neither
+a controllable block-error endpoint nor a second independently recoverable
+mount.
 
 ## Review Boundaries
 

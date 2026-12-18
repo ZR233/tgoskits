@@ -5,7 +5,7 @@ sidebar_label: "Clippy 检查"
 
 # Clippy 检查
 
-`cargo xtask clippy` 是 axbuild 对整个 TGOSKits workspace 执行静态检查的统一入口。它不是简单地 `cargo clippy --workspace`：因为 workspace 中混合了 host 端 bin 工具、`#![no_std]` 内核 crate 和需要特定 target/feature 的 OS 包，直接全量 clippy 会大量误报。clippy 模块针对每个包按其声明的 feature 矩阵和 docs.rs `metadata.targets` 展开成多个 `ClippyCheck`，再以 `fail-fast` 方式逐一运行，把结果收敛成可读报告。
+`cargo xtask clippy` 是 axbuild 对整个 TGOSKits workspace 执行静态检查的统一入口。它不是简单地 `cargo clippy --workspace`：因为 workspace 中混合了 host 端 bin 工具、`#![no_std]` 内核 crate 和需要特定 target/feature 的 OS 包，直接全量 clippy 会大量误报。clippy 模块针对每个包按其声明的 feature 矩阵和 docs.rs `metadata.targets` 展开成多个 `ClippyCheck`。默认逐项执行；显式指定 `--jobs N` 时并行执行最多 N 项检查。
 
 ## 1. 执行架构
 
@@ -14,7 +14,7 @@ Clippy 先从 workspace metadata 选择 package，再将 package 的 target 与 
 ```mermaid
 flowchart TB
     subgraph CLI["CLI 入口"]
-        ARGS["ClippyArgs<br/>--all / --package / --since"]
+        ARGS["ClippyArgs<br/>--all / --package / --since / --jobs"]
     end
 
     subgraph Selection["selection.rs"]
@@ -33,6 +33,7 @@ flowchart TB
     subgraph Runner["runner.rs"]
         RUN["run_clippy_checks (fail-fast)"]
         PROC["ProcessCargoRunner<br/>run_cargo_status_with_env"]
+        PAR["run_parallel_clippy_checks<br/>独立 worker target 目录"]
     end
 
     subgraph Report["report.rs"]
@@ -43,6 +44,7 @@ flowchart TB
     ARGS --> VALID --> RESOLVE --> SKIP --> TARGETS
     TARGETS --> FEAT --> ENV --> CHECKS
     CHECKS --> RUN --> PROC --> SUM --> TIME
+    CHECKS --> PAR --> SUM
 ```
 
 ## 2. 模块职责
@@ -51,17 +53,18 @@ Clippy 的代码按选择、展开、执行和报告划分，避免参数解析�
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/clippy/mod.rs` | CLI 入口、模块级常量（如 `AXSTD_STD_*`、`AX_HAL_PACKAGE`） |
-| `scripts/axbuild/src/clippy/selection.rs` | 参数校验、包选择（全量 / `--package` / `--since` 增量）、不支持的包过滤 |
-| `scripts/axbuild/src/clippy/check.rs` | `ClippyCheck` / `ClippyCheckKind` 数据模型与 `cargo_args` 构造 |
-| `scripts/axbuild/src/clippy/configurations.rs` | 解析并校验 package metadata 中声明的命名 target 配置 |
-| `scripts/axbuild/src/clippy/expand.rs` | 把每个包按 feature × target 展开为 `ClippyCheck` 列表 |
-| `scripts/axbuild/src/clippy/env.rs` | 为特殊 check 计算所需环境变量；普通包当前不额外注入环境变量 |
-| `scripts/axbuild/src/clippy/targets.rs` | 从 docs.rs metadata 提取包支持的 target，以及 feature↔target 兼容性判断 |
-| `scripts/axbuild/src/clippy/runner.rs` | `CargoRunner` trait 与 `ProcessCargoRunner`，fail-fast 执行 |
-| `scripts/axbuild/src/clippy/report.rs` | `ClippyRunReport` 聚合与人类可读报告 |
-| `scripts/axbuild/src/clippy/timing.rs` | 起止时间记录与耗时打印 |
-| `scripts/axbuild/src/clippy/tests.rs`, `tests/` | 展开与选择逻辑的回归测试 |
+| `scripts/axbuild/src/cli/mod.rs` | `ClippyArgs` 参数定义与命令分派 |
+| `scripts/axbuild/src/checks/clippy/mod.rs` | 检查入口、模块级常量（如 `AXSTD_STD_*`、`AX_HAL_PACKAGE`） |
+| `scripts/axbuild/src/checks/clippy/selection.rs` | 参数校验、包选择（全量 / `--package` / `--since` 增量）、不支持的包过滤 |
+| `scripts/axbuild/src/checks/clippy/check.rs` | `ClippyCheck` / `ClippyCheckKind` 数据模型与 `cargo_args` 构造 |
+| `scripts/axbuild/src/checks/clippy/configurations.rs` | 解析并校验 package metadata 中声明的命名 target 配置 |
+| `scripts/axbuild/src/checks/clippy/expand.rs` | 把每个包按 feature × target 展开为 `ClippyCheck` 列表 |
+| `scripts/axbuild/src/checks/clippy/env.rs` | 为特殊 check 计算所需环境变量；普通包当前不额外注入环境变量 |
+| `scripts/axbuild/src/checks/clippy/targets.rs` | 从 docs.rs metadata 提取包支持的 target，以及 feature↔target 兼容性判断 |
+| `scripts/axbuild/src/checks/clippy/runner.rs` | `CargoRunner` trait 与 `ProcessCargoRunner`，fail-fast 执行 |
+| `scripts/axbuild/src/checks/clippy/report.rs` | `ClippyRunReport` 聚合与人类可读报告 |
+| `scripts/axbuild/src/checks/clippy/timing.rs` | 起止时间记录与耗时打印 |
+| `scripts/axbuild/src/checks/clippy/tests.rs`, `tests/` | 展开与选择逻辑的回归测试 |
 
 ## 3. 包选择
 
@@ -71,11 +74,11 @@ Clippy 的代码按选择、展开、执行和报告划分，避免参数解析�
 |------|----------|------|
 | 全量 | `--all` 或不带任何参数 | 对全部 workspace 成员执行完整检查矩阵 |
 | 显式 | `--package <name>`（可多次） | 仅指定包，未知包名直接报错 |
-| 增量 | `--since <git-ref>` | 选择直接变更包，以及受影响的 `ax-std` / `starryos` OS 根 |
+| 增量 | `--since <git-ref>` | 选择直接变更包，以及受影响的 `ax-std`、`starry-kernel` 和 `starryos` |
 
-`--since` 模式先通过 `support::git::select_incremental_packages` 计算直接变更包和完整反向依赖闭包，再选择 `changed ∪ (affected ∩ {ax-std, starryos})`。中间路径和其他顶层包不会进入 Clippy 计划；直接变更的 OS 根会去重。所有选中包都使用 `--no-deps` 并展开完整 feature、target 和命名配置矩阵。当 git diff 失败或路径越出 workspace 时回退到全量扫描，并在终端打印回退原因。
+`--since` 模式先通过 `support::git::select_incremental_packages` 计算直接变更包和反向依赖闭包，再从中选出直接变更包与受影响的 OS 根。Git 差异包含重命名的来源和目标路径，跨软件包移动文件时两侧都参与选择。所有选中包都使用 `--no-deps` 并展开完整 feature、target 和命名配置矩阵。Git 差异读取失败或遇到全局输入时，选择器按回退规则打印原因并全量检查。
 
-CI 为 Incremental Clippy 单独获取最近 100 层 Git 历史。增量基线或 merge-base 超出该范围，或者 force-push 使历史断开时，Clippy 会保守回退到全 workspace 扫描；其他 CI 检查保持各自的 checkout 深度。
+Incremental Clippy 与 Std 和 CI 规划共用 50 层的浅检出设置。CI 直接执行 `cargo xtask clippy --since "$SINCE_REF" --fallback-full` 在当前检出中验证基线及其与 `HEAD` 的共同祖先；历史超出范围或 force-push 断开历史时，记录原因并自动回退为全 workspace Clippy。
 
 `--no-deps` 只禁止 Clippy 检查依赖 crate；Cargo 仍会编译选中包完成类型检查所需的依赖。
 
@@ -159,7 +162,7 @@ targets = ["aarch64-unknown-linux-gnu", "riscv64gc-unknown-none-elf"]
 
 ## 6. 报告处理
 
-`run_clippy_checks` 采用 **fail-fast**：任何一个 check 非零退出就 `bail!`，剩余 check 不再执行，并在错误信息中带出剩余数量。这样在 CI 上能尽快暴露首个问题，避免长输出被截断。
+`run_clippy_checks` 默认采用串行 **fail-fast**：任何一个 check 非零退出就 `bail!`，剩余 check 不再执行，并在错误信息中带出剩余数量。`run_parallel_clippy_checks` 在 `--jobs N` 大于 1 时启动最多 N 个 worker；一个检查失败后停止分发新检查，等待已领取的检查结束，再报告全部已完成的失败项。默认模式和 CI 的资源消耗保持不变。
 
 ### 6.1 执行顺序
 
@@ -169,6 +172,8 @@ targets = ["aarch64-unknown-linux-gnu", "riscv64gc-unknown-none-elf"]
 2. 调用 `support::process::run_cargo_status_with_env(workspace_root, &args, &check.env)` 执行 cargo clippy 子进程，注入环境变量
 
 每个 check 执行前打印计划行（`print_clippy_check_plan`），格式形如 `[N/M] <label>`，让用户知道当前进度和剩余数量。成功打印 `ok: <label>`，失败则 bail。
+
+并行模式的每个 worker 使用 `target/clippy-workers/worker-N` 下独立的 `CARGO_TARGET_DIR`，同一 worker 连续检查可复用缓存，互不争抢 Cargo 构建锁。进程输出按 check 缓冲，完成后按计划顺序打印，避免不同检查的日志交错；独立缓存会额外占用磁盘。AArch64 的 future-incompatibility 报告也在对应 worker 目录隔离。`--jobs` 必须为正整数，建议结合机器内存与磁盘空间选择，并行模式尚未启用于 CI。
 
 ### 6.2 结果汇总
 
@@ -187,7 +192,7 @@ struct ClippyPackageReport {
 }
 ```
 
-`print_report_summary` 遍历所有 package，对有失败的输出其 `failed_checks` 列表；`print_clippy_timing` 输出从开始到结束的总耗时。所有 check 通过时打印 `all clippy checks passed`。
+`print_report_summary` 遍历所有 package，对有失败的输出其 `failed_checks` 列表，并区分已通过、失败和因 fail-fast 未运行的检查；`print_clippy_timing` 输出从开始到结束的总耗时。所有 check 通过时打印 `all clippy checks passed`。
 
 ### 6.3 耗时统计
 
@@ -198,15 +203,16 @@ struct ClippyPackageReport {
 这些命令分别覆盖全量、指定 package 和增量选择三种入口，它们会经过相同的展开与报告流程。
 
 ```bash
-# 全量 workspace clippy（CI 默认）
+# 全量 workspace clippy（手动或定时检查）
 cargo xtask clippy
 cargo xtask clippy --all
 
 # 只检查指定包
 cargo xtask clippy --package ax-cpu --package page-table-generic
+cargo xtask clippy --package starry-kernel --jobs 4
 
-# 增量：只检查自某个 git ref 以来变更及受影响的包
-cargo xtask clippy --since origin/main
+# 增量：只检查相对基线已提交的差异；未提交改动使用 --package
+cargo xtask clippy --since origin/dev
 ```
 
 > `aic8800` 的 crate build script 会根据固定 manifest 从本地 cache 读取并校验 Wi-Fi 固件 blob；cache 缺失时才从固定 upstream 下载。首次构建因此需要网络或预置且校验通过的 cache，后续 `starry`、`clippy` 等命令复用同一供应路径。

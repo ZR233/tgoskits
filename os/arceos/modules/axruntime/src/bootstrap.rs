@@ -18,9 +18,10 @@ fn runtime_page_fault_handler(
     addr: ax_memory_addr::VirtAddr,
     flags: ax_hal::trap::PageFaultFlags,
 ) -> bool {
-    #[cfg(feature = "stack-guard-page")]
-    if crate::diagnostics::diagnose_current_stack_guard_page_fault(addr) {
-        return false;
+    if let Some(fault) = crate::diagnostics::diagnose_current_stack_guard_page_fault(addr) {
+        // Keep the guard ranges in the fatal record itself: a separate
+        // pre-panic emergency write can be dropped while the UART is busy.
+        panic!("{fault}");
     }
 
     crate::kernel_mapping::handle_kernel_page_fault(addr, flags)
@@ -143,6 +144,24 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
                 end: fp_range_end,
             },
         );
+        #[cfg(feature = "fs")]
+        {
+            // Some architectures keep firmware boot stacks in a direct map,
+            // separate from the final page-table-backed kernel window. These
+            // reserved per-CPU stacks survive for the complete kernel lifetime.
+            let ranges = (0..ax_hal::cpu_num())
+                .filter_map(|cpu| {
+                    let (start, size) = ax_hal::mem::boot_stack_bounds(cpu);
+                    (size != 0).then(|| {
+                        let start = start.as_usize();
+                        start..start.checked_add(size).expect("boot stack range overflow")
+                    })
+                })
+                .collect::<alloc::vec::Vec<_>>();
+            // SAFETY: HAL publishes only reserved, mapped boot stack storage;
+            // all ranges remain alive after the owned bounds array is installed.
+            unsafe { axbacktrace::init_boot_stack_ranges(ranges.into_boxed_slice()) };
+        }
     }
 
     info!(
@@ -199,7 +218,13 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
         crate::console::ConsoleActivation::Active {
             runtime_index,
             tty_number,
-        } => info!("runtime console active: serial{runtime_index}, ttyS{tty_number}"),
+        } => {
+            info!("runtime console active: serial{runtime_index}, ttyS{tty_number}");
+            #[cfg(not(any(test, feature = "host-test")))]
+            if let Some(failure) = ax_hal::boot::deferred_boot_console_failure() {
+                warn!("{failure}");
+            }
+        }
         crate::console::ConsoleActivation::RawHal(reason) => {
             info!("no runtime console selected; keeping the HAL console: {reason:?}")
         }
@@ -217,7 +242,10 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     crate::fs::init(ax_hal::boot::bootargs());
 
     #[cfg(feature = "display")]
-    crate::devices::init_display();
+    {
+        crate::devices::init_gpu();
+        crate::gpu_irq_work::start();
+    }
 
     #[cfg(feature = "input")]
     crate::devices::init_input();
@@ -245,6 +273,8 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
 
     #[cfg(all(feature = "smp", feature = "ipi"))]
     crate::fs::online_smp();
+
+    crate::cpufreq::start_from_host_bootargs(ax_hal::boot::bootargs());
 
     crate::ax_app_entry();
     crate::terminate();

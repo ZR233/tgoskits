@@ -1,26 +1,17 @@
 use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{Filesystem, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DirEntry, NamespaceAccess, VfsError, VfsResult};
 
 use super::{
     descriptor::{UsbDeviceSnapshot, bus_name, device_name},
-    irq,
     manager::UsbFsManager,
 };
-use crate::pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs};
+use crate::pseudofs::{
+    DirMaker, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs, SimpleSymlink,
+};
 
-const SYSFS_MAGIC: u32 = 0x6265_6572;
-
-pub(super) fn new_bus_usb_sysfs() -> Filesystem {
-    SimpleFs::new_with("sysfs".into(), SYSFS_MAGIC, |fs| {
-        SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(SysUsbDir {
-                fs,
-                manager: irq::manager(),
-            }),
-        )
-    })
+pub(super) fn usb_directory(fs: Arc<SimpleFs>, manager: Arc<UsbFsManager>) -> DirMaker {
+    SimpleDir::new_maker(fs.clone(), Arc::new(SysUsbDir { fs, manager }))
 }
 
 fn dir(fs: Arc<SimpleFs>, ops: impl SimpleDirOps) -> NodeOpsMux {
@@ -34,15 +25,12 @@ fn text_file(fs: Arc<SimpleFs>, text: impl Into<Vec<u8>>) -> NodeOpsMux {
 
 fn symlink(fs: Arc<SimpleFs>, target: impl Into<String>) -> NodeOpsMux {
     let target = target.into().into_bytes();
-    SimpleFile::new(fs, NodeType::Symlink, move || -> VfsResult<Vec<u8>> {
-        Ok(target.clone())
-    })
-    .into()
+    SimpleSymlink::new(fs, move || -> VfsResult<Vec<u8>> { Ok(target.clone()) }).into()
 }
 
 struct SysUsbDir {
     fs: Arc<SimpleFs>,
-    manager: Option<Arc<UsbFsManager>>,
+    manager: Arc<UsbFsManager>,
 }
 
 impl SimpleDirOps for SysUsbDir {
@@ -73,96 +61,112 @@ impl SimpleDirOps for SysUsbDir {
 
 struct SysUsbDevicesDir {
     fs: Arc<SimpleFs>,
-    manager: Option<Arc<UsbFsManager>>,
-}
-
-impl SysUsbDevicesDir {
-    fn snapshots(&self) -> Vec<UsbDeviceSnapshot> {
-        let Some(manager) = &self.manager else {
-            return Vec::new();
-        };
-        let mut snapshots = Vec::new();
-        for bus_num in manager.bus_numbers() {
-            for device_num in manager.device_numbers(bus_num) {
-                if let Some(snapshot) = manager.device_snapshot(bus_num, device_num) {
-                    snapshots.push(snapshot);
-                }
-            }
-        }
-        snapshots.sort_by_key(|snapshot| (snapshot.bus_num, snapshot.device_num));
-        snapshots
-    }
+    manager: Arc<UsbFsManager>,
 }
 
 impl SimpleDirOps for SysUsbDevicesDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Some(binding) = expected.user_data().get::<super::UsbBinding>() else {
+            return Ok(false);
+        };
+        Ok(binding
+            .current(&self.manager)
+            .is_some_and(|snapshot| sysfs_device_name(&snapshot) == name))
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }
 
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(
-            self.snapshots()
-                .into_iter()
-                .map(|snapshot| Cow::Owned(sysfs_device_name(&snapshot))),
-        )
+        device_names(&self.manager)
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        self.snapshots()
-            .into_iter()
-            .find(|snapshot| sysfs_device_name(snapshot) == name)
-            .ok_or(VfsError::NotFound)?;
-        Ok(symlink(self.fs.clone(), format!("../device-nodes/{name}")))
+        let (snapshot, generation) = find_device(&self.manager, name)?;
+        let target = format!("../device-nodes/{name}");
+        Ok(SimpleSymlink::new_with_data(
+            self.fs.clone(),
+            move || Ok(target.clone()),
+            super::UsbBinding::new(&snapshot, generation),
+        )
+        .into())
     }
 }
 
 struct SysUsbDeviceNodesDir {
     fs: Arc<SimpleFs>,
-    manager: Option<Arc<UsbFsManager>>,
+    manager: Arc<UsbFsManager>,
 }
 
-impl SysUsbDeviceNodesDir {
-    fn snapshots(&self) -> Vec<UsbDeviceSnapshot> {
-        let Some(manager) = &self.manager else {
-            return Vec::new();
-        };
-        let mut snapshots = Vec::new();
-        for bus_num in manager.bus_numbers() {
-            for device_num in manager.device_numbers(bus_num) {
-                if let Some(snapshot) = manager.device_snapshot(bus_num, device_num) {
-                    snapshots.push(snapshot);
-                }
+fn snapshots(manager: &UsbFsManager) -> Vec<(UsbDeviceSnapshot, u64)> {
+    let mut snapshots = Vec::new();
+    for bus in manager.bus_numbers() {
+        for device in manager.device_numbers(bus) {
+            if let Some(snapshot) = manager.device_snapshot_with_generation(bus, device) {
+                snapshots.push(snapshot);
             }
         }
-        snapshots.sort_by_key(|snapshot| (snapshot.bus_num, snapshot.device_num));
-        snapshots
     }
+    snapshots.sort_by_key(|(snapshot, _)| (snapshot.bus_num, snapshot.device_num));
+    snapshots
+}
+
+fn device_names<'a>(manager: &'a UsbFsManager) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+    Box::new(
+        snapshots(manager)
+            .into_iter()
+            .map(|(snapshot, _)| Cow::Owned(sysfs_device_name(&snapshot))),
+    )
+}
+
+fn find_device(manager: &UsbFsManager, name: &str) -> VfsResult<(UsbDeviceSnapshot, u64)> {
+    snapshots(manager)
+        .into_iter()
+        .find(|(snapshot, _)| sysfs_device_name(snapshot) == name)
+        .ok_or(VfsError::NotFound)
 }
 
 impl SimpleDirOps for SysUsbDeviceNodesDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Ok(device) = expected.downcast::<SimpleDir<SysUsbDeviceDir>>() else {
+            return Ok(false);
+        };
+        let device = device.operations();
+        Ok(self
+            .manager
+            .device_snapshot_with_generation(device.snapshot.bus_num, device.snapshot.device_num)
+            .is_some_and(|(current, generation)| {
+                generation == device.generation && sysfs_device_name(&current) == name
+            }))
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }
 
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(
-            self.snapshots()
-                .into_iter()
-                .map(|snapshot| Cow::Owned(sysfs_device_name(&snapshot))),
-        )
+        device_names(&self.manager)
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let snapshot = self
-            .snapshots()
-            .into_iter()
-            .find(|snapshot| sysfs_device_name(snapshot) == name)
-            .ok_or(VfsError::NotFound)?;
+        let (snapshot, generation) = find_device(&self.manager, name)?;
         Ok(dir(
             self.fs.clone(),
             SysUsbDeviceDir {
                 fs: self.fs.clone(),
                 snapshot,
+                generation,
             },
         ))
     }
@@ -171,9 +175,19 @@ impl SimpleDirOps for SysUsbDeviceNodesDir {
 struct SysUsbDeviceDir {
     fs: Arc<SimpleFs>,
     snapshot: UsbDeviceSnapshot,
+    generation: u64,
 }
 
 impl SimpleDirOps for SysUsbDeviceDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        _: &DirEntry,
+    ) -> VfsResult<bool> {
+        Ok(self.child_names().any(|child| child == name))
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }

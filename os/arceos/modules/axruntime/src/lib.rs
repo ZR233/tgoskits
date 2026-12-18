@@ -29,6 +29,7 @@
 //! Interrupt handling and task scheduling are mandatory runtime capabilities.
 
 #![cfg_attr(not(test), no_std)]
+#![feature(allocator_ext)]
 #![allow(missing_abi)]
 
 #[cfg(all(feature = "host-test", not(target_os = "none")))]
@@ -44,7 +45,7 @@ extern crate ax_driver as _;
 #[cfg(all(target_os = "none", not(feature = "std-compat"), not(test)))]
 mod lang_items;
 #[cfg(all(
-    feature = "stack-protector",
+    feature = "paging",
     any(target_os = "none", target_env = "musl"),
     not(test)
 ))]
@@ -55,9 +56,11 @@ mod mp;
 
 mod boot_memory;
 mod bootstrap;
+pub mod cpufreq;
 mod guard;
 #[cfg(feature = "irq-time-accounting")]
 mod irq_time;
+/// Kernel virtual-address mapping operations synchronized across CPUs.
 #[cfg(feature = "paging")]
 pub mod kernel_mapping;
 mod klib;
@@ -78,9 +81,14 @@ mod devices;
 pub mod emergency_console;
 mod error;
 mod fs;
+#[cfg(feature = "display")]
+mod gpu_irq_work;
+#[cfg(not(any(test, feature = "host-test")))]
+pub mod handoff;
 mod interrupt_bootstrap;
 #[cfg(any(feature = "ipi", feature = "wake-ipi", test))]
 mod ipi_delivery;
+/// IRQ resolution, IPI notification, and coalescing worker-signal utilities.
 pub mod irq;
 mod raw_console;
 mod registers;
@@ -89,13 +97,16 @@ mod sync_provider;
 
 /// OS-independent scheduler capabilities.
 pub use ax_task as task;
+#[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+pub mod rt_trace;
 pub mod thread;
 
 #[cfg(all(feature = "net", feature = "fs"))]
 mod unix_ns;
-
 pub use ax_hal as hal;
 pub use error::{RuntimeError, RuntimeResult};
+#[cfg(all(feature = "net", feature = "fs"))]
+pub use unix_ns::{UnixPathContext, configure_unix_pathnames};
 
 /// Drains task-console output before shutting down the whole system.
 ///

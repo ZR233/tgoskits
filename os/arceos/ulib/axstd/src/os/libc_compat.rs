@@ -4,14 +4,13 @@ use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     alloc::Layout,
     ffi::{c_char, c_int, c_long, c_uint, c_void},
-    mem::{align_of, size_of},
+    mem::{MaybeUninit, align_of, size_of},
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
-use ax_lazyinit::LazyLock;
-use ax_runtime::task::sync::SpinLock as Mutex;
+use ax_runtime::task::sync::RawSpinLock;
 use syscalls::Errno;
 
 #[cfg(feature = "fs")]
@@ -81,12 +80,6 @@ struct DirStream {
 struct DirEntryBuf {
     name: Vec<u8>,
     d_type: u8,
-}
-
-#[cfg(feature = "fs")]
-struct FdPath {
-    path: String,
-    is_dir: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -476,15 +469,52 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
     }
 }
 
+/// Copies `n` bytes of normal memory and returns `dst`.
+///
 /// # Safety
 ///
-/// Callers must uphold the Linux/musl ABI contract for this libc symbol.
+/// For nonzero `n`, `src` and `dst` must designate valid, nonoverlapping ranges
+/// of `n` bytes in live allocations, readable and writable respectively. Access
+/// must obey Rust's aliasing and data-race rules. No alignment beyond byte
+/// alignment is required, and source storage may contain uninitialized bytes.
+/// This is not an MMIO operation. Zero length does not access either pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: SizeT) -> *mut c_void {
-    let dst_u8 = dst.cast::<u8>();
-    let src_u8 = src.cast::<u8>();
-    for i in 0..n {
-        unsafe { *dst_u8.add(i) = *src_u8.add(i) };
+    let dst_bytes = dst.cast::<MaybeUninit<u8>>();
+    let src_bytes = src.cast::<MaybeUninit<u8>>();
+    let word_size = size_of::<usize>();
+    let word_mask = word_size - 1;
+    let mut copied = 0;
+
+    // Equal alignment residues allow a byte prefix to align both pointers.
+    // Keep all other copies bytewise: early boot may forbid unaligned words.
+    if (dst.addr() ^ src.addr()) & word_mask == 0 {
+        let prefix = dst.addr().wrapping_neg() & word_mask;
+        while copied < n.min(prefix) {
+            // SAFETY: copied < n keeps both byte accesses inside the caller's
+            // separate ranges. MaybeUninit transports storage, including padding,
+            // without requiring initialized bytes or creating references.
+            unsafe { dst_bytes.add(copied).write(src_bytes.add(copied).read()) };
+            copied += 1;
+        }
+        while n - copied >= word_size {
+            // SAFETY: The prefix aligned both pointers, and word-sized steps
+            // preserve alignment. The length check bounds the entire word within
+            // each range. MaybeUninit permits uninitialized storage; no reference
+            // or initialized integer is formed, and the ranges do not overlap.
+            unsafe {
+                let src_word = src_bytes.add(copied).cast::<MaybeUninit<usize>>();
+                let dst_word = dst_bytes.add(copied).cast::<MaybeUninit<usize>>();
+                dst_word.write(src_word.read());
+            }
+            copied += word_size;
+        }
+    }
+    while copied < n {
+        // SAFETY: Both byte accesses stay within the caller's separate ranges,
+        // with byte alignment and no initialization requirement on the storage.
+        unsafe { dst_bytes.add(copied).write(src_bytes.add(copied).read()) };
+        copied += 1;
     }
     dst
 }
@@ -667,8 +697,6 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const libc::iovec, iocnt: c_int
 #[cfg(feature = "fd")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
-    #[cfg(feature = "fs")]
-    FD_PATHS.lock().remove(&fd);
     ok_or_errno(ax_posix_api::sys_close(fd))
 }
 
@@ -931,21 +959,7 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) 
     } else {
         0
     };
-    open_with_mode(path, flags, mode)
-}
-
-#[cfg(feature = "fs")]
-fn open_with_mode(path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
-    let path_string = ax_posix_api::utils::char_ptr_to_str(path)
-        .ok()
-        .map(ToString::to_string);
-    let fd = ok_or_errno(ax_posix_api::sys_open(path, flags, mode));
-    if fd >= 0
-        && let Some(path) = path_string
-    {
-        track_fd_path(fd, path, flags & libc::O_DIRECTORY != 0);
-    }
-    fd
+    ok_or_errno(ax_posix_api::sys_open(path, flags, mode))
 }
 
 /// # Safety
@@ -959,7 +973,7 @@ pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mut args: ...
     } else {
         0
     };
-    open_with_mode(path, flags, mode)
+    ok_or_errno(ax_posix_api::sys_open(path, flags, mode))
 }
 
 /// # Safety
@@ -1045,6 +1059,36 @@ pub unsafe extern "C" fn lstat64(path: *const c_char, buf: *mut libc::stat64) ->
 /// Callers must uphold the Linux/musl ABI contract for this libc symbol.
 #[cfg(feature = "fs")]
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn fstatat(
+    dirfd: c_int,
+    path: *const c_char,
+    buf: *mut libc::stat,
+    flags: c_int,
+) -> c_int {
+    let mut ax_stat = AxStat::default();
+    let ret = unsafe { ax_posix_api::sys_fstatat(dirfd, path, &mut ax_stat, flags) };
+    stat_ret_to_libc(ret, ax_stat, buf)
+}
+
+/// # Safety
+///
+/// Callers must uphold the Linux/musl ABI contract for this libc symbol.
+#[cfg(feature = "fs")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fstatat64(
+    dirfd: c_int,
+    path: *const c_char,
+    buf: *mut libc::stat64,
+    flags: c_int,
+) -> c_int {
+    unsafe { fstatat(dirfd, path, buf.cast(), flags) }
+}
+
+/// # Safety
+///
+/// Callers must uphold the Linux/musl ABI contract for this libc symbol.
+#[cfg(feature = "fs")]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: SizeT) -> *mut c_char {
     ax_posix_api::sys_getcwd(buf, size)
 }
@@ -1058,50 +1102,27 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
     ok_or_errno(ax_posix_api::sys_rename(old, new))
 }
 
+/// # Safety
+///
+/// Callers must uphold the Linux/musl ABI contract for this libc symbol.
+#[cfg(feature = "fs")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renameat(
+    olddirfd: c_int,
+    oldpath: *const c_char,
+    newdirfd: c_int,
+    newpath: *const c_char,
+) -> c_int {
+    ok_or_errno(ax_posix_api::sys_renameat(
+        olddirfd, oldpath, newdirfd, newpath,
+    ))
+}
+
 #[cfg(feature = "fs")]
 fn path_from_c(path: *const c_char) -> Result<String, Errno> {
     Ok(ax_posix_api::utils::char_ptr_to_str(path)
         .map_err(ax_posix_api::PosixError::errno)?
         .to_string())
-}
-
-#[cfg(feature = "fs")]
-fn resolve_at_path(dirfd: c_int, path: *const c_char) -> Result<String, Errno> {
-    let path = path_from_c(path)?;
-    if path.starts_with('/') || dirfd == libc::AT_FDCWD {
-        return Ok(path);
-    }
-    let paths = FD_PATHS.lock();
-    let Some(parent) = paths.get(&dirfd) else {
-        return Err(Errno::EBADF);
-    };
-    if !parent.is_dir {
-        return Err(Errno::ENOTDIR);
-    }
-    Ok(join_paths(&parent.path, &path))
-}
-
-#[cfg(feature = "fs")]
-fn join_paths(base: &str, child: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.is_empty() {
-        alloc::format!("/{child}")
-    } else {
-        alloc::format!("{base}/{child}")
-    }
-}
-
-#[cfg(feature = "fs")]
-fn track_fd_path(fd: c_int, path: String, is_dir: bool) {
-    FD_PATHS.lock().insert(fd, FdPath { path, is_dir });
-}
-
-#[cfg(feature = "fs")]
-fn c_string_from_string(mut value: String) -> Vec<c_char> {
-    value.retain(|ch| ch != '\0');
-    let mut bytes = value.into_bytes();
-    bytes.push(0);
-    bytes.into_iter().map(|byte| byte as c_char).collect()
 }
 
 /// # Safety
@@ -1130,21 +1151,7 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
 #[cfg(feature = "fs")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
-    let path = match resolve_at_path(dirfd, path) {
-        Ok(path) => path,
-        Err(err) => return fail(err),
-    };
-    if flags & libc::AT_REMOVEDIR != 0 {
-        match ax_api::fs::ax_remove_dir(&path) {
-            Ok(()) => 0,
-            Err(err) => fail(api_error_to_errno(err)),
-        }
-    } else {
-        match ax_api::fs::ax_remove_file(&path) {
-            Ok(()) => 0,
-            Err(err) => fail(api_error_to_errno(err)),
-        }
-    }
+    ok_or_errno(ax_posix_api::sys_unlinkat(dirfd, path, flags))
 }
 
 /// # Safety
@@ -1163,12 +1170,7 @@ pub unsafe extern "C" fn openat(
     } else {
         0
     };
-    let path = match resolve_at_path(dirfd, path) {
-        Ok(path) => path,
-        Err(err) => return fail(err),
-    };
-    let path = c_string_from_string(path);
-    open_with_mode(path.as_ptr(), flags, mode)
+    ok_or_errno(ax_posix_api::sys_openat(dirfd, path, flags, mode))
 }
 
 /// # Safety
@@ -1187,12 +1189,7 @@ pub unsafe extern "C" fn openat64(
     } else {
         0
     };
-    let path = match resolve_at_path(dirfd, path) {
-        Ok(path) => path,
-        Err(err) => return fail(err),
-    };
-    let path = c_string_from_string(path);
-    open_with_mode(path.as_ptr(), flags, mode)
+    ok_or_errno(ax_posix_api::sys_openat(dirfd, path, flags, mode))
 }
 
 /// # Safety
@@ -1217,12 +1214,7 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, _mode: ModeT) -> c_int {
 #[cfg(feature = "fs")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: ModeT) -> c_int {
-    let path = match resolve_at_path(dirfd, path) {
-        Ok(path) => path,
-        Err(err) => return fail(err),
-    };
-    let path = c_string_from_string(path);
-    unsafe { mkdir(path.as_ptr(), mode) }
+    ok_or_errno(ax_posix_api::sys_mkdirat(dirfd, path, mode))
 }
 
 /// # Safety
@@ -1296,7 +1288,6 @@ pub unsafe extern "C" fn fdopendir(fd: c_int) -> *mut libc::DIR {
         Ok(entries) => entries,
         Err(err) => {
             set_errno(err.into_raw());
-            FD_PATHS.lock().remove(&fd);
             return ptr::null_mut();
         }
     };
@@ -1360,7 +1351,6 @@ pub unsafe extern "C" fn closedir(dirp: *mut libc::DIR) -> c_int {
         return fail(Errno::EINVAL);
     }
     let stream = unsafe { alloc::boxed::Box::from_raw(dirp.cast::<DirStream>()) };
-    FD_PATHS.lock().remove(&stream.fd);
     unsafe { close(stream.fd) }
 }
 
@@ -1603,7 +1593,10 @@ mod fs_stubs {
         fn fstat64(fd: c_int, buf: *mut libc::stat64) -> c_int => { fail(Errno::ENOSYS) }
         fn lstat(path: *const c_char, buf: *mut libc::stat) -> c_int => { fail(Errno::ENOSYS) }
         fn lstat64(path: *const c_char, buf: *mut libc::stat64) -> c_int => { fail(Errno::ENOSYS) }
+        fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut libc::stat, flags: c_int) -> c_int => { fail(Errno::ENOSYS) }
+        fn fstatat64(dirfd: c_int, path: *const c_char, buf: *mut libc::stat64, flags: c_int) -> c_int => { fail(Errno::ENOSYS) }
         fn rename(old: *const c_char, new: *const c_char) -> c_int => { fail(Errno::ENOSYS) }
+        fn renameat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char) -> c_int => { fail(Errno::ENOSYS) }
         fn unlink(path: *const c_char) -> c_int => { fail(Errno::ENOSYS) }
         fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int => { fail(Errno::ENOSYS) }
         fn mkdir(path: *const c_char, mode: ModeT) -> c_int => { fail(Errno::ENOSYS) }
@@ -2002,13 +1995,9 @@ unsafe fn futex_timeout(
     super::futex::timeout_from_timespec(ts, mode, clocks).map(Some)
 }
 
-static FUTEX_QUEUES: LazyLock<Mutex<BTreeMap<usize, Arc<ax_api::task::AxWaitQueueHandle>>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
-static MMAP_ALLOCS: LazyLock<Mutex<BTreeMap<usize, SizeT>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
-#[cfg(feature = "fs")]
-static FD_PATHS: LazyLock<Mutex<BTreeMap<c_int, FdPath>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static FUTEX_QUEUES: RawSpinLock<BTreeMap<usize, Arc<ax_api::task::AxWaitQueueHandle>>> =
+    RawSpinLock::new(BTreeMap::new());
+static MMAP_ALLOCS: RawSpinLock<BTreeMap<usize, SizeT>> = RawSpinLock::new(BTreeMap::new());
 
 mod pthread {
     use super::*;
@@ -2021,15 +2010,12 @@ mod pthread {
     type PthreadTlsMap = BTreeMap<u64, ForceSendSync<PthreadTlsValues>>;
     type CxaThreadDtorMap = BTreeMap<u64, Vec<CxaThreadDtor>>;
 
-    static KEY_SLOTS: LazyLock<Mutex<Vec<Option<TlsKey>>>> =
-        LazyLock::new(|| Mutex::new(Vec::new()));
-    static TLS_VALUES: LazyLock<Mutex<PthreadTlsMap>> =
-        LazyLock::new(|| Mutex::new(BTreeMap::new()));
-    static CXA_THREAD_DTORS: LazyLock<Mutex<CxaThreadDtorMap>> =
-        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    static KEY_SLOTS: RawSpinLock<Vec<Option<TlsKey>>> = RawSpinLock::new(Vec::new());
+    static TLS_VALUES: RawSpinLock<PthreadTlsMap> = RawSpinLock::new(BTreeMap::new());
+    static CXA_THREAD_DTORS: RawSpinLock<CxaThreadDtorMap> = RawSpinLock::new(BTreeMap::new());
     static NEXT_COND_ID: AtomicUsize = AtomicUsize::new(1);
-    static CONDVARS: LazyLock<Mutex<BTreeMap<usize, Arc<ax_api::task::AxWaitQueueHandle>>>> =
-        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    static CONDVARS: RawSpinLock<BTreeMap<usize, Arc<ax_api::task::AxWaitQueueHandle>>> =
+        RawSpinLock::new(BTreeMap::new());
 
     struct TlsKey {
         destructor: Option<unsafe extern "C" fn(*mut c_void)>,

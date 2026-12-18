@@ -24,7 +24,7 @@ use crate::{
         APIC_LVT_DS, APIC_LVT_M, APIC_LVT_VECTOR, ApicRegOffset, LAPIC_TRIG_EDGE,
         RESET_SPURIOUS_INTERRUPT_VECTOR, xapic::DEFAULT_APIC_BASE,
     },
-    host::{self, PhysFrame, X86VlapicHostOps},
+    host::{PhysFrame, X86VlapicHostOps, X86VlapicRuntimeOps},
     regs::{
         APIC_BASE, ApicBaseRegisterMsr,
         DESTINATION_FORMAT::{self, Model::Value as APICDestinationFormat},
@@ -64,6 +64,7 @@ pub struct VirtualApicRegs<H: X86VlapicHostOps> {
     esr_firing: i32,
 
     virtual_timer: ApicTimer<H>,
+    runtime: H::Runtime,
 
     /// Vector number for the highest priority bit that is set in the ISR
     isrv: u32,
@@ -81,7 +82,7 @@ pub struct VirtualApicRegs<H: X86VlapicHostOps> {
 
 impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
     /// Create new virtual-APIC registers by allocating a 4-KByte page for the virtual-APIC page.
-    pub fn new(vm_id: X86VmId, vcpu_id: X86VcpuId) -> Self {
+    pub fn new(runtime: H::Runtime, vm_id: X86VmId, vcpu_id: X86VcpuId) -> Self {
         let apic_frame = PhysFrame::<H>::alloc_zero().expect("allocate virtual-APIC page failed");
         let regs = Self {
             // virtual-APIC ID is the same as the VCPU ID.
@@ -98,7 +99,8 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
                     | APIC_BASE_ENABLE
                     | if vcpu_id == 0 { APIC_BASE_BSP } else { 0 },
             ),
-            virtual_timer: ApicTimer::<H>::new(vm_id, vcpu_id),
+            virtual_timer: ApicTimer::<H>::new(runtime.clone(), vm_id, vcpu_id),
+            runtime,
         };
         regs.regs().ID.set((vcpu_id as u32) << 24);
         regs.regs()
@@ -163,8 +165,9 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
     /// FI;
     fn find_isrv(&self) -> u32 {
         let mut isrv = 0;
-        // i ranges effectively from 7 to 1
-        for i in (1..8).rev() {
+        // i ranges effectively from 7 to 0; ISR[0] must be covered because
+        // vectors 16-31 (e.g. legacy PIC lines) can be accepted into service.
+        for i in (0..8).rev() {
             let val = self.regs().ISR[i].get() as u32;
             if val != 0 {
                 isrv = ((i as u32) << 5) | fls32(val) as u32;
@@ -221,7 +224,7 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
         // Upon acceptance of an interrupt into the IRR, the corresponding TMR bit is cleared for edge-triggered interrupts and set for leveltriggered interrupts.
         // If a TMR bit is set when an EOI cycle for its corresponding interrupt vector is generated, an EOI message is sent to all I/O APICs.
         // (see 11.8.4 Interrupt Acceptance for Fixed Interrupts)
-        let broadcast_eoi = (self.regs().TMR[idx].get() as u32).bit(bitpos)
+        let broadcast_eoi = BitIndex::bit(&(self.regs().TMR[idx].get() as u32), bitpos)
             && !self
                 .regs()
                 .SVR
@@ -231,25 +234,26 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
         broadcast_eoi.then_some(vector as u8)
     }
 
-    /// Post an interrupt to the vcpu running on 'hostcpu'.
-    /// This will use a hardware assist if available (e.g. Posted Interrupt)
-    /// or fall back to sending an 'ipinum' to interrupt the 'hostcpu'.
+    /// 11.5.3 Error Handling: latch `mask` into the pending ESR bits and
+    /// deliver the interrupt programmed in LVT_ERROR. `esr_firing` guards
+    /// against reentry while the error vector itself is being sent.
     fn set_err(&mut self, mask: ErrorStatusRegisterValue) {
         self.esr_pending.modify(mask);
 
-        self.esr_firing = 1;
-        if self.esr_firing == 0 {
-            self.esr_firing = 1;
-            let _lvt = self.regs().LVT_ERROR.get();
-            //  if ((lvt & APIC_LVT_M) == 0U) {
-            //     vec = lvt & APIC_LVT_VECTOR;
-            //     if (vec >= 16U) {
-            //         vlapic_accept_intr(vlapic, vec, LAPIC_TRIG_EDGE);
-            //     }
-            // }
-            unimplemented!("vlapic_accept_intr(vlapic, vec, LAPIC_TRIG_EDGE)");
-            // self.esr_firing = 0;
+        if self.esr_firing != 0 {
+            return;
         }
+        self.esr_firing = 1;
+
+        let lvt = self.regs().LVT_ERROR.get();
+        if (lvt & APIC_LVT_M) == 0 {
+            let vec = lvt & APIC_LVT_VECTOR;
+            if vec >= 16 {
+                self.set_intr(self.vapic_id, vec, LAPIC_TRIG_EDGE);
+            }
+        }
+
+        self.esr_firing = 0;
     }
 
     fn is_dest_field_matched(&self, dest: u32) -> X86VlapicResult<bool> {
@@ -304,11 +308,13 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
 
         if is_broadcast {
             // Broadcast in both logical and physical modes.
-            dmask = host::current_vm_active_vcpus::<H>() as u64;
+            dmask = self.runtime.active_vcpu_mask() as u64;
         } else if is_phys {
             // Physical mode: "dest" is local APIC ID.
             // Todo: distinguish between APIC ID and vCPU ID.
-            dmask = 1 << dest;
+            // x2APIC destinations are full 32-bit ICR_HI values; an ID outside
+            // the dmask width matches no vCPU instead of shifting out of bounds.
+            dmask = if dest < u64::BITS { 1u64 << dest } else { 0 };
         } else if lowprio {
             // lowprio is not supported.
             // Refer to 11.6.2.4 Lowest Priority Delivery Mode.
@@ -317,8 +323,8 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
             // Logical mode: "dest" is message destination addr
             // to be compared with the logical APIC ID in LDR.
 
-            let vcpu_mask = host::active_vcpus::<H>(H::current_vm_id()).unwrap();
-            for i in 0..host::current_vm_vcpu_num::<H>() {
+            let vcpu_mask = self.runtime.active_vcpu_mask();
+            for i in 0..self.runtime.vcpu_count() {
                 if vcpu_mask & (1 << i) != 0 {
                     if !self.is_dest_field_matched(dest)? {
                         continue;
@@ -345,13 +351,13 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
                 dmask = self.calculate_dest_no_shorthand(is_broadcast, dest, is_phys, lowprio)?;
             }
             APICDestination::SELF => {
-                dmask.set_bit(self.vapic_id as usize, true);
+                BitIndex::set_bit(&mut dmask, self.vapic_id as usize, true);
             }
             APICDestination::AllIncludingSelf => {
-                dmask = host::current_vm_active_vcpus::<H>() as u64;
+                dmask = self.runtime.active_vcpu_mask() as u64;
             }
             APICDestination::AllExcludingSelf => {
-                dmask = host::current_vm_active_vcpus::<H>() as u64;
+                dmask = self.runtime.active_vcpu_mask() as u64;
                 dmask &= !(1 << self.vapic_id);
             }
         }
@@ -376,7 +382,14 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
         }
 
         debug!("[VLAPIC] injecting vector {vector:#x} to vcpu {vcpu_id}");
-        let _ = host::inject_interrupt::<H>(H::current_vm_id(), vcpu_id as usize, vector as u8);
+        let _ = self
+            .runtime
+            .inject_interrupt(vcpu_id as usize, vector as u8);
+    }
+
+    /// Returns whether the local APIC priority permits accepting `vector`.
+    pub fn can_accept_interrupt(&self, vector: u8) -> bool {
+        interrupt_priority_above_ppr(vector, self.regs().PPR.get() as u8)
     }
 
     /// Record interrupt acceptance in the virtual APIC page.
@@ -401,6 +414,22 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
 
     pub fn take_pending_timer_interrupt(&self) -> Option<u8> {
         self.virtual_timer.take_pending_interrupt()
+    }
+
+    /// Quiesces the local-APIC timer for a task-side VM suspend while keeping
+    /// the guest registers, canonical deadline and pending edge intact.
+    pub fn suspend_timer(&mut self) -> X86VlapicResult {
+        self.virtual_timer.suspend_timer()
+    }
+
+    /// Reinstalls the local-APIC timer quiesced by [`Self::suspend_timer`].
+    pub fn resume_timer(&mut self) -> X86VlapicResult {
+        self.virtual_timer.resume_timer()
+    }
+
+    /// Cancels the local-APIC timer and retires its guest-visible state.
+    pub fn stop_timer(&mut self) -> X86VlapicResult {
+        self.virtual_timer.stop_timer()
     }
 
     fn inject_nmi(&mut self, vcpu_id: u32) {
@@ -546,7 +575,7 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
             let dmask = self.calculate_dest(shorthand, is_broadcast, dest, is_phys, false)?;
 
             // TODO: we need to get the specific vcpu number somehow.
-            for i in 0..host::current_vm_vcpu_num::<H>() as u32 {
+            for i in 0..self.runtime.vcpu_count() as u32 {
                 if dmask & (1 << i) != 0 {
                     match mode {
                         APICDeliveryMode::Fixed => {
@@ -711,6 +740,10 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
         self.virtual_timer.write_dcr(self.regs().DCR_TIMER.get());
         Ok(())
     }
+}
+
+fn interrupt_priority_above_ppr(vector: u8, ppr: u8) -> bool {
+    vector & 0xf0 > ppr & 0xf0
 }
 
 fn extract_index_u32(vector: u32) -> usize {
@@ -981,5 +1014,245 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
     /// Process a guest EOI and return the vector that needs an IO APIC EOI broadcast.
     pub fn handle_eoi(&mut self) -> Option<u8> {
         self.process_eoi()
+    }
+}
+
+#[cfg(test)]
+mod interrupt_priority_tests {
+    use super::interrupt_priority_above_ppr;
+
+    #[test]
+    fn fixed_interrupt_must_have_a_higher_priority_class_than_ppr() {
+        assert!(!interrupt_priority_above_ppr(0x5f, 0x50));
+        assert!(!interrupt_priority_above_ppr(0x50, 0x5f));
+        assert!(!interrupt_priority_above_ppr(0x4f, 0x50));
+        assert!(interrupt_priority_above_ppr(0x6f, 0x5f));
+        assert!(interrupt_priority_above_ppr(0x50, 0x4f));
+    }
+}
+
+#[cfg(test)]
+mod vlapic_tests {
+    extern crate std;
+
+    use self::std::{
+        alloc::{Layout, alloc_zeroed, dealloc},
+        sync::Mutex,
+        vec::Vec,
+    };
+    use super::*;
+    use crate::{
+        X86HostVirtAddr, X86InterruptVector, X86TimerCallback, X86VlapicHostOps,
+        X86VlapicRuntimeOps, host::X86_PAGE_SIZE_4K,
+    };
+
+    static INJECTED_INTERRUPTS: Mutex<Vec<(X86VcpuId, X86InterruptVector)>> =
+        Mutex::new(Vec::new());
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    struct TestHost;
+
+    #[derive(Clone)]
+    struct TestRuntime {
+        vm_id: X86VmId,
+        vcpu_id: X86VcpuId,
+    }
+
+    impl TestHost {
+        fn reset_injections() {
+            INJECTED_INTERRUPTS.lock().unwrap().clear();
+        }
+
+        fn injected() -> Vec<(X86VcpuId, X86InterruptVector)> {
+            INJECTED_INTERRUPTS.lock().unwrap().clone()
+        }
+    }
+
+    impl X86VlapicHostOps for TestHost {
+        type TimerHandle = usize;
+        type Runtime = TestRuntime;
+
+        fn alloc_frame() -> Option<X86HostPhysAddr> {
+            let layout = Layout::from_size_align(X86_PAGE_SIZE_4K, X86_PAGE_SIZE_4K).unwrap();
+            // SAFETY: one 4-KiB frame; `dealloc_frame` returns it with the
+            // same layout.
+            let ptr = unsafe { alloc_zeroed(layout) };
+            (!ptr.is_null()).then(|| X86HostPhysAddr::from_usize(ptr as usize))
+        }
+
+        fn dealloc_frame(paddr: X86HostPhysAddr) {
+            let layout = Layout::from_size_align(X86_PAGE_SIZE_4K, X86_PAGE_SIZE_4K).unwrap();
+            // SAFETY: the frame came from `alloc_frame` with this layout.
+            unsafe { dealloc(paddr.as_usize() as *mut u8, layout) };
+        }
+
+        fn phys_to_virt(paddr: X86HostPhysAddr) -> X86HostVirtAddr {
+            X86HostVirtAddr::from_usize(paddr.as_usize())
+        }
+
+        fn virt_to_phys(vaddr: X86HostVirtAddr) -> X86HostPhysAddr {
+            X86HostPhysAddr::from_usize(vaddr.as_usize())
+        }
+
+        fn current_time_nanos() -> u64 {
+            0
+        }
+
+        fn unbound_runtime(vm_id: X86VmId, vcpu_id: X86VcpuId) -> Self::Runtime {
+            Self::Runtime { vm_id, vcpu_id }
+        }
+    }
+
+    impl X86VlapicRuntimeOps for TestRuntime {
+        type TimerHandle = usize;
+
+        fn vm_id(&self) -> X86VmId {
+            self.vm_id
+        }
+
+        fn vcpu_id(&self) -> X86VcpuId {
+            self.vcpu_id
+        }
+
+        fn vcpu_count(&self) -> usize {
+            2
+        }
+
+        fn active_vcpu_mask(&self) -> usize {
+            0b11
+        }
+
+        fn inject_interrupt(
+            &self,
+            target_vcpu_id: X86VcpuId,
+            vector: X86InterruptVector,
+        ) -> X86VlapicResult {
+            INJECTED_INTERRUPTS
+                .lock()
+                .unwrap()
+                .push((target_vcpu_id, vector));
+            Ok(())
+        }
+
+        fn inject_pit_irq(&self) -> X86VlapicResult {
+            Ok(())
+        }
+
+        fn register_timer(
+            &self,
+            _deadline_nanos: u64,
+            _callback: X86TimerCallback,
+        ) -> X86VlapicResult<Self::TimerHandle> {
+            Err(crate::X86VlapicError::TimerUnavailable)
+        }
+
+        unsafe fn register_hard_timer(
+            &self,
+            deadline_nanos: u64,
+            callback: X86TimerCallback,
+        ) -> X86VlapicResult<Self::TimerHandle> {
+            self.register_timer(deadline_nanos, callback)
+        }
+
+        fn wait_timer_progress(&self) {}
+
+        fn cancel_timer(&self, _handle: Self::TimerHandle) -> X86VlapicResult {
+            Ok(())
+        }
+
+        fn cancel_timer_nowait(&self, handle: Self::TimerHandle) -> X86VlapicResult {
+            self.cancel_timer(handle)
+        }
+    }
+
+    fn new_vlapic(vcpu_id: X86VcpuId) -> VirtualApicRegs<TestHost> {
+        let runtime = <TestHost as X86VlapicHostOps>::unbound_runtime(0, vcpu_id);
+        VirtualApicRegs::new(runtime, 0, vcpu_id)
+    }
+
+    /// Vectors below 32 live in ISR[0]; accepting one must become the
+    /// in-service vector, and its EOI must report the vector (level
+    /// triggered, EOI broadcast not suppressed) and clear the ISR bit.
+    #[test]
+    fn accepted_low_vector_updates_isrv_and_completes_eoi() {
+        let mut vlapic = new_vlapic(0);
+
+        vlapic.accept_interrupt(0x1f, true);
+
+        assert_eq!(vlapic.isrv, 0x1f);
+        assert_eq!(vlapic.regs().ISR[0].get(), 1 << 31);
+        assert_eq!(vlapic.process_eoi(), Some(0x1f));
+        assert_eq!(vlapic.regs().ISR[0].get(), 0);
+        assert_eq!(vlapic.isrv, 0);
+    }
+
+    /// An unmasked LVT_ERROR vector must be delivered as an edge interrupt,
+    /// with the ESR bits latched for the next ESR read and the reentrancy
+    /// guard released afterwards.
+    #[test]
+    fn set_err_delivers_unmasked_error_vector_and_latches_esr() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        TestHost::reset_injections();
+        let mut vlapic = new_vlapic(0);
+        vlapic.regs().LVT_ERROR.set(0x32);
+
+        vlapic.set_err(ERROR_STATUS::SendIllegalVector::SET);
+
+        let injected = TestHost::injected();
+        assert_eq!(injected.as_slice(), &[(0, 0x32)]);
+        assert_eq!(vlapic.esr_firing, 0);
+        vlapic.write_esr();
+        assert_ne!(vlapic.regs().ESR.get(), 0);
+    }
+
+    /// A masked LVT_ERROR entry records the pending ESR bits without
+    /// injecting the error vector, and still leaves the guard released.
+    #[test]
+    fn set_err_with_masked_lvt_records_pending_without_injecting() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        TestHost::reset_injections();
+        let mut vlapic = new_vlapic(0);
+        vlapic.regs().LVT_ERROR.set(APIC_LVT_M | 0x32);
+
+        vlapic.set_err(ERROR_STATUS::SendIllegalVector::SET);
+
+        assert!(TestHost::injected().is_empty());
+        assert_eq!(vlapic.esr_firing, 0);
+        vlapic.write_esr();
+        assert_ne!(vlapic.regs().ESR.get(), 0);
+    }
+
+    /// LVT_ERROR vectors 16..=31 are deliverable fixed vectors on the local
+    /// APIC; the vLAPIC must send them so the injection queue contract
+    /// (vectors 16..=255) is exercised below vector 32 as well.
+    #[test]
+    fn set_err_delivers_error_vector_below_32() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        TestHost::reset_injections();
+        let mut vlapic = new_vlapic(0);
+        vlapic.regs().LVT_ERROR.set(0x1f);
+
+        vlapic.set_err(ERROR_STATUS::SendIllegalVector::SET);
+
+        let injected = TestHost::injected();
+        assert_eq!(injected.as_slice(), &[(0, 0x1f)]);
+        assert_eq!(vlapic.esr_firing, 0);
+    }
+
+    /// x2APIC carries a full 32-bit physical destination; an ID outside the
+    /// dmask width must match no vCPU instead of shifting out of bounds.
+    #[test]
+    fn physical_destination_beyond_dmask_width_matches_no_vcpu() {
+        let vlapic = new_vlapic(0);
+
+        let in_range = vlapic
+            .calculate_dest_no_shorthand(false, 0, true, false)
+            .unwrap();
+        let out_of_range = vlapic
+            .calculate_dest_no_shorthand(false, u64::BITS, true, false)
+            .unwrap();
+
+        assert_eq!(in_range, 1);
+        assert_eq!(out_of_range, 0);
     }
 }

@@ -1,5 +1,7 @@
 #[cfg(feature = "task-affinity")]
 pub mod affinity;
+#[cfg(feature = "task-cpu-lifecycle")]
+pub mod cpu_lifecycle;
 #[cfg(feature = "task-fair-idle-pull")]
 pub mod fair_idle_pull;
 #[cfg(feature = "task-fair-wake-idle-sibling")]
@@ -12,22 +14,22 @@ pub mod irq;
 pub mod kernel_timer;
 #[cfg(feature = "task-mutex")]
 pub mod mutex;
-#[cfg(feature = "task-parallel")]
-pub mod parallel;
+#[cfg(feature = "task-nohz-full")]
+pub mod nohz_full;
 #[cfg(feature = "task-pi-mutex")]
 pub mod pi_mutex;
 #[cfg(feature = "task-preempt-guard")]
 pub mod preempt_guard;
-#[cfg(any(feature = "task-priority", feature = "sched-cfs", feature = "sched-rr"))]
+#[cfg(feature = "task-priority")]
 pub mod priority;
 #[cfg(feature = "task-rt-policy")]
 pub mod rt_policy;
 #[cfg(feature = "task-scheduler-irq-window")]
 pub mod scheduler_irq_window;
+#[cfg(feature = "task-scheduler-tick-pause")]
+pub mod scheduler_tick_pause;
 #[cfg(feature = "task-sleep")]
 pub mod sleep;
-#[cfg(feature = "task-smp-online")]
-pub mod smp_online;
 #[cfg(feature = "task-stack-guard-page")]
 pub mod stack_guard_page;
 #[cfg(feature = "task-tls")]
@@ -37,7 +39,6 @@ pub mod wait_queue;
 #[cfg(feature = "task-wait-queue-remote-wake")]
 pub mod wait_queue_remote_wake;
 #[cfg(feature = "task-yield")]
-#[path = "yield.rs"]
 pub mod yield_now;
 
 #[cfg(feature = "task-executor")]

@@ -28,9 +28,27 @@ impl ThreadCore {
         }
     }
 
+    pub(crate) const fn requires_periodic_scheduler_tick(&self) -> bool {
+        // A registered work gate can be enabled without a runqueue update.
+        // Retain the tick even while that gate is temporarily disabled.
+        self.scheduler_tick_cpu_time.is_some() || self.scheduler_tick_work.is_some()
+    }
+
     pub(crate) fn sample_scheduler_tick_cpu_time(&self, mode: SchedulerTickMode, tick_ns: u64) {
         if let Some(accounting) = &self.scheduler_tick_cpu_time {
             accounting.sample(mode, tick_ns);
+        }
+    }
+
+    pub(crate) fn sample_realtime_tick(&self, wall_ns: u64, tick_ns: u64) {
+        if let Some(accounting) = &self.scheduler_tick_cpu_time {
+            accounting.sample_realtime(wall_ns, tick_ns);
+        }
+    }
+
+    pub(crate) fn reset_realtime_ticks(&self) {
+        if let Some(accounting) = &self.scheduler_tick_cpu_time {
+            accounting.reset_realtime();
         }
     }
 

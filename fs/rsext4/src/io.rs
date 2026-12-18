@@ -10,22 +10,31 @@ use crate::error::{Ext4Error, Ext4Result};
 pub struct SectorId(u64);
 
 impl SectorId {
+    /// Creates a sector identifier from its raw logical-sector number.
     pub const fn new(raw: u64) -> Self {
         Self(raw)
     }
 
+    /// Returns the raw logical-sector number.
     pub const fn raw(self) -> u64 {
         self.0
     }
 
+    /// Converts this sector number to the host `usize` width.
+    ///
+    /// Returns an overflow error when the value cannot be represented.
     pub fn as_usize(self) -> Ext4Result<usize> {
         usize::try_from(self.0).map_err(|_| Ext4Error::overflow())
     }
 
+    /// Converts this sector number to a 32-bit sector count or index.
+    ///
+    /// Returns an overflow error when the value cannot be represented.
     pub fn to_u32(self) -> Ext4Result<u32> {
         u32::try_from(self.0).map_err(|_| Ext4Error::overflow())
     }
 
+    /// Adds `count` logical sectors, returning an overflow error on wrap.
     pub fn checked_add(self, count: u32) -> Ext4Result<Self> {
         self.0
             .checked_add(u64::from(count))
@@ -37,12 +46,26 @@ impl SectorId {
 /// Immutable geometry of the injected block device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceGeometry {
+    /// Size of one addressable logical sector in bytes.
     pub logical_block_size: u32,
+    /// Preferred physical block size reported to callers, in bytes.
     pub physical_block_size: u32,
+    /// Total device capacity in logical sectors.
     pub block_count: u64,
 }
 
+/// One zero-filled extent in the device's logical-sector units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectorRange {
+    /// First logical sector; no partition-relative translation is implicit.
+    pub start: SectorId,
+    /// Number of sectors; zero denotes an empty extent.
+    pub count: u32,
+}
+
 impl DeviceGeometry {
+    /// Creates geometry with the physical block size initially equal to
+    /// `logical_block_size`.
     pub const fn new(logical_block_size: u32, block_count: u64) -> Self {
         Self {
             logical_block_size,
@@ -65,10 +88,15 @@ impl DeviceGeometry {
 /// filesystem-block adapter may then emulate FUA with an advertised `flush`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeviceCapabilities {
+    /// Whether the device rejects all write operations.
     pub read_only: bool,
+    /// Whether [`BlockIo::flush`] durably commits prior writes.
     pub flush: bool,
+    /// Whether [`BlockIo::barrier`] enforces write ordering.
     pub barrier: bool,
+    /// Whether [`BlockIo::write_with_flags`] honors [`WriteFlags::FUA`].
     pub fua: bool,
+    /// Whether [`BlockIo::discard`] can release device sectors.
     pub discard: bool,
 }
 
@@ -76,7 +104,9 @@ bitflags! {
     /// Durability requirements attached to one block write.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct WriteFlags: u8 {
+        /// Force the write and prior writes to stable storage before completion.
         const FUA = 1 << 0;
+        /// Marks the write as filesystem metadata rather than user payload.
         const METADATA = 1 << 1;
     }
 }
@@ -93,6 +123,59 @@ pub trait BlockIo {
 
     /// Reads exactly `count * geometry().logical_block_size` bytes.
     fn read(&mut self, buffer: &mut [u8], sector: SectorId, count: u32) -> Ext4Result<()>;
+
+    /// Writes zeros to every extent, preserving gaps and validating all bounds
+    /// before the first write. Success means all I/O has completed, not that it
+    /// is durable: callers still own flush/commit ordering. Errors may leave a
+    /// partially zeroed medium, but no writes may remain in flight on return.
+    /// The default uses bounded ordinary writes; optimized backends may batch
+    /// ranges or use a guaranteed-zero operation, never discard alone.
+    fn write_zeroes(&mut self, ranges: &[SectorRange]) -> Ext4Result<()> {
+        let geometry = self.geometry();
+        let block_size = geometry.logical_block_size as usize;
+        if block_size == 0 {
+            return Err(Ext4Error::invalid_input());
+        }
+        for range in ranges {
+            if range
+                .start
+                .raw()
+                .checked_add(u64::from(range.count))
+                .is_none_or(|end| end > geometry.block_count)
+            {
+                return Err(Ext4Error::invalid_input());
+            }
+        }
+        let maximum = ranges.iter().map(|range| range.count).max().unwrap_or(0);
+        if maximum == 0 {
+            return Ok(());
+        }
+        if self.capabilities().read_only {
+            return Err(Ext4Error::read_only());
+        }
+        let buffered = (2 * 1024 * 1024 / block_size).max(1).min(maximum as usize);
+        let bytes = buffered
+            .checked_mul(block_size)
+            .ok_or_else(Ext4Error::overflow)?;
+        let mut zeroes = alloc::vec::Vec::new();
+        zeroes
+            .try_reserve_exact(bytes)
+            .map_err(|_| Ext4Error::no_memory())?;
+        zeroes.resize(bytes, 0);
+        for range in ranges {
+            let mut offset = 0;
+            while offset < range.count {
+                let count = (range.count - offset).min(buffered as u32);
+                self.write(
+                    &zeroes[..count as usize * block_size],
+                    range.start.checked_add(offset)?,
+                    count,
+                )?;
+                offset += count;
+            }
+        }
+        Ok(())
+    }
 
     /// Writes with an explicit durability requirement.
     ///
@@ -170,6 +253,46 @@ mod tests {
 
         fn flush(&mut self) -> Ext4Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn zero_ranges_validate_before_writing_and_preserve_gaps() {
+        let mut io = MemoryIo {
+            data: alloc::vec![0xa5; 8 * 512],
+        };
+        let ranges = [
+            SectorRange {
+                start: SectorId::new(1),
+                count: 2,
+            },
+            SectorRange {
+                start: SectorId::new(6),
+                count: 2,
+            },
+        ];
+        assert!(
+            io.write_zeroes(&[
+                ranges[0],
+                SectorRange {
+                    start: SectorId::new(8),
+                    count: 1
+                }
+            ])
+            .is_err()
+        );
+        assert!(
+            io.data.iter().all(|&byte| byte == 0xa5),
+            "invalid suffix must not write its valid prefix"
+        );
+        io.write_zeroes(&ranges).unwrap();
+        for (block, bytes) in io.data.as_chunks::<512>().0.iter().enumerate() {
+            let expected = if (1..3).contains(&block) || block >= 6 {
+                0
+            } else {
+                0xa5
+            };
+            assert!(bytes.iter().all(|&byte| byte == expected));
         }
     }
 

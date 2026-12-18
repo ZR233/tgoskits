@@ -7,7 +7,6 @@ use crate::{
 static mut FW_ARG0: usize = 0;
 static mut FW_ARG1: usize = 0;
 static mut FW_ARG2: usize = 0;
-static mut FW_ARG3: usize = 0;
 
 const MAX_SECONDARY_BOOT_ARGS: usize = 256;
 const MAX_UBOOT_GO_ARGS: usize = 16;
@@ -47,13 +46,21 @@ pub(crate) fn set_secondary_boot_arg(hartid: usize, arg: usize) -> Result<(), Cp
     Err(CpuOnError::InvalidParameters)
 }
 
+/// Enters the primary kernel with the selected boot context.
+///
+/// # Safety
+/// The image and boot stack must remain allocated and mapped through takeover.
+/// A native EFI caller passes a slot containing its runtime context. Its EFI
+/// stack and identity mappings remain live until the context is consumed.
+/// Direct and inherited boot do not pass a runtime context.
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn kernel_entry(
     _efi_boot: usize,
     _cmdline: *const u8,
     _systemtable: *const c_void,
-) {
+    _runtime_context: usize,
+) -> ! {
     naked_asm!(
     // SETUP_DMWINS
 "
@@ -83,13 +90,20 @@ pub unsafe extern "C" fn kernel_entry(
 ",
 
 "
+	# UEFI PE loading already zeroed .bss, including the staged payload.
+	li.d		$t2, 1
+	bne		$a0, $t2, 1f
+	bne		$a1, $zero, 1f
+	beq		$a2, $zero, 1f
+	b		2f
+1:
 	la.pcrel	$t0, __bss_start		# clear .bss
 	la.pcrel	$t1, __bss_stop
-1:
+3:
 	bgeu		$t0, $t1, 2f
 	st.d		$zero, $t0, 0
 	addi.d		$t0, $t0, {LONGSIZE}
-	b		1b
+	b		3b
 2:
 ",
 
@@ -100,16 +114,25 @@ pub unsafe extern "C" fn kernel_entry(
 	st.d		$a1, $t0, 0
 	la.pcrel	$t0, {fw_arg2}
 	st.d		$a2, $t0, 0
-	la.pcrel	$t0, {fw_arg3}
-	st.d		$a3, $t0, 0
 ",
 
 "
         la.pcrel    $t0, __cpu0_stack_top
         addi.d      $sp, $t0, 0
 
+        # Enter native Runtime Services on an identity-mapped stack.
+        # The final paging entry installs the permanent direct-map stack.
+        li.d        $t0, 1
+        bne         $a0, $t0, 4f
+        bne         $a1, $zero, 4f
+        beq         $a2, $zero, 4f
+        beq         $a3, $zero, 4f
+        bstrpick.d  $sp, $sp, ({DMW_PABITS} - 1), 0
+    4:
+
         ibar        0
         dbar        0
+        move        $a0, $a3
         bl          {rust_main}
 ",
 
@@ -128,51 +151,52 @@ pub unsafe extern "C" fn kernel_entry(
         fw_arg0 = sym FW_ARG0,
         fw_arg1 = sym FW_ARG1,
         fw_arg2 = sym FW_ARG2,
-        fw_arg3 = sym FW_ARG3,
         rust_main = sym rust_main,
     )
 }
 
-fn rust_main() -> ! {
+extern "C" fn rust_main(runtime_context: usize) -> ! {
     // 执行重定位，将所有地址从物理地址转换为虚拟地址
     super::relocate();
     super::Arch::init_boot_tls();
     println!("LoongArch64 Rust kernel entry.");
 
-    if is_boot_from_uefi() {
-        efi_entry();
+    let info = primary_info();
+    let plan = if is_boot_from_uefi() {
+        if super::efi::inherited_handoff() {
+            // SAFETY: this boot CPU entered from the validated inherited trampoline.
+            unsafe { super::efi::prepare_inherited_primary(info) };
+            super::efi::restore_inherited_memory_map();
+            crate::entry::plan_from_inventory(crate::source::BootSource::Inherited, None)
+        } else {
+            // SAFETY: the native EFI trampoline retained the live runtime context.
+            unsafe { super::efi::finish_native(runtime_context) }
+        }
     } else {
         setup_non_efi_fdt();
-    }
-
-    let kernel_code_start_lma = to_phys(sym_running_addr!(_head));
-    println!("Kernel LMA: {:#x}", kernel_code_start_lma);
-    let kernel_code_end_lma = to_phys(sym_running_addr!(__kernel_code_end));
-
-    crate::entry::primary_init_early(PrimaryCpuInitInfo {
-        kernel_start: kernel_code_start_lma.into(),
-        kernel_end: kernel_code_end_lma.into(),
-        kernel_start_link: VM_LOAD_ADDRESS.into(),
-    });
+        crate::entry::prepare_primary(info, None);
+        crate::entry::direct_plan()
+    };
+    let memory = crate::entry::execute_primary(plan);
 
     super::trap::per_cpu_trap_init(true);
-    super::paging::relocate_kernel_to_vm_code()
+    super::paging::relocate_kernel_to_vm_code(memory)
 }
 
-fn efi_entry() {
-    unsafe {
-        crate::efi_stub::setup_service(FW_ARG2 as _);
-        println!("UEFI setup.");
+pub(super) fn primary_info() -> PrimaryCpuInitInfo {
+    PrimaryCpuInitInfo {
+        kernel_start: to_phys(sym_running_addr!(_head)).into(),
+        kernel_end: to_phys(sym_running_addr!(__kernel_code_end)).into(),
+        kernel_start_link: VM_LOAD_ADDRESS.into(),
     }
 }
 
 pub(crate) fn mmu_entry() -> ! {
-    println!("MMU ok...");
     crate::prime_entry()
 }
 
-fn is_boot_from_uefi() -> bool {
-    // The LoongArch EFI wrapper calls `kernel_entry(1, null, system_table)`.
+pub(super) fn is_boot_from_uefi() -> bool {
+    // The LoongArch EFI wrapper passes one, null, and the system table.
     // U-Boot `go` may also pass `a0 == 1` as argc, so require the EFI-only
     // null second argument before treating `a2` as an EFI system table.
     unsafe { FW_ARG0 == 1 && FW_ARG1 == 0 && FW_ARG2 != 0 }

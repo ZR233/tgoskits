@@ -31,20 +31,17 @@ use ax_std as _;
 
 mod banner;
 mod config;
-#[cfg(any(
-    feature = "test-console-atomic-output",
-    feature = "test-console-interleave"
-))]
-mod console_regression;
+#[cfg(feature = "web")]
+mod control;
 mod guest_console;
-#[cfg(any(feature = "browser-console", feature = "http-axum"))]
-mod http;
+mod guest_cpufreq;
+mod guest_images;
 mod manager;
-#[cfg(feature = "browser-console")]
-mod network_console;
-#[cfg(feature = "browser-console")]
-mod network_status;
+mod net_uplink;
 mod shell;
+mod startup;
+mod sync;
+mod vm_pool;
 
 /// Axvisor kernel entry point.
 ///
@@ -53,89 +50,79 @@ mod shell;
 /// 1. Configure the sole runtime host-console owner.
 /// 2. Print the startup banner through its output worker.
 /// 3. Check and enable hardware virtualization on every CPU.
-/// 4. Build the default guest VMs.
-/// 5. Spawn the management plane first — the configured HTTP and network
-///    console services so they are live before any guest boots — then the VM
-///    lifecycle waiter and the physical-console shell.
+/// 4. Index the builtin guest configs, select any requested guests from the
+///    host command line, and report the dynamic pool for on-demand starts.
+/// 5. Create and start the selected builtin guests, then expose management
+///    services and the physical-console shell for subsequent on-demand starts.
 ///
 fn main() {
-    // Test-only panic paths — gated behind dedicated features so they never
-    // activate in normal builds.  These are consumed by test-suit cases that
-    // verify the backtrace markers (or their absence) via QEMU regex matching.
-    #[cfg(feature = "test-backtrace-panic")]
-    panic!("axvisor backtrace smoke test: deliberate panic to verify backtrace output");
-    #[cfg(feature = "test-panic-no-backtrace")]
-    panic!("axvisor no-backtrace smoke test: panic without backtrace");
+    // The boot instant is recorded before anything else so the control plane's
+    // uptime counts from the kernel entry point rather than from the first
+    // request that happens to ask for it.
+    #[cfg(feature = "web")]
+    control::domain::host::mark_boot();
 
     guest_console::configure_host_console()
         .unwrap_or_else(|error| panic!("failed to configure host console: {error:#}"));
 
     guest_console::submit_host_bytes(banner::STARTUP);
 
+    axvisor::builtin::prepare_root()
+        .unwrap_or_else(|error| panic!("failed to prepare Axvisor boot resources: {error:#}"));
+
     info!("Starting virtualization...");
     let manager = manager::AxvmManager::new()
         .unwrap_or_else(|error| panic!("failed to initialize AxVM manager: {error:#}"));
 
-    manager.init_default_vms();
+    // Bridge guest virtio-net ports onto the selected host interface before any
+    // guest device is created, so the host DHCP/console stack keeps owning the
+    // wire and guest MACs are validated against the reserved host MACs.
+    net_uplink::start();
+    manager
+        .init_builtin_catalog()
+        .unwrap_or_else(|error| panic!("failed to index builtin guest configs: {error:#}"));
+    let selection = startup::startup_selection(ax_hal::boot::bootargs(), |id| {
+        manager.builtin_catalog().get(id).is_some()
+    })
+    .unwrap_or_else(|error| panic!("invalid host VM startup selector: {error:#}"));
 
-    // The browser-console registry snapshots the successfully initialized
-    // default VM set exactly once. Initialize it before HTTP so the browser's
-    // `/api/consoles` endpoint cannot observe a partially configured layout.
-    #[cfg(feature = "browser-console")]
-    network_console::start()
-        .unwrap_or_else(|error| panic!("failed to initialize browser consoles: {error:#}"));
+    // Pool indexing is observational. It never creates a VM; each selected
+    // builtin is created and started only after all selector validation passes.
+    vm_pool::log_startup_state(manager.builtin_catalog());
+
+    // The registry watcher behind `/ws/events` is started before HTTP so the
+    // first subscriber cannot miss a change.
+    #[cfg(feature = "web")]
+    control::domain::events::start();
+
+    manager
+        .start_selected_vms(&selection.start, &selection.prepare)
+        .unwrap_or_else(|error| panic!("failed to start selected builtin VMs: {error:#}"));
+    info!(
+        "Builtin VM startup selector started {} guest(s) and prepared {} guest(s)",
+        selection.start.len(),
+        selection.prepare.len()
+    );
 
     // The optional HTTP server accepts connections in a loop and needs its
-    // own task so neither the shell nor the VMM blocks it. The console registry
-    // is already complete when this task is enqueued, but the server's bind
+    // own task so neither the shell nor the VMM blocks it. The server's bind
     // still races guest task scheduling because spawning only enqueues work.
-    #[cfg(feature = "browser-console")]
+    #[cfg(feature = "web")]
     std::thread::Builder::new()
         .name("axvisor-http".into())
         .spawn(|| {
-            if let Err(error) = http::serve() {
+            if let Err(error) = control::serve() {
                 let message = format!(
                     "\r\nAxvisor web console unavailable:\r\n  bind = {}\r\n  error = {error:#}\r\n",
-                    http::bind_addr()
+                    control::bind_addr()
                 );
                 guest_console::submit_host_bytes(message.as_bytes());
             }
         })
         .unwrap_or_else(|error| panic!("failed to start Axvisor HTTP server: {error}"));
 
-    #[cfg(all(feature = "http-axum", not(feature = "browser-console")))]
-    std::thread::Builder::new()
-        .name("axvisor-http".into())
-        .spawn(|| {
-            http::serve().unwrap_or_else(|error| panic!("Axvisor HTTP server failed: {error:#}"));
-        })
-        .unwrap_or_else(|error| panic!("failed to start Axvisor HTTP server: {error}"));
-
-    #[cfg(feature = "browser-console")]
-    network_status::start();
-
-    #[cfg(feature = "test-console-atomic-output")]
-    console_regression::emit_atomic_output();
-
-    #[cfg(feature = "test-console-interleave")]
-    console_regression::emit_interleave();
-
-    // With `no-auto-start` the default VMs are only created (staying in
-    // `Ready`) and the management plane boots them on demand, so nothing is
-    // launched or waited on here.
-    #[cfg(not(feature = "no-auto-start"))]
-    let started_vms = manager.launch_default_vms();
-    #[cfg(not(feature = "no-auto-start"))]
-    guest_console::attach_default(started_vms);
-
-    #[cfg(not(feature = "no-auto-start"))]
-    std::thread::Builder::new()
-        .name("axvisor-vm-wait".into())
-        .spawn(manager::AxvmManager::wait_for_default_vms)
-        .unwrap_or_else(|error| panic!("failed to start VM completion waiter: {error}"));
-
-    #[cfg(not(feature = "no-auto-start"))]
-    info!("[OK] Default guest initialized");
+    #[cfg(feature = "web")]
+    control::network_status::start();
 
     info!("shell task on CPU{}", axvm::host::cpu::current_id());
 

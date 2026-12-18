@@ -1,0 +1,9 @@
+# Package the VM configuration. AxVisor loads the guest image from the board's eMMC.
+features = [
+    "ax-driver/rk3588-cpufreq",
+    "ax-driver/rockchip-sdhci",
+    "fs"
+]
+log = "Error"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = ["apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/configs/arceos.toml"]

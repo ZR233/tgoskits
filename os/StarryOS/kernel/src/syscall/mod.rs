@@ -12,8 +12,8 @@ mod sys;
 mod task;
 mod time;
 
-use ax_runtime::hal::cpu::uspace::UserContext;
-use starry_signal::Signo;
+use ax_runtime::hal::cpu::user::UserContext;
+use starry_signal::{SeccompSignal, SignalInfo, Signo};
 use syscalls::Sysno;
 
 pub use self::{
@@ -22,7 +22,10 @@ pub use self::{
 };
 use crate::{
     Errno, StarryError,
-    task::{SeccompDecision, UserTaskRef, do_exit, seccomp_errno},
+    task::{
+        FutexContext, SECCOMP_AUDIT_ARCH, SeccompDecision, UserTaskRef, do_exit,
+        force_current_signal, seccomp_errno,
+    },
 };
 
 /// Whether an interrupted syscall result may be restarted by SA_RESTART.
@@ -47,7 +50,7 @@ impl SyscallRestart {
 }
 
 pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
-    // Linux never restarts fd-multiplexing waits or System V message-queue
+    // Linux never restarts sleep, fd-multiplexing waits, or System V message-queue
     // blocking calls, even when the delivered handler uses SA_RESTART. Keep
     // the classification here because signal delivery only sees the syscall
     // number and the interrupted -EINTR result.
@@ -57,7 +60,9 @@ pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
 
     if matches!(
         sysno,
-        Sysno::ppoll
+        Sysno::nanosleep
+            | Sysno::clock_nanosleep
+            | Sysno::ppoll
             | Sysno::pselect6
             | Sysno::epoll_pwait
             | Sysno::epoll_pwait2
@@ -119,7 +124,11 @@ ax_tracepoint::define_event_trace!(
 /// operations instead of reacquiring `current` through the mutable runqueue
 /// owner. This mirrors Linux's syscall-local use of `current` while preserving
 /// the Rust lifetime that pins the Starry extension and scheduler record.
-pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallRestart {
+pub fn handle_syscall(
+    current: &UserTaskRef,
+    uctx: &mut UserContext,
+    futex_context: &FutexContext<'_>,
+) -> SyscallRestart {
     let thread = current.as_thread();
     let raw_sysno = uctx.sysno();
     if thread.has_seccomp_syscall_work() {
@@ -129,6 +138,20 @@ pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallR
                 uctx.set_retval(seccomp_errno(errno));
                 // The filter supplies the final errno; even EINTR does not
                 // represent a restartable interruption of a blocking syscall.
+                return SyscallRestart::Suppressed;
+            }
+            SeccompDecision::Trap(data) => {
+                // The entry image still contains the original registers,
+                // matching Linux syscall_rollback before signal delivery.
+                force_current_signal(
+                    current,
+                    SignalInfo::new_seccomp(SeccompSignal {
+                        instruction_pointer: uctx.ip(),
+                        number: raw_sysno as i32,
+                        audit_arch: SECCOMP_AUDIT_ARCH,
+                        data,
+                    }),
+                );
                 return SyscallRestart::Suppressed;
             }
             SeccompDecision::KillProcess => {
@@ -743,6 +766,12 @@ pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallR
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        Sysno::open_tree => sys_open_tree(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
         Sysno::move_mount => sys_move_mount(
             current,
             uctx.arg0() as _,
@@ -900,7 +929,7 @@ pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallR
         Sysno::munlock => sys_munlock(current, uctx.arg0(), uctx.arg1() as _),
 
         // task info
-        Sysno::getpid => sys_getpid(current),
+        Sysno::getpid => Ok(sys_getpid(current)),
         Sysno::getppid => sys_getppid(current),
         Sysno::gettid => sys_gettid(current),
         Sysno::getrusage => sys_getrusage(current, uctx.arg0() as _, uctx.arg1() as _),
@@ -918,13 +947,13 @@ pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallR
         Sysno::sched_getaffinity => sys_sched_getaffinity(
             current,
             uctx.arg0() as _,
-            uctx.arg1() as _,
+            uctx.arg1() as u32,
             uctx.arg2() as _,
         ),
         Sysno::sched_setaffinity => sys_sched_setaffinity(
             current,
             uctx.arg0() as _,
-            uctx.arg1() as _,
+            uctx.arg1() as u32,
             uctx.arg2() as _,
         ),
         Sysno::sched_getscheduler => sys_sched_getscheduler(current, uctx.arg0() as _),
@@ -1160,7 +1189,6 @@ pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallR
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
         ),
         Sysno::rt_tgsigqueueinfo => sys_rt_tgsigqueueinfo(
             current,
@@ -1168,11 +1196,10 @@ pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallR
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
-            uctx.arg4() as _,
         ),
         Sysno::sigaltstack => sys_sigaltstack(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::futex => sys_futex(
-            current,
+            futex_context,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
@@ -1487,12 +1514,10 @@ pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallR
             uctx.arg3() as _,
         ),
 
-        // fspick/open_tree remain unsupported. Report ENOSYS instead of a
-        // dummy fd so callers can select their classic-mount fallback.
-        Sysno::fspick | Sysno::open_tree => Err(StarryError::Unsupported),
+        Sysno::fspick => Err(StarryError::Unsupported),
 
-        // dummy fds
-        Sysno::userfaultfd | Sysno::memfd_secret => sys_dummy_fd(current, sysno),
+        // Neither operation is implemented; do not publish a placeholder fd.
+        Sysno::userfaultfd | Sysno::memfd_secret => Err(StarryError::Unsupported),
 
         Sysno::bpf => {
             crate::ebpf::sys_bpf(current, uctx.arg0() as _, uctx.arg1(), uctx.arg2() as _)
@@ -1567,11 +1592,12 @@ pub fn handle_syscall(current: &UserTaskRef, uctx: &mut UserContext) -> SyscallR
 }
 
 #[cfg(feature = "axtest")]
-const _: fn(&crate::task::UserTaskRef, &mut UserContext) -> SyscallRestart = handle_syscall;
+const _: fn(&crate::task::UserTaskRef, &mut UserContext, &FutexContext<'_>) -> SyscallRestart =
+    handle_syscall;
 
 #[cfg(feature = "axtest")]
 const _: fn(
-    &crate::task::UserTaskRef,
+    &FutexContext<'_>,
     *const u32,
     u32,
     u32,

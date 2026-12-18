@@ -20,14 +20,18 @@ use crate::sync::mutex::{
 
 /// Borrowed fixed storage for one external PI mutex.
 #[derive(Clone, Copy)]
-pub struct PiMutexStorage<'lock> {
+pub struct MutexStorage<'lock> {
+    /// Atomic owner word used by the scheduler priority-inheritance state.
     pub owner: &'lock AtomicU64,
+    /// Generation counter used to reject stale waiters and handoffs.
     pub generation: &'lock AtomicU64,
+    /// Atomic waiter-state word for the mutex protocol.
     pub wait_state: &'lock AtomicU8,
+    /// Inline fixed storage for scheduler-owned waiter records.
     pub wait_words: &'lock UnsafeCell<[MaybeUninit<usize>; PI_MUTEX_WAIT_STORAGE_WORDS]>,
 }
 
-impl<'lock> PiMutexStorage<'lock> {
+impl<'lock> MutexStorage<'lock> {
     fn core(self) -> PiMutexCoreView<'lock> {
         PiMutexCoreView::from_parts(
             self.owner,
@@ -39,20 +43,30 @@ impl<'lock> PiMutexStorage<'lock> {
 }
 
 /// Exclusive fixed storage borrowed while an external PI mutex is destroyed.
-pub struct PiMutexStorageMut<'lock> {
+pub struct MutexStorageMut<'lock> {
+    /// Exclusive reference to the atomic owner word.
     pub owner: &'lock mut AtomicU64,
+    /// Exclusive reference to the waiter generation counter.
     pub generation: &'lock mut AtomicU64,
+    /// Exclusive reference to the atomic waiter-state word.
     pub wait_state: &'lock mut AtomicU8,
+    /// Exclusive reference to the inline waiter storage.
     pub wait_words: &'lock mut UnsafeCell<[MaybeUninit<usize>; PI_MUTEX_WAIT_STORAGE_WORDS]>,
 }
 
 /// One complete external PI-mutex acquisition request.
 pub struct MutexAcquireRequest<'lock> {
-    pub storage: PiMutexStorage<'lock>,
+    /// Borrowed inline storage for this external PI mutex.
+    pub storage: MutexStorage<'lock>,
+    /// Shared monotonic sequence used to assign waiter identities.
     pub next_waiter_sequence: &'lock AtomicU64,
+    /// Lockdep class metadata for dependency tracking.
     pub class: LockClass<'lock>,
+    /// Lock address used as the lockdep instance key.
     pub lock_addr: usize,
+    /// Lockdep subclass index for this acquisition.
     pub subclass: u32,
+    /// Caller location attributed to this acquisition in diagnostics.
     pub caller: &'static Location<'static>,
 }
 
@@ -74,7 +88,7 @@ pub fn mutex_try_acquire(request: MutexAcquireRequest<'_>) -> bool {
 }
 
 /// Releases an external PI mutex and completes any scheduler-owned handoff.
-pub fn mutex_release(storage: PiMutexStorage<'_>, lock_addr: usize) {
+pub fn mutex_release(storage: MutexStorage<'_>, lock_addr: usize) {
     release_lockdep(lock_addr);
     unsafe {
         // SAFETY: the external raw-mutex guard proves current owns this lock
@@ -84,22 +98,22 @@ pub fn mutex_release(storage: PiMutexStorage<'_>, lock_addr: usize) {
 }
 
 /// Releases one deliberately leaked external PI-mutex guard.
-pub fn mutex_force_release(storage: PiMutexStorage<'_>, lock_addr: usize) {
+pub fn mutex_force_release(storage: MutexStorage<'_>, lock_addr: usize) {
     mutex_release(storage, lock_addr);
 }
 
 /// Returns whether the current task owns an external PI mutex.
-pub fn mutex_is_owned_by_current(storage: PiMutexStorage<'_>) -> bool {
+pub fn mutex_is_owned_by_current(storage: MutexStorage<'_>) -> bool {
     PiMutexAlgorithm::core_is_owned_by_current(storage.core())
 }
 
 /// Returns whether an external PI mutex has an owner or pending handoff.
-pub fn mutex_is_locked(storage: PiMutexStorage<'_>) -> bool {
+pub fn mutex_is_locked(storage: MutexStorage<'_>) -> bool {
     PiMutexAlgorithm::core_is_locked(storage.core())
 }
 
 /// Destroys scheduler-owned inline waiter state after the wrapper is unique.
-pub fn mutex_destroy(storage: PiMutexStorageMut<'_>) {
+pub fn mutex_destroy(storage: MutexStorageMut<'_>) {
     destroy_pi_mutex_storage(
         storage.owner,
         storage.generation,

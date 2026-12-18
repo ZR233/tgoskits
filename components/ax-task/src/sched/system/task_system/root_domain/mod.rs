@@ -14,14 +14,14 @@ pub(in crate::sched::system::task_system) use fair_nohz::RootDomainFairNoHzClaim
 
 use super::*;
 use crate::{
-    runtime::lock::PreemptTicketGuard,
+    runtime::lock::{IrqTicketGuard, PreemptTicketGuard},
     sched::{
         RtPriority,
         algorithm::{DEADLINE_UTILIZATION_SCALE, RootRtBandwidth},
     },
 };
 
-/// The scheduler-wide owner corresponding to Linux `struct root_domain`.
+/// The owner of scheduling state shared by one CPU partition.
 ///
 /// Runqueues remain the physical owner of runnable entities and local
 /// `this_bw`/`running_bw`. This object owns facts shared by those runqueues:
@@ -68,9 +68,12 @@ struct RootDomainOverloadMask {
 /// A priority drop starts one serialized scan instead of broadcasting an IPI
 /// to every overloaded rq. The target owner claims the published generation,
 /// performs its rq-local push callback, then hands the scan to the next owner.
+///
+/// Like Linux `rto_lock`, the state is IRQ-safe: wake activation starts a push
+/// from both task context and hard-IRQ timer expiry on the same CPU.
 #[derive(Debug)]
 struct RootDomainPushIterator {
-    state: PreemptTicketLock<RootDomainPushState>,
+    state: IrqTicketLock<RootDomainPushState>,
     /// Zero means no published target; otherwise this is `CpuId + 1`.
     ///
     /// The serialized state remains authoritative for claim and completion.
@@ -143,7 +146,12 @@ pub(super) struct DeadlineBandwidthRebuild {
 
 impl RootDomain {
     pub(super) fn new(config: TaskSystemConfig, runqueues: Vec<Arc<CpuRemote>>) -> Self {
-        debug_assert_eq!(config.cpu_count(), runqueues.len());
+        debug_assert!(runqueues.is_sorted_by_key(|remote| remote.owner()));
+        debug_assert!(
+            runqueues
+                .iter()
+                .all(|remote| remote.owner().as_usize() < config.cpu_count())
+        );
         let deadline_max_bw_scaled =
             u64::from(config.deadline_cap_percent()) * DEADLINE_UTILIZATION_SCALE / 100;
         Self {
@@ -163,6 +171,17 @@ impl RootDomain {
         }
     }
 
+    pub(super) fn runqueues(&self) -> &[Arc<CpuRemote>] {
+        &self.runqueues
+    }
+
+    fn remote(&self, cpu: CpuId) -> Option<&CpuRemote> {
+        self.runqueues
+            .binary_search_by_key(&cpu, |remote| remote.owner())
+            .ok()
+            .map(|index| self.runqueues[index].as_ref())
+    }
+
     pub(super) fn rt_bandwidth(&self) -> &Arc<RootRtBandwidth> {
         &self.rt_bandwidth
     }
@@ -174,10 +193,9 @@ impl RootDomain {
         }
     }
 
-    /// Returns Linux `sd_llc_size` for the current flat root-domain model.
+    /// Approximates Linux `sd_llc_size` with this domain's online CPUs.
     ///
-    /// Cache topology is not published yet, so the highest shared-cache
-    /// domain is represented by all online CPUs. Before topology publication,
+    /// Cache topology is not published yet. Before topology publication,
     /// Linux likewise falls back to a factor of one.
     pub(super) fn fair_wake_domain_size(&self) -> u32 {
         self.online_count.load(Ordering::Acquire).max(1) as u32
@@ -244,7 +262,7 @@ impl RootDomainOverloadIndex {
 impl RootDomainPushIterator {
     const fn new() -> Self {
         Self {
-            state: PreemptTicketLock::new(RootDomainPushState {
+            state: IrqTicketLock::new(RootDomainPushState {
                 requested_generation: 0,
                 scan_generation: 0,
                 cursor: None,
@@ -254,8 +272,9 @@ impl RootDomainPushIterator {
         }
     }
 
-    fn lock_state(&self) -> PreemptTicketGuard<'_, RootDomainPushState> {
-        self.state.lock()
+    fn lock_state(&self) -> IrqTicketGuard<'_, RootDomainPushState> {
+        self.state
+            .lock(crate::runtime::IrqGuardSource::RootDomainPushTicket)
     }
 
     fn target_token(source: CpuId) -> usize {
@@ -464,5 +483,7 @@ mod publication;
 mod fair_balance;
 
 mod push;
+#[cfg(axtest)]
+pub use push::observe_root_domain_push_locks_for_test;
 
 mod admission;

@@ -72,9 +72,15 @@ ensure_host_tools() {
     command -v resize2fs  >/dev/null 2>&1 || missing+=(e2fsprogs)
     command -v e2fsck     >/dev/null 2>&1 || missing+=(e2fsprogs)
     command -v truncate   >/dev/null 2>&1 || missing+=(coreutils)
+    command -v numfmt     >/dev/null 2>&1 || missing+=(coreutils)
     command -v readelf    >/dev/null 2>&1 || missing+=(binutils)
     command -v "$qemu_runner" >/dev/null 2>&1 || missing+=(qemu-user-static)
     if [[ ${#missing[@]} -gt 0 ]]; then
+        if [[ "${TGOSKITS_PREBUILT_CONTAINER:-}" = 1 ]]; then
+            echo "error: missing host dependencies in prepared container: ${missing[*]}" >&2
+            exit 1
+        fi
+
         if command -v apt-get >/dev/null 2>&1; then
             echo "prebuild: installing host tools: ${missing[*]}"
             apt-get update && apt-get install -y --no-install-recommends "${missing[@]}"
@@ -85,12 +91,16 @@ ensure_host_tools() {
     fi
 }
 
-# Grow the per-app rootfs image so the injected closure fits without truncation. Idempotent:
-# truncate only grows, e2fsck/resize2fs are safe to re-run.
+# Grow the per-app rootfs image so the injected closure fits without truncation.
 grow_rootfs() {
     [[ -f "$base_rootfs" ]] || { echo "prebuild: rootfs image missing: $base_rootfs" >&2; exit 2; }
-    local before after
+    local before target after
     before=$(stat -c %s "$base_rootfs")
+    target=$(numfmt --from=iec "$ROOTFS_SIZE")
+    if (( before >= target )); then
+        echo "prebuild: rootfs $base_rootfs is $((before / 1024 / 1024)) MiB; target $ROOTFS_SIZE already satisfied"
+        return
+    fi
     echo "prebuild: rootfs $base_rootfs is $((before / 1024 / 1024)) MiB; growing to $ROOTFS_SIZE"
     truncate -s "$ROOTFS_SIZE" "$base_rootfs"
     e2fsck -f -y "$base_rootfs" >/dev/null 2>&1 || true
@@ -280,9 +290,12 @@ provision_conda() {
         echo "prebuild: running Miniforge installer (host x86_64) into $prefix ..."
         bash "$cache" -b -p "$prefix" >/dev/null
         echo "prebuild: conda install -c conda-forge full CPU sci+ML stack ..."
-        "$prefix/bin/conda" install -y -q -c conda-forge \
+        # Invoke the generated entry script through its prefix interpreter. A long staging
+        # prefix makes conda rewrite the install-time shebang to "#!/usr/bin/env python",
+        # which may resolve to an unrelated host interpreter before the guest rewrite below.
+        "$prefix/bin/python" "$prefix/bin/conda" install -y -q -c conda-forge \
             numpy numba llvmlite scipy sympy pandas scikit-learn matplotlib \
-            networkx statsmodels numexpr lxml >/dev/null 2>&1
+            networkx statsmodels numexpr lxml >/dev/null
     elif [[ "$arch" == aarch64 ]]; then
         # aarch64 conda: solve/build the prefix on the x86_64 build host with a throwaway host conda
         # (CONDA_SUBDIR=linux-aarch64 + conda create --platform), so no aarch64 emulation is needed -
@@ -293,23 +306,26 @@ provision_conda() {
         local xcache="$CONDA_DL/$xinst"
         [[ -x "$hostc/bin/conda" ]] || bash "$xcache" -b -p "$hostc" >/dev/null
         echo "prebuild: conda create --platform linux-aarch64 (native x86_64 solve) into $prefix ..."
-        CONDA_SUBDIR=linux-aarch64 "$hostc/bin/conda" create -y -q -p "$prefix" --platform linux-aarch64 \
+        # Use the throwaway prefix interpreter explicitly as well, so this path remains valid
+        # if CONDA_DL is moved to a prefix long enough to be replaced with /usr/bin/env.
+        CONDA_SUBDIR=linux-aarch64 "$hostc/bin/python" "$hostc/bin/conda" \
+            create -y -q -p "$prefix" --platform linux-aarch64 \
             -c conda-forge python=3.13 conda numpy numba llvmlite scipy sympy pandas scikit-learn \
-            matplotlib networkx statsmodels numexpr lxml >/dev/null 2>&1
+            matplotlib networkx statsmodels numexpr lxml >/dev/null
         printf 'subdir: linux-aarch64\n' > "$prefix/.condarc"
     else
         echo "prebuild: conda unavailable on $arch (upstream ships no installer); skipping" ; return 0
     fi
-    # Both provisioning paths bake the build-time prefix into every console-script shebang - the
-    # x86_64 installer bakes "$staging/opt/miniconda/bin/python", the aarch64 `conda create --platform`
-    # bakes the cache prefix path. Rewrite any "#!<prefix>/bin/pythonX.Y" shebang to the on-target
-    # /opt/miniconda so conda + entry-point scripts run on Starry regardless of how the prefix was made.
+    # Both provisioning paths bake the build-time prefix into console-script shebangs. Prefixes over
+    # conda.core.portability's 127-byte threshold are shortened to "#!/usr/bin/env python", which would
+    # select Alpine's interpreter because the guest runner pins PATH. Replace only the interpreter prefix
+    # and its boundary, preserving any trailing options, while leaving sh/perl wrappers alone.
     for d in bin condabin; do
         [[ -d "$prefix/$d" ]] || continue
         for f in "$prefix/$d"/*; do
             [[ -f "$f" && -w "$f" ]] || continue
             [[ "$(head -c2 "$f" 2>/dev/null)" == '#!' ]] || continue
-            sed -i "1s|^#![^ ]*/bin/\(python[0-9.]*\)$|#!$CONDA_ROOT/bin/\1|" "$f"
+            sed -i -E "1s~^#!([[:space:]]*/usr/bin/env[[:space:]]+|[[:space:]]*/[^[:space:]]*/bin/)(python([0-9]+(\.[0-9]+)?)?)([[:space:]]|\$)~#!$CONDA_ROOT/bin/\2\5~" "$f"
         done
     done
     stage_conda_glibc
@@ -322,25 +338,30 @@ provision_conda() {
 
 # Stage the Debian trixie libc6 closure so StarryOS can run the glibc Miniforge Python.
 stage_conda_glibc() {
-    local a ma deb deb_sha binbdeb binbdeb_sha
+    local a ma deb deb_sha deb_id binbdeb binbdeb_sha binbdeb_id
     case "$arch" in
         x86_64)
             a=amd64; ma=x86_64-linux-gnu
             deb=libc6_2.41-12+deb13u3_amd64.deb
             deb_sha=8ffd13165b9ee3f067e2ee670df718e48c1bdaa18676ac93d1de761dbbb3913c
+            deb_id=11449623c6859d9164dff8aedbcf023edaddc513
             binbdeb=libc-bin_2.41-12+deb13u3_amd64.deb
             binbdeb_sha=0105bbe1f317d8992bd73217ea9f3dd63e7f1195841f6aca346c570566628fb8
+            binbdeb_id=9da59a3267c04db2c92a34345818c2cf320299ed
             ;;
         aarch64)
             a=arm64; ma=aarch64-linux-gnu
             deb=libc6_2.41-12+deb13u3_arm64.deb
             deb_sha=ff529924782d3286181188fc265a6a92e7fe28975fb3a925dc0e05c0ca66e52f
+            deb_id=8dd0cfbe0f5bd2c3923c8252c00c868bc6ac945e
             binbdeb=libc-bin_2.41-12+deb13u3_arm64.deb
             binbdeb_sha=02f366115bea79b87fe26c7dec4dc444f9fdcc76440905d88cc26dbef075511b
+            binbdeb_id=2f97c88e63e698b86775350598dea8efb421df45
             ;;
         *) return 0 ;;
     esac
-    # Download with HTTPS and verify SHA256 before accepting into cache.
+    # Snapshot content IDs retain pinned revisions removed from Debian mirrors.
+    # Keep the independent SHA256 check before accepting a download into cache.
     deb_fetch() {
         local file="$1" expected="$2" url="$3"
         local cache="$CONDA_DL/glibc/$file"
@@ -351,7 +372,7 @@ stage_conda_glibc() {
             rm -f "$cache"
         fi
         local tmp; tmp="$(mktemp "$CONDA_DL/glibc/${file}.XXXXXX")"
-        curl -fsSL -o "$tmp" "https://deb.debian.org/debian/pool/main/g/glibc/$url" || { rm -f "$tmp"; return 1; }
+        curl -fsSL --retry 3 --connect-timeout 20 -o "$tmp" "https://snapshot.debian.org/file/$url" || { rm -f "$tmp"; return 1; }
         local got; got="$(sha256sum "$tmp" | cut -d' ' -f1)"
         if [[ "$got" != "$expected" ]]; then
             echo "prebuild: SHA256 mismatch for $file: expected $expected got $got" >&2
@@ -360,7 +381,7 @@ stage_conda_glibc() {
         mv "$tmp" "$cache"
     }
     mkdir -p "$CONDA_DL/glibc"
-    deb_fetch "$deb" "$deb_sha" "$deb" || { echo "prebuild: failed to fetch $deb" >&2; return 1; }
+    deb_fetch "$deb" "$deb_sha" "$deb_id" || { echo "prebuild: failed to fetch $deb" >&2; return 1; }
     local dp="$CONDA_DL/glibc/$deb"
     local t; t="$(mktemp -d)"
     ( cd "$t" && ar x "$dp" && tar xf data.tar.* )
@@ -391,7 +412,7 @@ stage_conda_glibc() {
     rm -rf "$t"
     # ldconfig (from libc-bin) is needed by ctypes.util.find_library inside StarryOS.
     # libc-bin runs in the guest, so its SHA256 must be verified just like libc6.
-    deb_fetch "$binbdeb" "$binbdeb_sha" "$binbdeb" || { echo "prebuild: failed to fetch/verify $binbdeb" >&2; return 1; }
+    deb_fetch "$binbdeb" "$binbdeb_sha" "$binbdeb_id" || { echo "prebuild: failed to fetch/verify $binbdeb" >&2; return 1; }
     local t2; t2="$(mktemp -d)"
     ( cd "$t2" && ar x "$CONDA_DL/glibc/$binbdeb" && tar xf data.tar.* )
     real="$(find "$t2" -name ldconfig -type f 2>/dev/null | head -1)"

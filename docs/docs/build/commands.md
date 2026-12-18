@@ -39,13 +39,14 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 |------|------|----------|
 | **代码质量检查** | | |
 | `cargo xtask test` | workspace std 白名单测试 | [Std 白名单测试](./test) |
+| `cargo xtask cross-test` | 通过 qemu-user 运行静态链接的 workspace crate 测试 | 本节 |
 | `cargo xtask ktest` | 在 QEMU 或板卡运行 harness=false 内核 axtest | [内核测试](./ktest) |
 | `cargo xtask clippy` | workspace clippy（feature × target 矩阵） | [Clippy 检查](./clippy) |
 | `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序检查 | [Sync Lint](./sync_lint) |
 | **辅助工具** | | |
 | `cargo xtask board` | 远程板卡管理（ls/connect/config） | [板卡管理](./board) |
-| `cargo xtask backtrace` | host 端 backtrace 符号化 | [Backtrace 符号化](./backtrace) |
 | `cargo xtask image` | TGOS rootfs/guest 镜像管理 | [镜像管理](./image) |
+| `cargo xtask axbt` | 从最终 ELF 生成 target 侧 AXBT map | [回溯 map](./backtrace) |
 | `cargo xtask ovmf` | 获取经校验的 OVMF CODE/VARS 路径 | 本节 |
 | `cargo xtask axloader` | UEFI bootloader 构建与 HTTP smoke 测试 | [Axloader](./axloader) |
 | `cargo xtask agent-review-bench` | 历史拉取请求快照的离线评审基准 | [评审基准](./agent-review-bench) |
@@ -62,7 +63,7 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 
 ### 3.1 标准测试
 
-对 `scripts/test/std_crates.csv` 白名单中的每个 crate 执行 `cargo test -p <package>`。无参数。
+对 `scripts/test/std_crates.csv` 白名单中的每个 crate 执行 `cargo test -p <package>`。无参数时运行完整白名单；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
 
 ```bash
 cargo xtask test
@@ -77,6 +78,7 @@ cargo xtask test
 ```bash
 cargo xtask ktest qemu --workspace --arch x86_64
 cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64
+# 程序已归入apps/arceos/sg2002-usb-msc，保留板卡测试目标
 cargo xtask ktest board -p arceos-axtest-sg2002-usb-msc --test axtest -b aka-00-sg2002
 ```
 
@@ -93,10 +95,12 @@ cargo xtask ktest board -p arceos-axtest-sg2002-usb-msc --test axtest -b aka-00-
 | `--since <REF>` | 仅检查自 git ref 以来变更及受影响的包 |
 
 ```bash
-cargo xtask clippy                         # 全量（CI 默认）
+cargo xtask clippy                         # 全量（手动或定时检查）
 cargo xtask clippy --package axcpu
-cargo xtask clippy --since origin/main
+cargo xtask clippy --since origin/dev        # 提交 PR 前按改动选择
 ```
+
+`--since` 只读取相对基线已提交的差异；仍在工作区中的 Rust 改动应先用 `--package` 指定受影响软件包，提交后再按需要使用增量入口。
 
 详见 [Clippy 检查](./clippy)。
 
@@ -109,11 +113,32 @@ cargo xtask clippy --since origin/main
 | `--since <REF>` | 仅检查自 git ref 以来变更的 Rust 文件（省略则全量） |
 
 ```bash
-cargo xtask sync-lint                     # 全量（CI 默认）
-cargo xtask sync-lint --since origin/main # 增量
+cargo xtask sync-lint                     # 全量（手动）
+cargo xtask sync-lint --since origin/dev  # 增量（CI 使用）
 ```
 
 详见 [Sync Lint](./sync_lint)。
+
+### 3.5 跨架构 crate 测试
+
+`cross-test` 为目标架构安装对应的 Rust musl target，用 `rust-lld` 静态链接测试二进制，并通过 qemu-user 运行。命令要求显式指定 `--arch` 和至少一个 `--package`，适合验证不依赖内核启动、但必须在目标用户态执行的组件逻辑。
+
+| 参数 | 说明 |
+|------|------|
+| `--arch <ARCH>` | 目标架构，支持 `aarch64`、`x86_64`、`riscv64`、`loongarch64` |
+| `-p/--package <PACKAGE>`（可重复） | 要测试的 workspace 包，必需 |
+| `--features <FEATURES>` | 传给 Cargo 的 feature 列表，可用逗号分隔 |
+| `--no-default-features` | 禁用包的默认 feature |
+| `--lib` | 只运行包的库测试 |
+| `<NAME_FILTER>` | 可选的 Cargo 测试名过滤参数 |
+
+以下命令在 RISC-V qemu-user 中运行 `axvm` 的 `host-test` 库测试：
+
+```bash
+cargo xtask cross-test --arch riscv64 --package axvm --features host-test --lib
+```
+
+该入口不替代 QEMU 系统启动或板卡测试。组件测试证明目标用户态下的库逻辑，真实运行路径仍需由对应系统测试覆盖。
 
 ## 4. 工程工具
 
@@ -129,27 +154,16 @@ cargo xtask sync-lint --since origin/main # 增量
 
 详见 [板卡管理](./board)。
 
-### 4.2 回溯符号化
+### 4.2 回溯 map
 
-从日志中提取并符号化 `BACKTRACE_BEGIN/BT/BACKTRACE_END` 块。
-
-```bash
-cargo xtask backtrace symbolize --elf <PATH> [--log <PATH>] [--kind <KIND>] [--adjust-ip <BOOL>] [--ip-bias <I64>]
-```
-
-| 参数 | 默认 | 说明 |
-|------|------|------|
-| `--elf <PATH>` | 必填 | 用于符号化的 ELF（必须保留 debug info） |
-| `--log <PATH>` | stdin | 输入日志路径，省略则读 stdin |
-| `--kind <KIND>` | 自动 | 仅符号化匹配的块 kind |
-| `--adjust-ip <BOOL>` | `true` | 符号化前 `ip -= 1`（call-site 调整） |
-| `--ip-bias <I64>` | `0` | 符号化前对 `ip` 施加有符号偏移（地址 slide） |
+构建流程会自动为最终 ELF 生成 AXBT map。需要单独生成时运行：
 
 ```bash
-cargo xtask backtrace symbolize --elf target/x86_64/debug/arceos-httpserver --log qemu.log
+cargo xtask axbt --elf target/<target>/<profile>/kernel
 ```
 
-详见 [Backtrace 符号化](./backtrace)。
+map 随 initramfs/bundle 进入目标机，由 `axbacktrace` 在目标侧解析；宿主机不再
+读取回溯日志或运行 `addr2line`。详见 [回溯 map](./backtrace)。
 
 ### 4.3 镜像管理
 
@@ -212,8 +226,9 @@ cargo xtask agent-review-bench run --case <id> --agent codex --min-recall 100
 
 | 参数 | 说明 |
 |------|------|
-| `-c/--config <CONFIG>` | 显式 Build Info 路径 |
-| `-p/--package <PACKAGE>` | ArceOS app 包名（必需） |
+| `--preset <NAME>` | 直接选择内置 Rust 构建预设 |
+| `-c/--config <CONFIG>` | 用户 TOML，可完全自定义或稀疏覆盖预设 |
+| `-p/--package <PACKAGE>` | ArceOS app 包名，也可由配置或预设选择 |
 | `--arch <ARCH>` | 目标架构，默认 `aarch64` |
 | `-t/--target <TARGET>` | target triple |
 | `--smp <CPUS>` | CPU 核数 |
@@ -227,8 +242,8 @@ cargo xtask agent-review-bench run --case <id> --agent codex --min-recall 100
 | `board` | 编译并在远程板卡运行 |
 | `test qemu` | QEMU 测试套件（Rust + C） |
 | `test board` | 板级测试套件 |
-| `defconfig <BOARD>` | 生成默认板卡配置 |
-| `config ls` | 列出可用板卡名称 |
+| `defconfig <PRESET>` | 原子导出展开 TOML，成功后更新文件选择 |
+| `config ls` / `config show` | 列出静态预设或展示解析结果，不写快照 |
 
 **各运行目标的额外参数**：
 
@@ -242,10 +257,9 @@ cargo xtask agent-review-bench run --case <id> --agent codex --min-recall 100
 
 | 子命令 | 用法 |
 |--------|------|
-| `test qemu` | `[--arch \| -t/--target \| --list] [-g/--test-group <G>] [-c/--test-case <C>] [--no-symbolize] [--keep-qemu-log]`（三选一） |
 | `test board` | `[-c/--test-case <C>] [--board <B>] [-b/--board-type <T>] [--server <H>] [--port <P>] [--list]` |
 
-ArceOS Build Config 通过 `features`、`log`、`max_cpu_num` 与 `[env]` 描述构建能力；`BuildInfo::validate_features()` 验证输入，构建命令输出 ELF，QEMU TOML 的 `to_bin` 决定运行阶段是否准备 BIN。
+ArceOS Build Config 通过 `CommonConfig` 的 features、log、max_cpu_num、env、runtime 与 rustflags 描述构建输入；`validate_features()` 验证能力。`--preset` 直接展开静态配方，`--config` 可选择稀疏覆盖或完整自定义文件。构建命令输出 ELF，QEMU TOML 的 `to_bin` 决定运行阶段是否准备 BIN。
 
 ```bash
 cargo xtask arceos build --package arceos-helloworld --arch aarch64
@@ -287,7 +301,7 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 
 | 子命令 | 额外参数 |
 |--------|----------|
-| `qemu` | `--qemu-config <PATH>`、`--rootfs <IMAGE>` |
+| `qemu` | `--qemu-config <PATH>`、`--rootfs <IMAGE>`、`--rootfs-write-policy <discard\|persist>` |
 | `uboot` | `--uboot-config <PATH>` |
 | `board` | `--board-config <PATH>`、`-b/--board-type <TYPE>`、`--server <HOST>`、`--port <PORT>` |
 

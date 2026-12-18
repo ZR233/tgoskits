@@ -1,10 +1,15 @@
 //! Unsealed runtime construction controlled by each architecture.
 
+use alloc::sync::Arc;
+
+use axdevice_base::DeviceId;
+
 use crate::*;
 
 /// Builds one `DeviceRuntime` without prescribing architecture device order.
 pub struct DeviceRuntimeBuilder {
     runtime: DeviceRuntime,
+    stage2_remap: Option<Arc<dyn Stage2Remap>>,
 }
 
 impl DeviceRuntimeBuilder {
@@ -12,7 +17,16 @@ impl DeviceRuntimeBuilder {
     pub fn new(access_ports: RuntimeAccessPorts) -> Self {
         let mut runtime = DeviceRuntime::empty();
         runtime.attach_access_ports(access_ports);
-        Self { runtime }
+        Self {
+            runtime,
+            stage2_remap: None,
+        }
+    }
+
+    /// Attaches the VM-wide stage-2 update port for direct-mapping devices.
+    pub fn with_stage2_remap(mut self, remap: Arc<dyn Stage2Remap>) -> Self {
+        self.stage2_remap = Some(remap);
+        self
     }
 
     /// Atomically registers an architecture-created bundle.
@@ -31,11 +45,16 @@ impl DeviceRuntimeBuilder {
         };
         let bundle = {
             let claims = plan.claim_device(node.id().as_str())?;
+            let device_id = DeviceId::new(self.runtime.device_count() as u32);
+            let work_port = self.runtime.work_port();
             let mut context = DeviceBuildContext::planned(
                 self.runtime.interrupt_registry(),
                 claims,
                 node.pci_host_topology(),
-            );
+                self.stage2_remap.clone(),
+                node.id().clone(),
+            )
+            .with_work_port(work_port, device_id);
             let bundle = model.build(&mut context)?;
             context.finish(bundle)?
         };

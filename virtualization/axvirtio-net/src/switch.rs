@@ -7,7 +7,7 @@
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use ax_sync::SpinLock as Mutex;
+use ax_sync::Mutex;
 
 /// Typed identity of one switch port.
 ///
@@ -16,12 +16,16 @@ use ax_sync::SpinLock as Mutex;
 /// per VM later. Ports are never referred to by a bare `usize` (design §3.1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SwitchPortId {
+    /// Numeric identifier of the VM that owns the port.
     pub vm_id: usize,
+    /// Device generation that distinguishes port lifetimes across resets.
     pub generation: usize,
+    /// Zero-based NIC index within the owning VM.
     pub device_index: u16,
 }
 
 impl SwitchPortId {
+    /// Creates a typed port identity from its VM, generation, and NIC index.
     pub const fn new(vm_id: usize, generation: usize, device_index: u16) -> Self {
         Self {
             vm_id,
@@ -77,15 +81,25 @@ pub enum SwitchDropReason {
 /// gate a forwarding decision (design §9.2).
 #[derive(Debug, Default)]
 pub struct SwitchStats {
+    /// Host-uplink frames received, including frames later dropped.
     pub host_rx_packets: AtomicU64,
+    /// Guest frames whose forwarding decision requested host uplink handling.
     pub host_tx_requested: AtomicU64,
+    /// Host-originated unknown-unicast frames dropped without local delivery.
     pub unknown_unicast_drop: AtomicU64,
+    /// Successful local ingress copies of broadcast frames.
     pub broadcast_copies: AtomicU64,
+    /// Successful local ingress copies of multicast frames.
     pub multicast_copies: AtomicU64,
+    /// Successfully delivered local unicast frames.
     pub local_unicast_forwarded: AtomicU64,
+    /// Guest frames dropped for a source-MAC mismatch.
     pub source_mac_violation: AtomicU64,
+    /// Frames dropped for being shorter than an Ethernet header.
     pub undersize_drop: AtomicU64,
+    /// Guest frames dropped because their source port was unregistered or inactive.
     pub inactive_generation_drop: AtomicU64,
+    /// Port registrations rejected because their ID or guest MAC was already in use.
     pub duplicate_mac_rejected: AtomicU64,
 }
 
@@ -135,7 +149,7 @@ impl VirtualSwitch {
     ) -> Result<SwitchPortRegistration, SwitchError> {
         let id = port.id();
         let mac = port.guest_mac();
-        let mut registry = self.registry.lock_irqsave();
+        let mut registry = self.registry.lock();
         if registry.by_id.contains_key(&id) {
             self.stats.inc(&self.stats.duplicate_mac_rejected);
             return Err(SwitchError::DuplicatePortId(id));
@@ -156,7 +170,7 @@ impl VirtualSwitch {
     /// Removes a port from both indices. Idempotent: a second removal (e.g.
     /// explicit deactivate after RAII drop) is a no-op.
     pub fn unregister(&self, id: SwitchPortId) {
-        let mut registry = self.registry.lock_irqsave();
+        let mut registry = self.registry.lock();
         let Some(port) = registry.by_id.remove(&id) else {
             return;
         };
@@ -172,7 +186,7 @@ impl VirtualSwitch {
     /// table lock while draining (design §5.3).
     pub fn active_port_ids(&self) -> alloc::vec::Vec<SwitchPortId> {
         self.registry
-            .lock_irqsave()
+            .lock()
             .by_id
             .iter()
             .filter(|(_, port)| port.is_active())
@@ -197,7 +211,7 @@ impl VirtualSwitch {
 
         // Snapshot the decision under the table lock; deliver outside it.
         let decision = {
-            let registry = self.registry.lock_irqsave();
+            let registry = self.registry.lock();
             let Some(src_port) = registry.by_id.get(&src_id) else {
                 drop(registry);
                 self.stats.inc(&self.stats.inactive_generation_drop);
@@ -256,7 +270,7 @@ impl VirtualSwitch {
         };
 
         let targets: alloc::vec::Vec<Arc<dyn SwitchPort>> = {
-            let registry = self.registry.lock_irqsave();
+            let registry = self.registry.lock();
             match header.class() {
                 DestinationClass::Unicast => match registry.by_mac.get(&header.dst) {
                     Some(id) => registry.by_id.get(id).cloned().into_iter().collect(),
@@ -388,9 +402,15 @@ fn classify_destination(
 pub enum EgressOutcome {
     /// Local delivery completed; `uplink` says whether the caller must also
     /// transmit the frame on the host uplink.
-    Forwarded { uplink: bool },
+    Forwarded {
+        /// Whether the caller must also send the frame through the host uplink.
+        uplink: bool,
+    },
     /// The frame was dropped for the given reason.
-    Dropped(SwitchDropReason),
+    Dropped(
+        /// Classification explaining why forwarding stopped.
+        SwitchDropReason,
+    ),
 }
 
 impl EgressOutcome {
@@ -402,8 +422,16 @@ impl EgressOutcome {
 /// Structured registration / configuration error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchError {
-    DuplicatePortId(SwitchPortId),
-    DuplicateMac([u8; 6]),
+    /// A port with this typed identity is already registered.
+    DuplicatePortId(
+        /// Identity that collided with an existing registration.
+        SwitchPortId,
+    ),
+    /// A port already owns the requested guest MAC address.
+    DuplicateMac(
+        /// Six-byte Ethernet MAC address that is already registered.
+        [u8; 6],
+    ),
 }
 
 /// RAII capability for a registered port.
@@ -490,7 +518,7 @@ mod tests {
         }
 
         fn delivered(&self) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
-            self.delivered.lock_irqsave().clone()
+            self.delivered.lock().clone()
         }
 
         fn notifications(&self) -> usize {
@@ -512,7 +540,7 @@ mod tests {
             if !self.is_active() {
                 return false;
             }
-            let mut delivered = self.delivered.lock_irqsave();
+            let mut delivered = self.delivered.lock();
             if delivered.len() >= self.accept.load(Ordering::Acquire) {
                 return false;
             }

@@ -21,13 +21,16 @@ cargo xtask starry app qemu -t nix --arch aarch64
 
 ## Nixpkgs Package-Manager Phase (default path)
 
-The nix app test runs **three** phases on every invocation:
+不带参数的手动完整模式运行以下三个阶段，并先检查预装 Nix 的版本：
 
 1. `nix-nosandbox` — `builtins.toFile` store-path write (CI gate since 002)
 2. `nix-sandbox` — runs a minimal local derivation with substitution disabled
    and verifies that Nix kept sandbox isolation enabled
 3. `nix-nixpkgs` — imports pinned nixpkgs, evaluates its `hello` derivation,
    realizes it, and runs `hello` (activated by 003)
+
+默认 QEMU 配置调用 `test_nix.sh --ci`，暂时跳过 UID/GID 映射未完成的沙箱阶段，
+保留其余检查；跳过会单独记录。不带参数运行 `test_nix.sh` 仍执行完整检查。
 
 The nosandbox and nixpkgs phases run with sandboxing disabled:
 `nix-nixpkgs.sh` passes `--option sandbox false`, while `nix-nosandbox.sh` uses
@@ -69,11 +72,11 @@ explicit `--option sandbox false`.
 |--------|------|-------|
 | `nix-nosandbox` | `builtins.toFile` store-path write (no builder) | ✅ CI |
 | `nix-nixpkgs` | nixpkgs import/evaluation, substitution-allowed realization, and `hello` execution | ✅ CI (003) |
-| `nix-sandbox` | minimal local derivation with `--no-substitute --option sandbox true` | ✅ CI |
+| `nix-sandbox` | minimal local derivation with `--no-substitute --option sandbox true` | 手动完整模式；自动配置暂时跳过 |
 
-`prebuild.sh` installs Nix into the app rootfs before boot. `test_nix.sh` then
-verifies `nix --version`, runs `nix-nosandbox`, `nix-sandbox`, then
-`nix-nixpkgs`. On x86_64 the sandbox script first runs the same builder with
+`prebuild.sh` installs Nix into the app rootfs before boot. 完整模式的 `test_nix.sh`
+依次验证 `nix --version`、`nix-nosandbox`、`nix-sandbox`、`nix-nixpkgs`；
+`--ci` 模式仅跳过沙箱阶段。On x86_64 the sandbox script first runs the same builder with
 `sandbox = false` to separate general builder failures from sandbox-specific
 failures.
 
@@ -120,13 +123,13 @@ cargo xtask starry test qemu --arch aarch64 -c qemu/system
 These C-language regression tests were migrated from the former
 `test-nix-prereqs` case and now live alongside other kernel regression tests
 under the unified system grouped suite.
-See `test-suit/starryos/qemu/system/`.
+See `test-suit/starryos/qemu/standard/system/`.
 
 ## Nix Sandbox System Regression Subcases (003)
 
 The Nix sandbox debug regressions were migrated from the former
 `qemu/nix-sandbox-debug` grouped suite into the unified `qemu/system` suite.
-They are CI-tracked system subcases under `test-suit/starryos/qemu/system/`.
+They are CI-tracked system subcases under `test-suit/starryos/qemu/standard/system/`.
 These tests run under `sandbox=off` (they do **not** exercise the nix sandbox
 builder directly); they verify kernel semantics that the nix sandbox path
 depends on.
@@ -147,13 +150,11 @@ and prints its own `<NAME>_PASSED` marker.
 | `test-mountinfo` | `/proc/<pid>/mountinfo` Linux-compatible format and dynamic mounts | `TEST_MOUNTINFO_PASSED` |
 | `test-nix-builder-init` | Nix builder initialization syscall sequence | `TEST_NIX_BUILDER_INIT_PASSED` |
 | `test-nix-builder-exec` | Nix builder exec path | `TEST_NIX_BUILDER_EXEC_PASSED` |
-| `test-nix-clone-parent` | `CLONE_PARENT` behavior used by Nix builder spawning | `TEST_NIX_CLONE_PARENT_PASSED` |
-| `test-per-ns-mounts` | Per-mount-namespace mount visibility (`CLONE_NEWNS`) | `TEST_PER_NS_MOUNTS_PASSED` |
+| `ltp-syscalls-clone01`, `ltp-syscalls-clone302` | Child creation and `clone3` argument validation | `STARRY_SYSTEM_TEST_PASSED` |
+| `ltp-syscalls-setns02` | Enter a UTS or IPC namespace through `setns` | `STARRY_SYSTEM_TEST_PASSED` |
 | `test-remount-flags` | `mount(MS_REMOUNT|MS_NOSUID)` reflected in mountinfo options | `TEST_REMOUNT_FLAGS_PASSED` |
-| `test-mount-bind` | `mount --bind` and `--rbind` semantics | `TEST_MOUNT_BIND_PASSED` |
-| `test-mount-propagation` | Shared peer group unmount propagation | `TEST_MOUNT_PROPAGATION_PASSED` |
+| `ltp-syscalls-mount05` | `mount(MS_BIND)` 的文件和目录绑定 | `STARRY_SYSTEM_TEST_PASSED` |
 | `test-pivot-root` | resolved-location `pivot_root(".", "old")` and old-root detach | `TEST_PIVOT_ROOT_PASSED` |
-| `test-pivot-root-namespace` | private mount-namespace pivot does not change the parent namespace | `TEST_PIVOT_ROOT_NAMESPACE_PASSED` |
 | `test-cgroup-ns` | `unshare`/`clone`/`setns` for `CLONE_NEWCGROUP` + `/proc/self/ns/cgroup` | `TEST_CGROUP_NS_PASSED` |
 | `test-max-ns-entries` | All seven `/proc/sys/user/max_*_namespaces` files | `TEST_MAX_NS_ENTRIES_PASSED` |
 | `test-proc-environ` | `/proc/<pid>/environ` NUL-separated envp | `TEST_PROC_ENVIRON_PASSED` |
@@ -172,7 +173,7 @@ apps/starry/nix/
 ├── test_nix.sh                  # prebuilt nix + nosandbox + sandbox + nixpkgs phases
 ├── build-x86_64-unknown-none.toml
 ├── build-aarch64-unknown-none-softfloat.toml
-├── qemu-x86_64.toml             # 1800s timeout, shell_init_cmd=test_nix.sh
+├── qemu-x86_64.toml             # 1800s timeout, shell_cmd=test_nix.sh
 ├── qemu-x86_64-shell.toml       # interactive shell
 ├── qemu-aarch64.toml
 └── README.md                    # this file

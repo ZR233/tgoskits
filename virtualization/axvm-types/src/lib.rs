@@ -79,7 +79,10 @@ pub enum InterruptTriggerMode {
 
 /// Identifier of an interrupt line within a virtual machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IrqLineId(pub usize);
+pub struct IrqLineId(
+    /// Raw VM-local interrupt line identifier.
+    pub usize,
+);
 
 /// The maximum number of virtual CPUs supported in a virtual machine.
 pub const MAX_VCPU_NUM: usize = 64;
@@ -201,7 +204,10 @@ impl AccessWidth {
 
 /// The port number of an x86 I/O operation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Port(pub u16);
+pub struct Port(
+    /// Raw 16-bit x86 I/O port number.
+    pub u16,
+);
 
 impl Port {
     /// Creates a new [`Port`].
@@ -235,7 +241,10 @@ impl Debug for Port {
 
 /// A system register address.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub struct SysRegAddr(pub usize);
+pub struct SysRegAddr(
+    /// Raw system-register identifier, such as an x86 MSR number or AArch64 encoding.
+    pub usize,
+);
 
 impl SysRegAddr {
     /// Creates a new [`SysRegAddr`].
@@ -435,7 +444,28 @@ pub trait VmArchVcpuOps: Sized {
     /// Completes architecture-specific setup.
     fn setup(&mut self, config: Self::SetupConfig) -> VmBackendResult;
     /// Runs the vCPU until an architecture-specific VM exit.
+    ///
+    /// The caller pins the backend and masks local IRQs across this call. Guest
+    /// execution must still allow host interrupts to force an exit independently
+    /// of the guest interrupt mask. Before returning, restore the host trap
+    /// environment and complete any acknowledged host IRQ on this CPU (or
+    /// transfer its token to the interrupt controller's retained route). Leave
+    /// unacknowledged sources pending for normal host IRQ entry when the caller
+    /// restores IRQs. The returned exit must not require replaying a host IRQ
+    /// snapshot after the backend is unloaded.
     fn run(&mut self) -> VmBackendResult<Self::Exit>;
+
+    /// Runs a backend that may consume a local exit and enter the guest again.
+    ///
+    /// Each extra entry requires a fresh successful admission check. All
+    /// entries share the caller's pin, IRQ mask and guest-mode publication.
+    fn run_with_reentry(
+        &mut self,
+        _can_reenter: impl FnMut() -> bool,
+    ) -> VmBackendResult<Self::Exit> {
+        self.run()
+    }
+
     /// Binds the vCPU to the current physical CPU.
     fn bind(&mut self) -> VmBackendResult;
     /// Unbinds the vCPU from the current physical CPU.

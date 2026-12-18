@@ -58,7 +58,7 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
 
 | 类型 | 表达内容 | 不表达的内容 |
 | --- | --- | --- |
-| `MemAttributes` | Normal、PerCpu、Device、Uncached | DMA coherence 协议 |
+| `MemoryCache` | Normal、Device、Uncached | DMA coherence 协议 |
 | `PteConfig` | read/writable/executable/lower/dirty/global 与内存属性 | frame allocation policy；paddr 与 huge 由 `PageTableEntry::new_page(paddr, config, is_huge)` 参数表达 |
 | `PagingError` | NoMemory、NotMapped、alignment、conflict、hierarchy 等 | syscall errno 与 signal |
 | `axcpu::paging::MappingFlags` | 主机页表 read/write/execute/user/device/uncached 位 | 虚拟内存区域 pathname、写时复制 owner |
@@ -76,11 +76,11 @@ pub struct PteConfig {
     pub lower: bool,
     pub dirty: bool,
     pub global: bool,
-    pub mem_attr: MemAttributes,
+    pub cache: MemoryCache,
 }
 ```
 
-`MemAttributes` 使用枚举，是因为一次映射只能选择 Normal、PerCpu、Device 或 Uncached 之一。组合权限只存在于具体上下文：主机使用 `axcpu::paging::MappingFlags`，AxVM 将 `axvm_types::MappingFlags` 转换为 `PteConfig`，someboot 直接为启动映射构造 `PteConfig`。
+启动清单和 `PteConfig.cache` 共用 `kernutil::memory::MemoryCache`。逐核区使用 `Normal`。x86_64、AArch64 和 RISC-V 通过 `apply_mapping_policy()` 传递缓存和权限，拒绝将 `NoMap` 转为有效页表项。x86_64 的设备和不可缓存 RAM 采用相同的硬件编码。未启用 T-Head MAE 的 RISC-V 依赖物理内存属性确定设备类型。
 
 ## 3. 主机页表
 
@@ -134,7 +134,7 @@ pub struct PteConfig {
 
 ### 4.1 失效入口
 
-失效入口是 `TableMeta::flush(Option<VirtAddr>)`：`Some(vaddr)` 表示单地址，`None` 表示全部。`ArchPagingMeta::flush()` 转发到 `ax_cpu::asm::flush_tlb()`，即各架构的本 CPU 指令；公共层没有 scope 枚举或批量 invalidator trait。
+失效入口是 `TableMeta::flush(Option<VirtAddr>)`：`Some(vaddr)` 表示单地址，`None` 表示全部。`ArchPagingMeta::flush()` 转发到 `ax_cpu::mmu::flush_tlb()`，即各架构的本 CPU 指令；公共层没有 scope 枚举或批量 invalidator trait。
 
 | 架构 | 单地址失效 | 全量失效 | 覆盖范围 |
 | --- | --- | --- | --- |
@@ -165,11 +165,11 @@ pub struct PteConfig {
 | secondary 尚未 ready | shootdown 只作用于已 ready CPU，未 ready CPU 被跳过 | secondary 在装载 kernel root 前不运行 runtime address space |
 | secondary 调用 `mark_current_cpu_ready()` 之后 | Release 发布 ready，后续 shootdown 同步通知该 CPU | secondary 在发布 ready 前先装载 kernel root 并执行全量本地失效 |
 
-ready 状态用 Release 发布、Acquire 读取。已 ready CPU 的处理器间中断错误是不可恢复的一致性故障；尚未 ready 或已下线 CPU 返回 `CpuOffline` 时可以跳过。内核任务栈 guard 页的 shootdown（`stack-guard-page + smp + ipi`）使用同一套机制并带确认计数与超时 panic，见[栈管理](./stacks.md)。AArch64 与其他架构一样通过该软件边界选择目标 CPU；`axcpu` 不再用 `*is` TLBI 绕过 active mask。
+ready 状态用 Release 发布、Acquire 读取。已 ready CPU 的处理器间中断错误是不可恢复的一致性故障；尚未 ready 或已下线 CPU 返回 `CpuOffline` 时可以跳过。`paging` 启用的内核任务栈 guard 页 shootdown 使用同一套机制并带确认计数与超时 panic；多核构建仍必须通过 `smp` 提供 `wake-ipi`/`ax-hal/ipi`，单核只执行本地刷新，见[栈管理](./stacks.md)。AArch64 与其他架构一样通过该软件边界选择目标 CPU；`axcpu` 不再用 `*is` TLBI 绕过 active mask。
 
 ## 5. AArch64 内存属性
 
-AArch64 页表项的 `AttrIndx` 必须与对应执行级的 Memory Attribute Indirection Register（内存属性间接寄存器，MAIR）slot 完全一致。运行时布局位于 `components/axcpu/src/aarch64/paging.rs`（私有 `A64MemAttr` 枚举与 `pub(super) const MAIR_VALUE`），启动布局位于 `someboot` 的 AArch64 paging 模块；两者不建立反向 crate 依赖。
+AArch64 页表项的 `AttrIndx` 必须与对应执行级的 Memory Attribute Indirection Register（内存属性间接寄存器，MAIR）slot 完全一致。运行时布局位于 `components/axcpu/src/arch/aarch64/paging.rs`（私有 `A64MemAttr` 枚举与 `pub(super) const MAIR_VALUE`），启动布局位于 `someboot` 的 AArch64 paging 模块；两者不建立反向 crate 依赖。
 
 ### 5.1 属性槽位
 
@@ -190,11 +190,11 @@ axcpu 侧 `MAIR_VALUE` 由 `MAIR_EL1::Attr0/1/2` 字段值在 const 块中计算
 
 | 消费位置 | 使用内容 |
 | --- | --- |
-| `components/axcpu/src/aarch64/init.rs` | 写 `MAIR_EL1` |
+| `components/axcpu/src/arch/aarch64/init.rs` | 写 `MAIR_EL1` |
 | `platforms/someboot/src/arch/aarch64/el1/mod.rs` | boot EL1 MAIR（4 个 slot） |
 | `platforms/someboot/src/arch/aarch64/el2/mod.rs` | boot EL2 MAIR（4 个 slot） |
 | `platforms/someboot/src/arch/aarch64/paging/pte.rs` | boot 页表项 index encode/decode（index 0/1/2） |
-| `components/axcpu/src/aarch64/paging.rs` | Stage-1 `A64Pte` encode/decode 与 `MAIR_VALUE` |
+| `components/axcpu/src/arch/aarch64/paging.rs` | Stage-1 `A64Pte` encode/decode 与 `MAIR_VALUE` |
 
 DMA cache maintenance 不能仅靠把页表项改为 uncached 代替。coherent/streaming ownership 和同步时序属于 `dma-api` 与平台 cache adapter。
 

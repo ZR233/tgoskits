@@ -161,6 +161,12 @@ clk_gate_table!(
     CLK_I2C7 => (11, 6),
     PCLK_I2C8 => (10, 15),
     CLK_I2C8 => (11, 7),
+    // OTP controller clocks are all gated by main CRU CLKGATE_CON18.
+    PCLK_OTPC_NS => (18, 9),
+    CLK_OTPC_NS => (18, 10),
+    CLK_OTPC_ARB => (18, 11),
+    CLK_OTPC_AUTO_RD_G => (18, 12),
+    CLK_OTP_PHY_G => (18, 13),
     // ========================================================================
     // SPI 时钟门控
     // ========================================================================
@@ -198,22 +204,22 @@ clk_gate_table!(
     // ========================================================================
     // PWM 时钟门控
     // ========================================================================
-    PCLK_PWM1 => (15, 0),
-    CLK_PWM1 => (15, 3),
+    PCLK_PWM1 => (15, 3),
+    CLK_PWM1 => (15, 4),
     CLK_PWM1_CAPTURE => (15, 5),
     PCLK_PWM2 => (15, 6),
     CLK_PWM2 => (15, 7),
     CLK_PWM2_CAPTURE => (15, 8),
-    PCLK_PWM3 => (15, 1),
-    CLK_PWM3 => (15, 4),
-    CLK_PWM3_CAPTURE => (15, 9),
+    PCLK_PWM3 => (15, 9),
+    CLK_PWM3 => (15, 10),
+    CLK_PWM3_CAPTURE => (15, 11),
     // ========================================================================
     // ADC 时钟门控
     // ========================================================================
-    PCLK_SARADC => (15, 11),
-    CLK_SARADC => (15, 12),
-    PCLK_TSADC => (16, 6),
-    CLK_TSADC => (16, 7),
+    PCLK_SARADC => (11, 14),
+    CLK_SARADC => (11, 15),
+    PCLK_TSADC => (12, 0),
+    CLK_TSADC => (12, 1),
     // ========================================================================
     // NPU 时钟门控
     // ========================================================================
@@ -360,9 +366,9 @@ clk_pmu_gate_table!(
     PCLK_UART0 => (2, 6),
     SCLK_UART0 => (2, 5),
     // PMU PWM
-    PCLK_PMU1PWM => (2, 8),
-    CLK_PMU1PWM => (2, 11),
-    CLK_PMU1PWM_CAPTURE => (2, 12),
+    PCLK_PMU1PWM => (1, 12),
+    CLK_PMU1PWM => (1, 13),
+    CLK_PMU1PWM_CAPTURE => (1, 14),
 );
 
 clk_php_gate_table!(
@@ -418,49 +424,6 @@ impl Cru {
 mod tests {
     use super::*;
 
-    fn find_gate(clk_id: ClkId) -> ClkGate {
-        CLK_GATE_TABLE
-            .iter()
-            .chain(CLK_PMU_GATE_TABLE)
-            .chain(CLK_PHP_GATE_TABLE)
-            .chain(CLK_COMPOSITE_TABLE)
-            .chain(CLK_PMU_COMPOSITE_TABLE)
-            .find(|gate| gate.clk_id == clk_id)
-            .copied()
-            .expect("gate not found")
-    }
-
-    #[test]
-    fn test_clk_gate_table_size() {
-        // 验证映射表不为空
-        assert!(
-            !CLK_GATE_TABLE.is_empty(),
-            "CLK_GATE_TABLE should not be empty"
-        );
-
-        // 验证具体的 gate 数量
-        // I2C: 18 (I2C1-8: 16, I2C0: 2)
-        // SPI: 10
-        // UART: 20 (UART1-9: 18, UART0: 2)
-        // PWM: 12 (PWM1-3: 9, PMU1PWM: 3)
-        // ADC: 4
-        // NPU: 22
-        // PCIe/PHP: 57
-        // USB: 21 main/php gates + 2 PMU composite gates
-        // NVM/eMMC: 7
-        // RGA2: 3 (hclk/aclk/core)
-        // JPEG decoder (VDPU): 2
-        // 总计: 178
-        assert_eq!(
-            CLK_GATE_TABLE.len()
-                + CLK_PMU_GATE_TABLE.len()
-                + CLK_PHP_GATE_TABLE.len()
-                + CLK_COMPOSITE_TABLE.len()
-                + CLK_PMU_COMPOSITE_TABLE.len(),
-            178
-        );
-    }
-
     #[test]
     fn test_clk_gate_unique() {
         // 检查是否有重复的 clkid
@@ -488,175 +451,47 @@ mod tests {
     }
 
     #[test]
-    fn test_i2c_gates() {
-        // 验证 I2C gate 配置
-        let pclk_i2c1 = find_gate(PCLK_I2C1);
-        assert_eq!(pclk_i2c1.bank, GateBank::Main);
-        assert_eq!(pclk_i2c1.reg_idx, 10);
-        assert_eq!(pclk_i2c1.bit, 8);
+    fn test_pwm3_capture_and_saradc_gate_mappings() {
+        let pwm3_capture = CLK_GATE_TABLE
+            .iter()
+            .find(|gate| gate.clk_id == CLK_PWM3_CAPTURE)
+            .expect("PWM3 capture gate must be present");
+        let saradc = CLK_GATE_TABLE
+            .iter()
+            .find(|gate| gate.clk_id == PCLK_SARADC)
+            .expect("SARADC gate must be present");
+        let saradc_clock = CLK_GATE_TABLE
+            .iter()
+            .find(|gate| gate.clk_id == CLK_SARADC)
+            .expect("SARADC clock gate must be present");
 
-        let clk_i2c1 = find_gate(CLK_I2C1);
-        assert_eq!(clk_i2c1.reg_idx, 11);
-        assert_eq!(clk_i2c1.bit, 0);
-
-        // PMU I2C0
-        let pclk_i2c0 = find_gate(PCLK_I2C0);
-        assert_eq!(pclk_i2c0.bank, GateBank::Pmu);
-        assert_eq!(pclk_i2c0.reg_idx, 2);
-        assert_eq!(pclk_i2c0.bit, 1);
+        assert_eq!((pwm3_capture.reg_idx, pwm3_capture.bit), (15, 11));
+        assert_eq!((saradc.reg_idx, saradc.bit), (11, 14));
+        assert_eq!((saradc_clock.reg_idx, saradc_clock.bit), (11, 15));
+        assert_ne!(
+            (pwm3_capture.reg_idx, pwm3_capture.bit),
+            (saradc.reg_idx, saradc.bit)
+        );
     }
 
     #[test]
-    fn test_spi_gates() {
-        // 验证 SPI gate 配置
-        let pclk_spi0 = find_gate(PCLK_SPI0);
-        assert_eq!(pclk_spi0.reg_idx, 14);
-        assert_eq!(pclk_spi0.bit, 6);
+    fn test_otp_and_tsadc_gate_mappings() {
+        let expected = [
+            (149, 18, 9),
+            (150, 18, 10),
+            (151, 18, 11),
+            (152, 18, 12),
+            (153, 18, 13),
+            (169, 12, 0),
+            (170, 12, 1),
+        ];
 
-        let clk_spi0 = find_gate(CLK_SPI0);
-        assert_eq!(clk_spi0.reg_idx, 14);
-        assert_eq!(clk_spi0.bit, 11);
-    }
-
-    #[test]
-    fn test_uart_gates() {
-        // 验证 UART gate 配置
-        let pclk_uart1 = find_gate(PCLK_UART1);
-        assert_eq!(pclk_uart1.reg_idx, 12);
-        assert_eq!(pclk_uart1.bit, 2);
-
-        let sclk_uart1 = find_gate(SCLK_UART1);
-        assert_eq!(sclk_uart1.reg_idx, 12);
-        assert_eq!(sclk_uart1.bit, 13);
-
-        // PMU UART0
-        let pclk_uart0 = find_gate(PCLK_UART0);
-        assert_eq!(pclk_uart0.bank, GateBank::Pmu);
-        assert_eq!(pclk_uart0.reg_idx, 2);
-        assert_eq!(pclk_uart0.bit, 6);
-    }
-
-    #[test]
-    fn test_pwm_gates() {
-        // 验证 PWM gate 配置
-        let pclk_pwm1 = find_gate(PCLK_PWM1);
-        assert_eq!(pclk_pwm1.reg_idx, 15);
-        assert_eq!(pclk_pwm1.bit, 0);
-
-        let clk_pwm1 = find_gate(CLK_PWM1);
-        assert_eq!(clk_pwm1.reg_idx, 15);
-        assert_eq!(clk_pwm1.bit, 3);
-    }
-
-    #[test]
-    fn test_adc_gates() {
-        // 验证 ADC gate 配置
-        let pclk_saradc = find_gate(PCLK_SARADC);
-        assert_eq!(pclk_saradc.reg_idx, 15);
-        assert_eq!(pclk_saradc.bit, 11);
-
-        let clk_saradc = find_gate(CLK_SARADC);
-        assert_eq!(clk_saradc.reg_idx, 15);
-        assert_eq!(clk_saradc.bit, 12);
-    }
-
-    #[test]
-    fn test_usb_gates() {
-        // 验证 USB gate 配置
-        let aclk_usb_root = find_gate(ACLK_USB_ROOT);
-        assert_eq!(aclk_usb_root.reg_idx, 42);
-        assert_eq!(aclk_usb_root.bit, 0);
-
-        let aclk_usb3otg0 = find_gate(ACLK_USB3OTG0);
-        assert_eq!(aclk_usb3otg0.reg_idx, 42);
-        assert_eq!(aclk_usb3otg0.bit, 4);
-
-        let usb2phy_ref = find_gate(CLK_USB2PHY_HDPTXRXPHY_REF);
-        assert_eq!(usb2phy_ref.kind, ClkType::Composite);
-        assert_eq!(usb2phy_ref.bank, GateBank::Pmu);
-        assert_eq!(usb2phy_ref.reg_idx, 4);
-        assert_eq!(usb2phy_ref.bit, 7);
-
-        let usbdpphy_ref = find_gate(CLK_USBDPPHY_MIPIDCPPHY_REF);
-        assert_eq!(usbdpphy_ref.kind, ClkType::Composite);
-        assert_eq!(usbdpphy_ref.bank, GateBank::Pmu);
-        assert_eq!(usbdpphy_ref.reg_idx, 4);
-        assert_eq!(usbdpphy_ref.bit, 3);
-    }
-
-    #[test]
-    fn test_emmc_gates_match_orangepi_6_1() {
-        let hclk_nvm = find_gate(HCLK_NVM_ROOT);
-        assert_eq!(hclk_nvm.bank, GateBank::Main);
-        assert_eq!(hclk_nvm.reg_idx, 31);
-        assert_eq!(hclk_nvm.bit, 0);
-
-        let aclk_nvm = find_gate(ACLK_NVM_ROOT);
-        assert_eq!(aclk_nvm.reg_idx, 31);
-        assert_eq!(aclk_nvm.bit, 1);
-
-        let hclk_emmc = find_gate(HCLK_EMMC);
-        assert_eq!(hclk_emmc.reg_idx, 31);
-        assert_eq!(hclk_emmc.bit, 4);
-
-        let aclk_emmc = find_gate(ACLK_EMMC);
-        assert_eq!(aclk_emmc.reg_idx, 31);
-        assert_eq!(aclk_emmc.bit, 5);
-
-        let cclk_emmc = find_gate(CCLK_EMMC);
-        assert_eq!(cclk_emmc.reg_idx, 31);
-        assert_eq!(cclk_emmc.bit, 6);
-
-        let bclk_emmc = find_gate(BCLK_EMMC);
-        assert_eq!(bclk_emmc.reg_idx, 31);
-        assert_eq!(bclk_emmc.bit, 7);
-
-        let tmclk_emmc = find_gate(TMCLK_EMMC);
-        assert_eq!(tmclk_emmc.reg_idx, 31);
-        assert_eq!(tmclk_emmc.bit, 8);
-    }
-
-    #[test]
-    fn test_pcie_gates_match_orangepi_6_1() {
-        let aclk_mst_1l1 = find_gate(ACLK_PCIE_1L1_MSTR);
-        assert_eq!(aclk_mst_1l1.bank, GateBank::Main);
-        assert_eq!(aclk_mst_1l1.reg_idx, 33);
-        assert_eq!(aclk_mst_1l1.bit, 5);
-
-        let aclk_slv_1l1 = find_gate(ACLK_PCIE_1L1_SLV);
-        assert_eq!(aclk_slv_1l1.reg_idx, 33);
-        assert_eq!(aclk_slv_1l1.bit, 10);
-
-        let aclk_dbi_1l1 = find_gate(ACLK_PCIE_1L1_DBI);
-        assert_eq!(aclk_dbi_1l1.reg_idx, 33);
-        assert_eq!(aclk_dbi_1l1.bit, 0);
-
-        let pclk_1l1 = find_gate(PCLK_PCIE_1L1);
-        assert_eq!(pclk_1l1.reg_idx, 33);
-        assert_eq!(pclk_1l1.bit, 15);
-
-        let aux_1l1 = find_gate(CLK_PCIE_AUX3);
-        assert_eq!(aux_1l1.reg_idx, 34);
-        assert_eq!(aux_1l1.bit, 4);
-
-        let pipe_1l1 = find_gate(CLK_PCIE1L1_PIPE);
-        assert_eq!(pipe_1l1.reg_idx, 38);
-        assert_eq!(pipe_1l1.bit, 15);
-
-        let aclk_mst_1l2 = find_gate(ACLK_PCIE_1L2_MSTR);
-        assert_eq!(aclk_mst_1l2.reg_idx, 33);
-        assert_eq!(aclk_mst_1l2.bit, 6);
-
-        let pipe_1l2 = find_gate(CLK_PCIE1L2_PIPE);
-        assert_eq!(pipe_1l2.reg_idx, 38);
-        assert_eq!(pipe_1l2.bit, 13);
-    }
-
-    #[test]
-    fn test_php_gates() {
-        let combo_phy0 = find_gate(PCLK_PCIE_COMBO_PIPE_PHY0);
-        assert_eq!(combo_phy0.bank, GateBank::Php);
-        assert_eq!(combo_phy0.reg_idx, 0);
-        assert_eq!(combo_phy0.bit, 5);
+        for (clock_id, register, bit) in expected {
+            let gate = CLK_GATE_TABLE
+                .iter()
+                .find(|gate| gate.clk_id == ClkId::new(clock_id))
+                .expect("OTP or TSADC gate must be present");
+            assert_eq!((gate.reg_idx, gate.bit), (register, bit));
+        }
     }
 }

@@ -1,4 +1,20 @@
 :root {
+  --site-content-width: 80vw;
+  --site-hero-height: calc(100svh - var(--ifm-navbar-height));
+  --site-hero-padding: clamp(2rem, 4vw, 4rem);
+  --site-section-space: clamp(3rem, 5vw, 5rem);
+  --site-layout-gap: clamp(1.5rem, 3vw, 4rem);
+  --site-hero-title-size: clamp(2.25rem, 3vw, 3.5rem);
+  --site-section-title-size: clamp(1.8rem, 2.5vw, 2.6rem);
+  --site-line-height: 1.8;
+  --site-control-radius: 8px;
+  --site-card-radius: 16px;
+  --site-accent: var(--ifm-color-primary);
+  --site-on-accent: #fff;
+  --site-text: var(--ifm-font-color-base);
+  --site-muted: var(--ifm-color-emphasis-700);
+  --site-surface: var(--ifm-background-surface-color);
+  --site-border: var(--ifm-color-emphasis-200);
   --ifm-color-primary: #0f766e;
   --ifm-color-primary-dark: #0d635d;
   --ifm-color-primary-darker: #0c5d58;
@@ -11,6 +27,7 @@
 }
 
 html[data-theme='dark'] {
+  --site-on-accent: #112d26;
   --ifm-color-primary: #5eead4;
   --ifm-color-primary-dark: #2dd4bf;
   --ifm-color-primary-darker: #14b8a6;
@@ -20,10 +37,119 @@ html[data-theme='dark'] {
   --ifm-color-primary-lightest: #ccfbf1;
 }
 
+/* Benchmark page: status colours and chart series colours, per theme. */
+:root {
+  --bench-surface: var(--ifm-background-surface-color);
+  --bench-sunken: #f6f8fa;
+  --bench-border: var(--site-border);
+  --bench-border-strong: var(--ifm-color-emphasis-300);
+  --bench-muted: var(--site-muted);
+  --bench-page: #ffffff;
+  --bench-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 28px -24px rgba(15, 23, 42, 0.3);
+  --bench-accent-soft: color-mix(in srgb, var(--site-accent) 10%, transparent);
+  --bench-grid: #e2e8f0;
+  --bench-improved: #15803d;
+  --bench-improved-soft: #ecfdf5;
+  --bench-improved-border: #a7f3d0;
+  --bench-watch: #b45309;
+  --bench-watch-soft: #fffbeb;
+  --bench-watch-border: #fde68a;
+  --bench-regressed: #b91c1c;
+  --bench-regressed-soft: #fef2f2;
+  --bench-regressed-border: #fecaca;
+  /* "No change" is quiet, so it is a light grey; its text keeps a darker
+     grey so badges and numbers stay readable. "Absent" is the lightest grey:
+     nothing was measured. */
+  --bench-stable: #94a3b8;
+  --bench-stable-text: #64748b;
+  --bench-stable-soft: #f8fafc;
+  --bench-stable-border: #cbd5e1;
+  --bench-neutral: #cbd5e1;
+  --bench-neutral-text: #6b7280;
+  --bench-neutral-soft: #f8fafc;
+  --bench-neutral-border: #cbd5e1;
+  --bench-series-1: #0f766e;
+  /* Reference line of another system, e.g. rust-shyper. */
+  --bench-compare: #7c3aed;
+  --bench-series-2: #4338ca;
+  --bench-series-3: #0284c7;
+  --bench-series-4: #7c3aed;
+  --bench-series-5: #c026d3;
+  --bench-series-6: #ea580c;
+  --bench-series-7: #475569;
+  --bench-series-8: #65a30d;
+}
+
+html[data-theme='dark'] {
+  --bench-sunken: #161b22;
+  --bench-border: #2b313a;
+  --bench-border-strong: #3d4550;
+  --bench-page: #1b1b1d;
+  --bench-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 14px 30px -24px rgba(0, 0, 0, 0.8);
+  --bench-accent-soft: color-mix(in srgb, var(--site-accent) 16%, transparent);
+  --bench-grid: #262c35;
+  --bench-improved: #4ade80;
+  --bench-improved-soft: rgba(74, 222, 128, 0.12);
+  --bench-improved-border: rgba(74, 222, 128, 0.35);
+  --bench-watch: #fbbf24;
+  --bench-watch-soft: rgba(251, 191, 36, 0.12);
+  --bench-watch-border: rgba(251, 191, 36, 0.35);
+  --bench-regressed: #f87171;
+  --bench-regressed-soft: rgba(248, 113, 113, 0.12);
+  --bench-regressed-border: rgba(248, 113, 113, 0.35);
+  --bench-stable: #8b98a9;
+  --bench-stable-text: #cbd5e1;
+  --bench-stable-soft: rgba(154, 166, 181, 0.14);
+  --bench-stable-border: rgba(154, 166, 181, 0.35);
+  --bench-neutral: #cbd5e1;
+  --bench-neutral-text: #9ca3af;
+  --bench-neutral-soft: rgba(203, 213, 225, 0.12);
+  --bench-neutral-border: rgba(203, 213, 225, 0.3);
+  --bench-series-1: #2dd4bf;
+  --bench-compare: #a78bfa;
+  --bench-series-2: #818cf8;
+  --bench-series-3: #38bdf8;
+  --bench-series-4: #a78bfa;
+  --bench-series-5: #e879f9;
+  --bench-series-6: #fb923c;
+  --bench-series-7: #94a3b8;
+  --bench-series-8: #a3e635;
+}
+
 .navbar__brand {
   gap: 0.5rem;
 }
 
 .markdown img {
   border-radius: 12px;
+}
+
+/* Infima's vertical avatar leaves no row gap, which puts the name against the portrait. */
+.contributor-card .avatar--vertical {
+  row-gap: 0.75rem;
+}
+
+/* Custom landing pages share a fluid desktop canvas without widening document columns. */
+.site-showcase .container {
+  width: var(--site-content-width);
+  max-width: none;
+}
+
+@media (max-width: 1199px) {
+  :root { --site-content-width: calc(100% - 2rem); }
+}
+
+/* Shared image/copy policy: natural text height, bounded artwork, no forced text stretching. */
+[data-visual-pair] {
+  --visual-target-height: min(var(--visual-copy-height, 640px), 850px);
+}
+[data-visual-copy] { min-height: 0; }
+
+.site-showcase :is(a, button, input, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--site-accent);
+  outline-offset: 4px;
+}
+@media (max-width: 1100px) {
+  [data-visual-pair] { --visual-target-height: 640px; }
+  [data-visual-pair] > [data-visual-copy] { grid-column: auto; grid-row: auto; }
 }

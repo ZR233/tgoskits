@@ -8,6 +8,12 @@ use crate::{
 const MAX_DEVICE: u8 = 31;
 const MAX_FUNCTION: u8 = 7;
 
+/// Enumerates endpoints on the requested bus range.
+///
+/// When `range` is `None`, buses `0..0x100` are scanned. Bridge secondary and
+/// subordinate numbers may be reprogrammed and BARs may be allocated through
+/// the controller allocator. The returned iterator mutably borrows `controller`
+/// until it is dropped.
 pub fn enumerate_by_controller<'a>(
     controller: &'a mut PcieController,
     range: Option<core::ops::Range<usize>>,
@@ -15,16 +21,32 @@ pub fn enumerate_by_controller<'a>(
     enumerate_by_controller_with_info(controller, range).map(|item| item.endpoint)
 }
 
+/// Enumerates endpoints and returns each endpoint's swizzled legacy INTx route.
+///
+/// Uses the same range, bridge reprogramming, BAR allocation, and borrow
+/// semantics as [`enumerate_by_controller`].
 pub fn enumerate_by_controller_with_info<'a>(
     controller: &'a mut PcieController,
     range: Option<core::ops::Range<usize>>,
+) -> impl Iterator<Item = EnumeratedEndpoint> + 'a {
+    enumerate_by_controller_skipping(controller, range, |_| false)
+}
+
+/// Enumerates endpoints while leaving claimed functions' BARs intact.
+/// Bridge traversal and multifunction discovery still use all headers.
+pub fn enumerate_by_controller_skipping<'a>(
+    controller: &'a mut PcieController,
+    range: Option<core::ops::Range<usize>>,
+    skip_endpoint: impl FnMut(PciAddress) -> bool + 'a,
 ) -> impl Iterator<Item = EnumeratedEndpoint> + 'a {
     let range = range.unwrap_or(0..0x100);
 
     PciIterator {
         root: controller,
+        skip_endpoint,
         segment: 0,
         bus_max: (range.end - 1) as _,
+        next_bus: range.start + 1,
         function: 0,
         is_mulitple_function: false,
         is_finish: false,
@@ -32,30 +54,39 @@ pub fn enumerate_by_controller_with_info<'a>(
     }
 }
 
+/// One enumerated endpoint and its optional root-bus legacy INTx route.
 #[derive(Debug)]
 pub struct EnumeratedEndpoint {
+    /// Decoded endpoint configuration space and BAR resources.
     pub endpoint: Endpoint,
+    /// Legacy INTx route at the root bus, or `None` when no valid pin exists.
     pub intx_route: Option<PciIntxRoute>,
 }
 
+/// Legacy INTx interrupt route after PCI bridge pin swizzling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PciIntxRoute {
+    /// Device number of the top-level function on the root bus.
     pub root_device: u8,
+    /// Function number of the top-level function on the root bus.
     pub root_function: u8,
+    /// Swizzled interrupt pin in `1..=4` (`INTA` through `INTD`).
     pub root_pin: u8,
 }
 
-pub(crate) struct PciIterator<'a> {
+struct PciIterator<'a, F> {
     root: &'a mut PcieController,
+    skip_endpoint: F,
     segment: u16,
     stack: Vec<Bridge>,
     bus_max: u8,
+    next_bus: usize,
     function: u8,
     is_mulitple_function: bool,
     is_finish: bool,
 }
 
-impl<'a> Iterator for PciIterator<'a> {
+impl<F: FnMut(PciAddress) -> bool> Iterator for PciIterator<'_, F> {
     type Item = EnumeratedEndpoint;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -87,7 +118,7 @@ impl<'a> Iterator for PciIterator<'a> {
     }
 }
 
-impl<'a> PciIterator<'a> {
+impl<F: FnMut(PciAddress) -> bool> PciIterator<'_, F> {
     fn get_current_valid(&mut self) -> Option<PciConfigSpace> {
         let address = self.address();
         let header_base = PciHeaderBase::new(self.root, address)?;
@@ -95,6 +126,9 @@ impl<'a> PciIterator<'a> {
 
         match header_base.header_type() {
             pci_types::HeaderType::Endpoint => {
+                if (self.skip_endpoint)(address) {
+                    return None;
+                }
                 let bl = self.root.bar_allocator.as_mut();
                 let ep = Endpoint::new(header_base, bl);
                 Some(PciConfigSpace::Endpoint(ep))
@@ -102,17 +136,11 @@ impl<'a> PciIterator<'a> {
             pci_types::HeaderType::PciPciBridge => {
                 let mut bridge = PciPciBridge::new(header_base);
                 let primary_bus = address.bus();
-                let secondary_bus;
-
-                if let Some(parent) = self.stack.last_mut() {
-                    if parent.bridge.subordinate_bus_number() == self.bus_max {
-                        return None;
-                    }
-
-                    secondary_bus = parent.bridge.subordinate_bus_number() + 1;
-                } else {
-                    panic!("no parent");
+                if self.next_bus > usize::from(self.bus_max) {
+                    return None;
                 }
+                let secondary_bus = self.next_bus as u8;
+                self.next_bus += 1;
                 let subordinate_bus = secondary_bus;
                 bridge.update_bus_number(|mut bus| {
                     bus.primary = primary_bus;

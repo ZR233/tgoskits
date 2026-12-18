@@ -17,7 +17,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
-use ax_sync::SpinLock;
+use ax_sync::RawSpinLock;
 use ax_task::{sched::CpuSet, sync::WaitQueue};
 use irq_framework::IrqId;
 use rd_net::{
@@ -25,9 +25,21 @@ use rd_net::{
     WifiLinkPolicy, WifiTransaction,
 };
 
-pub use self::state::NetQueueStats;
+pub use self::state::{NetQueueIdentity, NetQueueStats};
 use self::{executor::*, notify::QueueNotification, spsc::*, state::PollGroupState};
-use crate::device::{EthernetFramePort, EthernetFramePortList};
+pub use crate::observe::{
+    QueueBackpressureObserver, QueueBackpressureReason, QueueBackpressureReport,
+    QueueBackpressureStage, QueuePollObserver, QueuePollOutcome, QueuePollReport,
+    QueueRearmObserver, QueueRearmOutcome, QueueRearmReport, RxPublishObserver, RxPublishReport,
+    TxSubmitObserver, TxSubmitReport, install_queue_backpressure_observer,
+    install_queue_poll_observer, install_queue_rearm_observer, install_rx_publish_observer,
+    install_tx_submit_observer, publish_queue_backpressure_gate, publish_queue_poll_gate,
+    publish_queue_rearm_gate, publish_rx_publish_gate, publish_tx_submit_gate,
+};
+use crate::{
+    config::InterfaceId,
+    device::{EthernetFramePort, EthernetFramePortList},
+};
 
 const QUEUE_BUDGET: usize = 64;
 const CPU_ROUND_BUDGET: usize = 256;
@@ -53,14 +65,14 @@ const STATUS_FAILED: u8 = 2;
 const STATUS_EMPTY: u8 = 3;
 
 struct WifiCommandCompletion {
-    result: SpinLock<Option<Result<(), NetError>>>,
+    result: RawSpinLock<Option<Result<(), NetError>>>,
     wait: WaitQueue,
 }
 
 impl WifiCommandCompletion {
     fn new() -> Self {
         Self {
-            result: SpinLock::new(None),
+            result: RawSpinLock::new(None),
             wait: WaitQueue::new(),
         }
     }
@@ -86,14 +98,14 @@ struct WifiControlRequest {
 }
 
 struct WifiControlQueue {
-    requests: SpinLock<VecDeque<WifiControlRequest>>,
+    requests: RawSpinLock<VecDeque<WifiControlRequest>>,
     stopped: AtomicBool,
 }
 
 impl WifiControlQueue {
     fn new() -> Self {
         Self {
-            requests: SpinLock::new(VecDeque::with_capacity(WIFI_CONTROL_QUEUE_CAPACITY)),
+            requests: RawSpinLock::new(VecDeque::with_capacity(WIFI_CONTROL_QUEUE_CAPACITY)),
             stopped: AtomicBool::new(false),
         }
     }
@@ -167,22 +179,50 @@ impl WifiRuntimeHandle {
 /// Runtime initialization or lifecycle error.
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkRuntimeError {
+    /// [`NetworkQueueRuntime::shutdown`] was called after shutdown had already
+    /// started.
+    #[error("network shutdown has already started")]
+    ShutdownAlreadyStarted,
+    /// A queue executor worker could not be joined during shutdown.
+    #[error("network worker could not be joined: {0}")]
+    WorkerJoin(
+        /// Underlying task join error.
+        ax_task::thread::TaskError,
+    ),
+    /// IRQ callbacks could not be confirmed quiescent, so backing resources
+    /// remain quarantined.
+    #[error("network IRQ callbacks could not be synchronized")]
+    IrqShutdownUnconfirmed,
+    /// Device DMA shutdown could not be confirmed, so backing resources remain
+    /// quarantined.
+    #[error("network device DMA shutdown was not confirmed")]
+    DmaShutdownUnconfirmed,
+    /// Prepared device parts were inconsistent with their IRQ bindings or no
+    /// active owner CPU was available.
     #[error("network device parts are inconsistent with their IRQ bindings")]
     InvalidTopology,
+    /// A queue executor could not be pinned to the specified owner CPU.
     #[error("network queue executor could not be pinned to CPU {0}")]
     WorkerAffinity(usize),
+    /// Spawning a queue executor failed for one owner CPU.
     #[error("network queue executor for CPU {cpu} could not be spawned: {source}")]
     WorkerSpawn {
+        /// Owner CPU whose executor could not be spawned.
         cpu: usize,
         #[source]
+        /// Underlying thread creation error.
         source: ax_task::thread::TaskError,
     },
+    /// Device queue initialization failed.
     #[error("network queue initialization failed: {0}")]
     QueueInit(NetError),
+    /// Registering a fixed-affinity IRQ action failed.
     #[error("network IRQ registration failed: {0}")]
     IrqRegistration(#[from] PinnedNetIrqError),
+    /// Device DMA setup or ownership preparation failed.
     #[error("network DMA setup failed: {0}")]
     Device(#[from] NetError),
+    /// Secure Wi-Fi startup could not obtain required entropy.
     #[error("secure Wi-Fi startup entropy failed: {0}")]
     StartupEntropy(#[from] crate::NetError),
 }
@@ -190,15 +230,21 @@ pub enum NetworkRuntimeError {
 /// Resolved driver source-id to physical IRQ mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResolvedNetIrqSource {
+    /// Driver-side identifier for this interrupt source.
     pub source_id: NetIrqSourceId,
+    /// Platform interrupt identifier bound to `source_id`.
     pub irq: IrqId,
 }
 
 /// One prepared device and its complete, resolved IRQ source map.
 pub struct NetworkDeviceInput {
+    /// Public device name used for logs, routing, and IRQ action naming.
     pub name: String,
+    /// Prepared driver queues, control endpoints, and DMA-owned parts.
     pub device: PreparedNetDevice,
+    /// Complete mapping from driver source IDs to physical interrupt IDs.
     pub irq_sources: Vec<ResolvedNetIrqSource>,
+    /// Protocol-side transmit backpressure policy for this device.
     pub tx_queue_discipline: TxQueueDiscipline,
 }
 
@@ -208,14 +254,20 @@ pub enum TxQueueDiscipline {
     /// Submit directly to the device and return `Again` when it is busy.
     NoQueue,
     /// Retain frames in submission order while the device is busy.
-    Fifo { max_frames: NonZeroUsize },
+    Fifo {
+        /// Maximum number of frames retained while the device is busy.
+        max_frames: NonZeroUsize,
+    },
 }
 
 /// Result of a bounded hard-IRQ callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinnedNetIrqOutcome {
+    /// The interrupt did not belong to this action.
     Unhandled,
+    /// The action handled the interrupt without requesting a task wake.
     Handled,
+    /// The action handled the interrupt and scheduled work requiring a wake.
     Wake,
 }
 
@@ -225,12 +277,14 @@ pub struct PinnedNetIrqAction {
 }
 
 impl PinnedNetIrqAction {
+    /// Wraps a move-only hard-IRQ callback for registration with an OS adapter.
     pub fn new(handler: impl FnMut() -> PinnedNetIrqOutcome + Send + 'static) -> Self {
         Self {
             handler: Box::new(handler),
         }
     }
 
+    /// Runs the installed callback once and returns its interrupt classification.
     pub fn run(&mut self) -> PinnedNetIrqOutcome {
         (self.handler)()
     }
@@ -239,25 +293,37 @@ impl PinnedNetIrqAction {
 /// OS-specific fixed-affinity IRQ registration error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PinnedNetIrqError {
+    /// The interrupt identifier or owner CPU is invalid.
     #[error("invalid network IRQ or owner CPU")]
     Invalid,
+    /// The requested fixed affinity conflicts with an existing shared action.
     #[error("network IRQ affinity conflicts with an existing shared action")]
     AffinityConflict,
+    /// The platform cannot route this interrupt with fixed CPU affinity.
     #[error("fixed network IRQ routing is unsupported")]
     Unsupported,
+    /// The platform rejected the IRQ operation for another reason.
     #[error("network IRQ operation failed")]
     Other,
 }
 
 /// Move-only registration lease.  It is created disabled.
 pub trait PinnedNetIrqRegistration: Send + Sync + 'static {
+    /// Returns the fixed CPU that owns this interrupt registration.
     fn owner_cpu(&self) -> usize;
+    /// Enables IRQ delivery to the registered action.
     fn enable(&self) -> Result<(), PinnedNetIrqError>;
+    /// Masks IRQ delivery and waits until no callback can still be running.
     fn disable_and_synchronize(&self) -> Result<(), PinnedNetIrqError>;
 }
 
 /// OS adapter that accepts fixed affinity only.
 pub trait PinnedNetIrqRegistrar: Sync {
+    /// Registers `action` for `irq` on `owner_cpu` and returns a disabled lease.
+    ///
+    /// The adapter must reject requests that cannot be routed exclusively to
+    /// `owner_cpu`; the caller enables the returned lease after startup state
+    /// is fully published.
     fn register(
         &self,
         name: String,
@@ -280,8 +346,25 @@ struct RegisteredEndpoint {
     shared: Arc<PollGroupState>,
 }
 
+/// Read-only view of one poll group: its identity, the interface its device is
+/// published as, and its counters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetQueueSnapshot {
+    /// Identity fixed when the group was built.
+    pub identity: NetQueueIdentity,
+    /// Interface the group's device is published as.  The binding happens
+    /// before the runtime becomes reachable, so a published runtime reports
+    /// `Some` for every group; only a runtime that is still under
+    /// construction reports `None`.
+    pub interface: Option<InterfaceId>,
+    /// Counters of the group, read field by field; see [`NetQueueStats`] for
+    /// what that does and does not guarantee.
+    pub stats: NetQueueStats,
+}
+
 /// Live queue runtime.  Dropping it masks IRQs before stopping executors.
 pub struct NetworkQueueRuntime {
+    shutdown_started: bool,
     registrations: Vec<Box<dyn PinnedNetIrqRegistration>>,
     executors: Vec<ExecutorLease>,
     group_states: Vec<Arc<PollGroupState>>,
@@ -289,6 +372,9 @@ pub struct NetworkQueueRuntime {
     wifi_handles: Vec<WifiRuntimeHandle>,
     initial_wifi_policies: Vec<(usize, WifiLinkPolicy)>,
     device_index_map: Vec<Option<usize>>,
+    /// Interfaces of the published devices, in published order; empty until
+    /// [`NetworkQueueRuntime::bind_published_interfaces`] runs.
+    published_interfaces: Vec<InterfaceId>,
     protocol_owner_cpu: usize,
 }
 
@@ -300,15 +386,77 @@ impl NetworkQueueRuntime {
             .expect("published network port must have a discovery order")
     }
 
+    /// Returns the CPU pinned to the single protocol executor.
     pub fn protocol_owner_cpu(&self) -> usize {
         self.protocol_owner_cpu
     }
 
-    pub fn stats(&self) -> Vec<NetQueueStats> {
+    /// Returns one snapshot per surviving poll group, currently in the order
+    /// the groups were built.  The order is not a contract: identify a group
+    /// by its [`NetQueueIdentity`] rather than by position.
+    pub fn queue_snapshots(&self) -> Vec<NetQueueSnapshot> {
         self.group_states
             .iter()
-            .map(|state| state.stats.snapshot(state.owner_cpu))
+            .map(|state| NetQueueSnapshot {
+                identity: state.identity,
+                interface: self.interface_of(state.identity.discovery_order),
+                stats: state.stats.snapshot(),
+            })
             .collect()
+    }
+
+    /// Resolves the interface of the device a group belongs to.  A device that
+    /// was not published, or a runtime that has not bound its interfaces yet,
+    /// has no interface to report.
+    ///
+    /// The lookups stay tolerant rather than panicking: a diagnostic read must
+    /// not be able to take the kernel down.  A binding that does not match the
+    /// published devices is a caller contract violation, checked by
+    /// `bind_published_interfaces` in debug builds.
+    fn interface_of(&self, discovery_order: usize) -> Option<InterfaceId> {
+        let published_order = (*self.device_index_map.get(discovery_order)?)?;
+        self.published_interfaces.get(published_order).copied()
+    }
+
+    /// Applies a receive filtering mode to the published interface `id`.
+    ///
+    /// The request is routed to that interface's own control endpoint, so the
+    /// capability and register window belong to the exact device bound to the
+    /// interface: no probe-order or name lookup can flip the filter on another
+    /// port. A driver without an address-filter control reports
+    /// [`NetError::NotSupported`]; the caller may then try another interface.
+    pub fn set_interface_rx_mode(
+        &mut self,
+        id: InterfaceId,
+        mode: rd_net::NetRxMode,
+    ) -> Result<(), NetError> {
+        let published_order = self
+            .published_interfaces
+            .iter()
+            .position(|interface| *interface == id)
+            .ok_or(NetError::NotSupported)?;
+        let control = self
+            ._controls
+            .get_mut(published_order)
+            .ok_or(NetError::NotSupported)?;
+        control.set_rx_mode(mode)
+    }
+
+    /// Binds the interface of every published device, in published order.
+    ///
+    /// `init_network` calls this exactly once, after the devices are published
+    /// and before the runtime becomes reachable through the crate-level
+    /// accessor; the binding is immutable for every subsequent reader.  The
+    /// caller must pass one interface per published device and keep the order,
+    /// so that `published_interfaces[published_order]` is the interface of the
+    /// device the startup prune published at that position.
+    pub(crate) fn bind_published_interfaces(&mut self, interfaces: Vec<InterfaceId>) {
+        debug_assert_eq!(
+            interfaces.len(),
+            self.device_index_map.iter().flatten().count(),
+            "every published device must bind exactly one interface"
+        );
+        self.published_interfaces = interfaces;
     }
 
     pub(crate) fn wifi_handle(&self, device_index: usize) -> Option<WifiRuntimeHandle> {
@@ -325,21 +473,45 @@ impl NetworkQueueRuntime {
     }
 }
 
-impl Drop for NetworkQueueRuntime {
-    fn drop(&mut self) {
+impl NetworkQueueRuntime {
+    /// Permanently stops IRQ delivery, joins queue workers and confirms DMA stop.
+    /// On failure, backing remains quarantined. The runtime cannot be restarted;
+    /// callers transferring memory to another kernel must reject that transfer.
+    pub fn shutdown(&mut self) -> Result<(), NetworkRuntimeError> {
+        if core::mem::replace(&mut self.shutdown_started, true) {
+            return Err(NetworkRuntimeError::ShutdownAlreadyStarted);
+        }
         for handle in self.wifi_handles.iter().rev() {
             handle.queue.stop();
             handle.notify.notify();
         }
-        let registrations = core::mem::take(&mut self.registrations);
-        let irq_synchronized = release_registrations(registrations);
+        let irq_synchronized = release_registrations(core::mem::take(&mut self.registrations));
         let runtime_side_resources = (
             core::mem::take(&mut self.group_states),
             core::mem::take(&mut self._controls),
             core::mem::take(&mut self.wifi_handles),
         );
-        stop_executors(&mut self.executors, irq_synchronized);
-        release_runtime_side_resources(runtime_side_resources, irq_synchronized);
+        for executor in self.executors.iter().rev() {
+            executor.stop(irq_synchronized);
+        }
+        let mut result = if irq_synchronized {
+            Ok(())
+        } else {
+            Err(NetworkRuntimeError::IrqShutdownUnconfirmed)
+        };
+        while let Some(executor) = self.executors.pop() {
+            if let Err(error) = executor.join_stopped() {
+                result = result.and(Err(error));
+            }
+        }
+        release_runtime_side_resources(runtime_side_resources, result.is_ok());
+        result
+    }
+}
+
+impl Drop for NetworkQueueRuntime {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -351,6 +523,8 @@ pub struct NetworkRuntimeBuilder<'a> {
 }
 
 impl<'a> NetworkRuntimeBuilder<'a> {
+    /// Creates a builder from prepared devices, the OS IRQ registrar, and the
+    /// CPUs eligible to own queue executors.
     pub fn new(
         devices: Vec<NetworkDeviceInput>,
         registrar: &'a dyn PinnedNetIrqRegistrar,
@@ -363,6 +537,11 @@ impl<'a> NetworkRuntimeBuilder<'a> {
         }
     }
 
+    /// Validates the device topology, starts fixed-affinity queue executors,
+    /// registers IRQ actions, and returns the runtime plus protocol ports.
+    ///
+    /// On failure, prepared DMA backing is cleaned up when an owner CPU exists
+    /// or quarantined when it cannot be proven quiescent.
     pub fn build(
         self,
     ) -> Result<(NetworkQueueRuntime, EthernetFramePortList), NetworkRuntimeError> {
@@ -408,7 +587,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
         let mut group_states = Vec::new();
         let mut flat_group = 0;
 
-        for (device_index, input) in self.devices.into_iter().enumerate() {
+        for (discovery_order, input) in self.devices.into_iter().enumerate() {
             let port_name = input.name.clone();
             let PreparedNetDevice {
                 info,
@@ -430,7 +609,11 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 let owner_cpu = group_owners[flat_group];
                 let owner_group_index = groups_by_cpu[owner_cpu].len();
                 let shared = Arc::new(PollGroupState::new(
-                    owner_cpu,
+                    NetQueueIdentity {
+                        discovery_order,
+                        group_id: group.id,
+                        owner_cpu,
+                    },
                     Arc::clone(&cpu_notifies[owner_cpu]),
                 ));
                 let rx_capacity = group.rx.capacity();
@@ -499,8 +682,10 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                         Some(Arc::clone(&startup_group));
                 }
                 let queue = Arc::new(WifiControlQueue::new());
+                // Held as the discovery order until the surviving devices are
+                // renumbered into the published order below.
                 let handle = WifiRuntimeHandle {
-                    device_index,
+                    device_index: discovery_order,
                     owner_cpu,
                     queue: Arc::clone(&queue),
                     notify: Arc::clone(&cpu_notifies[owner_cpu]),
@@ -518,7 +703,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 wifi_handles.push(handle);
             }
             controls.push(control);
-            let port_mac = Arc::new(SpinLock::new(info.mac_address));
+            let port_mac = Arc::new(RawSpinLock::new(info.mac_address));
             port_macs.push(Arc::clone(&port_mac));
             ports.push(QueueFramePort {
                 name: port_name,
@@ -543,9 +728,10 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 command: AtomicU8::new(COMMAND_WAIT),
                 affinity_status: AtomicU8::new(STATUS_PENDING),
                 startup_status: AtomicU8::new(STATUS_PENDING),
+                shutdown_status: AtomicU8::new(STATUS_PENDING),
                 prune_status: AtomicU8::new(STATUS_PENDING),
                 publication_status: AtomicU8::new(STATUS_PENDING),
-                startup_error: SpinLock::new(None),
+                startup_error: RawSpinLock::new(None),
                 notify: Arc::clone(&cpu_notifies[owner_cpu]),
             });
             let mut affinity = CpuSet::empty(topology_len);
@@ -769,10 +955,11 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             .collect::<Vec<_>>();
         let active_group_owners = group_states
             .iter()
-            .map(|state| state.owner_cpu)
+            .map(|state| state.identity.owner_cpu)
             .collect::<Vec<_>>();
         let protocol_owner_cpu = select_protocol_owner(&active_group_owners, &active_cpus);
         let mut runtime = NetworkQueueRuntime {
+            shutdown_started: false,
             registrations,
             executors,
             group_states,
@@ -780,6 +967,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             wifi_handles,
             initial_wifi_policies: Vec::new(),
             device_index_map,
+            published_interfaces: Vec::new(),
             protocol_owner_cpu,
         };
         for (handle, transaction) in startup_transactions {

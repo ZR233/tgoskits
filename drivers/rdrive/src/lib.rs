@@ -1,5 +1,17 @@
 #![no_std]
 
+//! Device registry and exclusive, guard-owned device borrows.
+//!
+//! Process IDs are diagnostic labels, not authority to revoke a borrow. A
+//! guard may outlive its acquiring process after transfer to a kernel worker.
+//! File release and device-specific shutdown belong in OS adapters; neither
+//! may invalidate a live Rust reference by force-unlocking the registry.
+//!
+//! There is deliberately no safe PID-based revocation API:
+//! ```compile_fail
+//! rdrive::reclaim_all_held_by(42);
+//! ```
+
 #[macro_use]
 extern crate alloc;
 #[macro_use]
@@ -10,19 +22,27 @@ use core::ptr::NonNull;
 use ax_lazyinit::OnceLock;
 // The registry is not hard-IRQ safe, but it is also used by runtime discovery
 // paths that must not trigger task preemption hooks on lock release.
-use ax_sync::{RawSpinLockGuard, SpinLock as Mutex};
+use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
 pub use fdt_edit::{Fdt, Phandle};
 use register::{DriverRegister, ProbeLevel, ProbePriority};
 
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;
+
 mod descriptor;
+/// Platform device registration and driver interface helpers.
 pub mod driver;
+/// Error types for platform discovery and FDT child publication.
 pub mod error;
 mod id;
 mod lock;
 mod manager;
 mod osal;
 
+/// Firmware-specific device discovery backends and probe errors.
 pub mod probe;
+/// Driver registration metadata and probe ordering.
 pub mod register;
 
 pub use descriptor::*;
@@ -36,42 +56,87 @@ pub use rdrive_macros::*;
 
 use crate::{error::DriverError, probe::OnProbeError};
 
-static CONTAINER: OnceLock<Mutex<Manager>> = OnceLock::new();
+static CONTAINER: OnceLock<RawSpinLock<Manager>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
+/// Platform source used to initialize the global rdrive registry.
 pub enum Platform {
+    /// Uses drivers that probe without firmware discovery.
     Static,
-    Fdt { addr: NonNull<u8> },
-    Acpi(probe::acpi::AcpiRoot),
-    AcpiWithoutAml(probe::acpi::AcpiRoot),
+    /// Discovers devices from a flattened device tree.
+    Fdt {
+        /// Physical address of the FDT blob.
+        addr: NonNull<u8>,
+    },
+    /// Discovers devices from ACPI tables with an AML interpreter.
+    Acpi(
+        /// Root descriptor for locating and mapping ACPI tables.
+        probe::acpi::AcpiRoot,
+    ),
+    /// Discovers devices from ACPI tables without loading AML.
+    AcpiWithoutAml(
+        /// Root descriptor for locating and mapping ACPI tables.
+        probe::acpi::AcpiRoot,
+    ),
 }
 
 unsafe impl Send for Platform {}
 
 #[derive(Debug, Clone, Copy)]
+/// One discovery source accepted by [`init_sources`].
 pub enum PlatformSource {
+    /// Drivers that probe without firmware discovery.
     Static,
-    Fdt(NonNull<u8>),
-    Acpi(probe::acpi::AcpiRoot),
-    AcpiWithoutAml(probe::acpi::AcpiRoot),
+    /// Discovers devices from the FDT blob at this physical address.
+    Fdt(
+        /// Physical address of the FDT blob.
+        NonNull<u8>,
+    ),
+    /// Discovers devices from ACPI tables with an AML interpreter.
+    Acpi(
+        /// Root descriptor for locating and mapping ACPI tables.
+        probe::acpi::AcpiRoot,
+    ),
+    /// Discovers devices from ACPI tables without loading AML.
+    AcpiWithoutAml(
+        /// Root descriptor for locating and mapping ACPI tables.
+        probe::acpi::AcpiRoot,
+    ),
 }
 
 unsafe impl Send for PlatformSource {}
 
-pub(crate) fn container() -> &'static Mutex<Manager> {
+pub(crate) fn container() -> &'static RawSpinLock<Manager> {
     CONTAINER.get().expect("rdrive not init")
 }
 
-fn lock_container() -> RawSpinLockGuard<'static, Manager> {
+fn lock_container() -> RawSpinLockUnpinnedGuard<'static, Manager> {
     // SAFETY: registry operations run in serialized discovery/runtime paths
     // which preserve the legacy raw-lock exclusion contract.
     unsafe { container().lock_raw() }
 }
 
+/// Returns whether the global rdrive registry has been initialized.
 pub fn is_initialized() -> bool {
     CONTAINER.get().is_some()
 }
 
+/// Runs an IRQ-side operation while task-side registry access is excluded.
+#[cfg(axtest)]
+pub fn with_registry_locked_for_test<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = container().lock_irqsave();
+    f()
+}
+
+/// Initializes the global registry from one platform discovery source.
+///
+/// The source is validated and its backend initialized before the manager is
+/// published. Repeated calls do not replace an already initialized registry.
+///
+/// # Errors
+///
+/// Returns [`DriverError`] if firmware validation or backend initialization
+/// fails.
 pub fn init(platform: Platform) -> Result<(), DriverError> {
     match platform {
         Platform::Static => init_sources(&[PlatformSource::Static])?,
@@ -82,6 +147,15 @@ pub fn init(platform: Platform) -> Result<(), DriverError> {
     Ok(())
 }
 
+/// Initializes the global registry from multiple platform discovery sources.
+///
+/// Every source is validated before any backend is initialized, after which
+/// the backends are initialized in the supplied order. The manager itself is
+/// created and published only after all sources succeed.
+///
+/// # Errors
+///
+/// Returns [`DriverError`] if any source cannot be validated or initialized.
 pub fn init_sources(sources: &[PlatformSource]) -> Result<(), DriverError> {
     for source in sources {
         match source {
@@ -103,7 +177,7 @@ pub fn init_sources(sources: &[PlatformSource]) -> Result<(), DriverError> {
     }
 
     let m = Manager::new()?;
-    CONTAINER.call_once(|| Mutex::new(m));
+    CONTAINER.call_once(|| RawSpinLock::new(m));
     Ok(())
 }
 
@@ -123,14 +197,35 @@ where
     f(&g)
 }
 
+/// Adds a driver registration to the global registry.
+///
+/// # Panics
+///
+/// Panics if [`init`] or [`init_sources`] has not initialized the registry.
 pub fn register_add(register: DriverRegister) {
     edit(|manager| manager.registers.add(register));
 }
 
+/// Appends cloned driver registrations to the global registry.
+///
+/// # Panics
+///
+/// Panics if [`init`] or [`init_sources`] has not initialized the registry.
 pub fn register_append(registers: &[DriverRegister]) {
     edit(|manager| manager.registers.append(registers))
 }
 
+/// Probes unregistered pre-kernel drivers up to `max_priority` in order.
+///
+/// Registrations are grouped by priority. Each group tries static, FDT, and
+/// ACPI backends before moving to the next priority. When `stop_if_fail` is
+/// true, the first probe failure is returned; otherwise failures are logged and
+/// probing continues.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] if probe metadata cannot be read or a fatal backend
+/// or driver error occurs.
 pub fn probe_pre_kernel_until(
     max_priority: ProbePriority,
     stop_if_fail: bool,
@@ -146,6 +241,11 @@ pub fn probe_pre_kernel_until(
     Ok(())
 }
 
+/// Probes every unregistered pre-kernel driver, stopping on the first failure.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] if probe metadata cannot be read or any probe fails.
 pub fn probe_pre_kernel() -> Result<(), ProbeError> {
     probe_pre_kernel_until(ProbePriority::LAST, true)
 }
@@ -225,6 +325,17 @@ fn probe_backend_results(
     Ok(())
 }
 
+/// Probes all unregistered drivers and then enumerates PCI endpoints.
+///
+/// Pre-kernel and post-kernel registrations are processed in level and priority
+/// order. Within each priority group, static, FDT, and ACPI probes run before
+/// PCI enumeration. If `stop_if_fail` is true, the first failure is returned;
+/// otherwise individual probe failures are logged.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] if probe metadata cannot be read or a fatal backend
+/// or driver error occurs.
 pub fn probe_all(stop_if_fail: bool) -> Result<(), ProbeError> {
     let unregistered = edit(|manager| manager.unregistered())?;
     probe_system(&unregistered, stop_if_fail)?;
@@ -262,32 +373,61 @@ pub fn get_one<T: DriverGeneric>() -> Option<Device<T>> {
     read(|manager| manager.dev_container.get_one())
 }
 
+/// Resolves an FDT phandle to the device ID assigned by the FDT backend.
+///
+/// Returns `None` when FDT discovery is not initialized or the phandle does not
+/// identify a node in the active tree.
 pub fn fdt_phandle_to_device_id(phandle: Phandle) -> Option<DeviceId> {
     probe::fdt::try_system().and_then(|system| system.phandle_to_device_id(phandle))
 }
 
+/// Resolves a previously recorded FDT node path to its device ID.
+///
+/// Returns `None` when FDT discovery is not initialized or no populated device
+/// has recorded the path.
 pub fn fdt_path_to_device_id(path: &str) -> Option<DeviceId> {
     probe::fdt::try_system().and_then(|system| system.path_to_device_id(path))
 }
 
+/// Records the device ID associated with an FDT node path.
+///
+/// Returns `false` when FDT discovery is not initialized, the path does not
+/// exist in the active tree, or the path is already associated with a different
+/// device ID.
 pub fn note_fdt_device_path(path: &str, device_id: DeviceId) -> bool {
     probe::fdt::try_system().is_some_and(|system| system.note_device_path(path, device_id))
 }
 
+/// Resolves a populated ACPI namespace path to its device ID.
+///
+/// Returns `None` when ACPI discovery is not initialized or the path has not
+/// been populated by a successful probe.
 pub fn acpi_path_to_device_id(path: &str) -> Option<DeviceId> {
     probe::acpi::try_system().and_then(|system| system.path_to_device_id(path))
 }
 
+/// Resolves an ACPI memory or I/O resource address to its device ID.
+///
+/// Returns `None` when ACPI discovery is not initialized or no registered
+/// device owns the address.
 pub fn acpi_resource_address_to_device_id(
     address: probe::acpi::AcpiResourceAddress,
 ) -> Option<DeviceId> {
     probe::acpi::try_system().and_then(|system| system.resource_address_to_device_id(address))
 }
 
+/// Returns the device ID of the serial console selected by the SPCR table.
+///
+/// Returns `None` when ACPI discovery is unavailable, the table is absent, or
+/// no populated ACPI device matches the console.
 pub fn acpi_spcr_console_device_id() -> Option<DeviceId> {
     probe::acpi::spcr_console_device_id()
 }
 
+/// Invokes `f` with the active flattened device tree when FDT discovery is
+/// initialized.
+///
+/// Returns `None` without calling `f` when the FDT backend is unavailable.
 pub fn with_fdt<T>(f: impl FnOnce(&Fdt) -> T) -> Option<T> {
     probe::fdt::try_system().map(|system| f(system.fdt()))
 }
@@ -374,6 +514,7 @@ macro_rules! module_driver {
         /// Auto-generated driver registration module.
         #[allow(unused)]
         $crate::__mod_maker!{
+            /// Module containing the generated driver registration static.
             pub mod some {
                 use super::*;
                 use $crate::register::*;

@@ -8,6 +8,11 @@ const routes = {
   arceos: '/docs/quickstart/arceos',
   starryos: '/docs/quickstart/starryos',
   axvisor: '/docs/quickstart/axvisor',
+  oss: '/oss',
+  components: '/components',
+  apps: '/apps',
+  agent: '/agent',
+  benchmark: '/benchmark',
   blog: '/blog',
   community: '/community/introduction',
   github: 'https://github.com/rcore-os/tgoskits',
@@ -33,6 +38,8 @@ const config = {
   },
   themes: ['@docusaurus/theme-mermaid'],
   plugins: [
+    './plugins/catalog',
+    './plugins/benchmark',
     [
       '@docusaurus/plugin-content-docs',
       {
@@ -116,11 +123,14 @@ const config = {
         src: 'images/site/logo.svg',
       },
       items: [
+        {to: routes.components, activeBasePath: 'components', label: 'Components', position: 'left'},
+        {to: routes.oss, activeBasePath: 'oss', label: 'OSs', position: 'left'},
+        {to: routes.apps, activeBasePath: 'apps', label: 'Showcase', position: 'left'},
         {
           type: 'docSidebar',
           sidebarId: 'docs',
           position: 'left',
-          label: 'Document',
+          label: 'Documents',
         },
         {
           to: routes.blog,
@@ -134,6 +144,7 @@ const config = {
           label: 'Community',
           position: 'left',
         },
+        {to: routes.benchmark, activeBasePath: 'benchmark', label: 'Benchmarks', position: 'left'},
         {
           href: routes.github,
           position: 'right',
@@ -149,6 +160,7 @@ const config = {
           items: [
             {label: '项目概览', to: routes.docsOverview},
             {label: '快速开始', to: routes.quickstart},
+            {label: 'AI Agent 使用', to: routes.agent},
             {label: '架构设计', to: routes.architecture},
             {label: '构建与运行', to: routes.build},
           ],
@@ -156,6 +168,7 @@ const config = {
         {
           title: '系统',
           items: [
+            {label: 'OSs 总览', to: routes.oss},
             {label: 'ArceOS', to: routes.arceos},
             {label: 'StarryOS', to: routes.starryos},
             {label: 'Axvisor', to: routes.axvisor},
@@ -167,6 +180,8 @@ const config = {
             {label: 'GitHub 仓库', href: routes.github},
             {label: '构建系统', to: routes.build},
             {label: '架构设计', to: routes.architecture},
+            {label: 'Components', to: routes.components},
+            {label: 'Showcase', to: routes.apps},
             {label: 'Blog', to: routes.blog},
             {label: 'Community', to: routes.community},
           ],

@@ -1,6 +1,6 @@
 [package]
 name = "ax-hal"
-version = "0.7.1"
+version = "0.8.4"
 repository = "https://github.com/rcore-os/tgoskits"
 edition.workspace = true
 authors = ["Yuekai Jia <equation618@gmail.com>"]
@@ -16,8 +16,10 @@ fp-simd = [
     "ax-cpu/fp-simd",
     "axplat-dyn/fp-simd",
 ]
-xuantie-c9xx = ["ax-cpu/xuantie-c9xx"]
+riscv-thead-mae = ["axplat-dyn/thead-mae"]
 rtc = ["axplat-dyn/rtc"]
+efi = ["axplat-dyn/efi"]
+efi-handoff = ["axplat-dyn/efi-handoff"]
 paging = [
     "dep:ax-alloc",
     "dep:page-table-generic",
@@ -29,21 +31,23 @@ tls = ["ax-cpu/tls", "cpu-local/tls", "axplat-dyn/tls"]
 uspace = ["paging", "ax-cpu/uspace", "cpu-local/uspace", "axplat-dyn/uspace"]
 hv = [
   "paging",
-  "ax-cpu/exception-table",
+  "fp-simd",
+  "ax-cpu/virtualization",
   "axplat-dyn/hv",
 ]
 host-test = [
     "cpu-local/host-test",
-    "ax-cpu/host-test",
     "ax-percpu/host-test",
     "ax-sync/host-test",
 ]
+pmu = ["ax-cpu/pmu"]
 default = []
 ipi = []
 
 [dependencies]
+axbacktrace.workspace = true
 ax-alloc = { workspace = true, optional = true }
-ax-cpu.workspace = true
+ax-cpu = { workspace = true, features = ["context"] }
 cpu-local.workspace = true
 ax-plat.workspace = true
 ax-lazyinit.workspace = true
@@ -60,4 +64,5 @@ rdrive.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
+ax-config.workspace = true
 quote = { workspace = true }

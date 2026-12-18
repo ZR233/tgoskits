@@ -1,5 +1,4 @@
 pub(super) use std::{
-    collections::HashMap,
     env,
     ffi::{OsStr, OsString},
     fs,
@@ -13,17 +12,30 @@ pub(super) use tempfile::tempdir;
 use super::*;
 
 pub(super) fn test_app_context(root: &Path) -> AppContext {
+    ensure_test_manifest(root);
+    let workspace = WorkspaceContext::from_root(root, None).unwrap();
     AppContext {
-        invocation: test_invocation(root),
+        invocation: test_invocation(&workspace),
         build_config_path: None,
-        root: root.to_path_buf(),
-        member_dirs: HashMap::from([("axvisor".to_string(), root.join("os/axvisor"))]),
+        workspace,
         original_path: env::var_os("PATH").unwrap_or_default(),
         debug: false,
     }
 }
 
-fn test_invocation(root: &Path) -> Invocation {
+fn test_invocation(workspace: &WorkspaceContext) -> Invocation {
+    let root = workspace.root();
+    let manifest_path = root.join("Cargo.toml");
+    Invocation::new(InvocationOptions::new(
+        Some(manifest_path),
+        Some(workspace.target_dir().to_path_buf()),
+        None,
+        false,
+    ))
+    .unwrap()
+}
+
+fn ensure_test_manifest(root: &Path) {
     let manifest_path = root.join("Cargo.toml");
     if !manifest_path.exists() {
         fs::create_dir_all(root.join("src")).unwrap();
@@ -40,21 +52,6 @@ edition = "2021"
         )
         .unwrap();
     }
-    Invocation::new(InvocationOptions::new(
-        Some(manifest_path),
-        None,
-        None,
-        false,
-    ))
-    .unwrap()
-}
-
-fn resolve_arceos_build_info_path(
-    package: &str,
-    target: &str,
-    explicit_path: Option<PathBuf>,
-) -> anyhow::Result<PathBuf> {
-    crate::arceos::build::resolve_build_info_path(package, target, explicit_path)
 }
 
 pub(super) fn prepare_arceos_request(
@@ -63,20 +60,7 @@ pub(super) fn prepare_arceos_request(
     qemu_config: Option<PathBuf>,
     uboot_config: Option<PathBuf>,
 ) -> anyhow::Result<(ResolvedBuildRequest, ArceosCommandSnapshot)> {
-    app.prepare_arceos_request(
-        cli,
-        qemu_config,
-        uboot_config,
-        resolve_arceos_build_info_path,
-    )
-}
-
-fn resolve_starry_build_info_path(
-    workspace_root: &Path,
-    target: &str,
-    explicit_path: Option<PathBuf>,
-) -> anyhow::Result<PathBuf> {
-    crate::starry::build::resolve_build_info_path(workspace_root, target, explicit_path)
+    app.prepare_arceos_request(cli, qemu_config, uboot_config)
 }
 
 pub(super) fn prepare_starry_request(
@@ -85,12 +69,7 @@ pub(super) fn prepare_starry_request(
     qemu_config: Option<PathBuf>,
     uboot_config: Option<PathBuf>,
 ) -> anyhow::Result<(ResolvedStarryRequest, StarryCommandSnapshot)> {
-    app.prepare_starry_request(
-        cli,
-        qemu_config,
-        uboot_config,
-        resolve_starry_build_info_path,
-    )
+    app.prepare_starry_request(cli, qemu_config, uboot_config)
 }
 
 pub(super) fn prepare_axvisor_request(
@@ -99,17 +78,7 @@ pub(super) fn prepare_axvisor_request(
     qemu_config: Option<PathBuf>,
     uboot_config: Option<PathBuf>,
 ) -> anyhow::Result<(ResolvedAxvisorRequest, AxvisorCommandSnapshot)> {
-    app.prepare_axvisor_request(
-        cli,
-        AxvisorRequestPaths {
-            package: crate::axvisor::build::AXVISOR_PACKAGE.to_string(),
-            axvisor_dir: app.root.join("os/axvisor"),
-            load_config_target: crate::axvisor::build::load_target_from_build_config,
-            resolve_build_info_path: crate::axvisor::build::resolve_build_info_path,
-        },
-        qemu_config,
-        uboot_config,
-    )
+    app.prepare_axvisor_request(cli, qemu_config, uboot_config)
 }
 
 pub(super) static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));

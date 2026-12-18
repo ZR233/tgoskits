@@ -20,7 +20,7 @@ use ax_hal::{
 };
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
-use ax_sync::SpinLock;
+use ax_sync::RawSpinLock;
 
 #[cfg(feature = "copy")]
 pub use self::aspace::RootEntryShare;
@@ -33,7 +33,7 @@ pub use self::{
     },
 };
 
-static KERNEL_ASPACE: LazyInit<SpinLock<AddrSpace>> = LazyInit::new();
+static KERNEL_ASPACE: LazyInit<RawSpinLock<AddrSpace>> = LazyInit::new();
 
 fn reg_flag_to_map_flag(f: MemRegionFlags) -> MappingFlags {
     let mut ret = MappingFlags::empty();
@@ -77,10 +77,11 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
     // SAFETY: the architecture boot code installed this root before entering
     // Rust. It stays mapped for the lifetime of the kernel address space, and
     // initialization runs before concurrent page-table mutation begins.
-    let boot_page_table =
-        unsafe { PageTableRef::from_paddr(ax_hal::asm::read_kernel_page_table(), PagingAllocator) };
+    let boot_page_table = unsafe {
+        PageTableRef::from_paddr(ax_hal::KernelMmu::read_kernel_page_table(), PagingAllocator)
+    };
     let mut aspace = AddrSpace::new_empty(base, size)?;
-    for r in ax_hal::mem::memory_regions() {
+    for r in ax_hal::mem::memory_regions().filter(|r| !r.flags.contains(MemRegionFlags::NO_MAP)) {
         // mapped range should contain the whole region if it is not aligned.
         let start = r.paddr.align_down_4k();
         let end = (r.paddr + r.size).align_up_4k();
@@ -119,7 +120,7 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
 }
 
 /// Returns the globally unique kernel address space.
-pub fn kernel_aspace() -> &'static SpinLock<AddrSpace> {
+pub fn kernel_aspace() -> &'static RawSpinLock<AddrSpace> {
     &KERNEL_ASPACE
 }
 
@@ -136,18 +137,18 @@ pub fn init_memory_management() {
 
     let kernel_aspace = new_kernel_aspace().expect("failed to initialize kernel address space");
     debug!("kernel address space init OK: {kernel_aspace:#x?}");
-    KERNEL_ASPACE.init_once(SpinLock::new(kernel_aspace));
+    KERNEL_ASPACE.init_once(RawSpinLock::new(kernel_aspace));
     unsafe {
-        ax_hal::asm::write_kernel_page_table(kernel_page_table_root());
-        ax_hal::asm::flush_tlb(None);
+        ax_hal::KernelMmu::write_kernel_page_table(kernel_page_table_root());
+        ax_hal::KernelMmu::flush_tlb(None);
     }
 }
 
 /// Initializes kernel paging for secondary CPUs.
 pub fn init_memory_management_secondary() {
     unsafe {
-        ax_hal::asm::write_kernel_page_table(kernel_page_table_root());
-        ax_hal::asm::flush_tlb(None);
+        ax_hal::KernelMmu::write_kernel_page_table(kernel_page_table_root());
+        ax_hal::KernelMmu::flush_tlb(None);
     }
 }
 
@@ -247,4 +248,17 @@ fn iomap_generic(addr: PhysAddr, size: usize, mem_flags: MappingFlags) -> MmResu
     };
 
     Ok(mapped + offset)
+}
+
+/// Visits the active kernel table's physical frames under its IRQ-safe lock.
+/// Returns `BadState` if hardware has switched to a different root. The callback
+/// must not allocate, sleep, or acquire the kernel address-space lock again.
+pub fn visit_active_table_frames<E>(
+    visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+) -> Result<Result<(), E>, MmError> {
+    let aspace = kernel_aspace().lock_irqsave();
+    if aspace.page_table_root() != ax_hal::KernelMmu::read_kernel_page_table() {
+        return Err(MmError::BadState("active kernel page-table root differs"));
+    }
+    Ok(aspace.visit_table_frames(visit))
 }

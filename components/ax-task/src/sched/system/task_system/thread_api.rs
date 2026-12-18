@@ -3,6 +3,19 @@
 use super::*;
 
 impl TaskSystem {
+    /// Borrows the current execution resources while their thread is running.
+    /// The callback runs under the registry lock and must not block or reenter
+    /// the task system. No resource ownership escapes this scope.
+    pub fn with_thread_resources<R>(
+        &self,
+        thread: ThreadId,
+        inspect: impl FnOnce(&ThreadResources) -> R,
+    ) -> Result<R, TaskError> {
+        let state = self.state.lock();
+        let record = state.thread_record(thread)?;
+        Ok(inspect(&record.resources))
+    }
+
     /// Returns the current state of a live registry entry.
     pub fn thread_state(&self, thread: ThreadId) -> Result<ThreadState, TaskError> {
         Ok(self
@@ -200,7 +213,7 @@ impl TaskSystem {
         // base policy or root-domain bandwidth for an exiting task.
         let _activity = core.try_scheduler_activity().ok_or(TaskError::NotReady)?;
         let state = self.state.lock();
-        let mut root_domain = self.root_domain.lock();
+        let mut root_domain = self.domain_of_thread(core.sched()).lock();
         let record = state.thread_record(thread)?;
         if !Arc::ptr_eq(&record.core, &core) {
             return Err(TaskError::StaleThreadId);
@@ -210,7 +223,7 @@ impl TaskSystem {
         if sched.lifecycle.state() == ThreadState::Exited {
             return Err(TaskError::NotReady);
         }
-        affinity.copy_from_set(&sched.affinity.affinity)?;
+        affinity.copy_from_set(&sched.affinity.requested_affinity)?;
         let applied_reservation = sched.deadline.bandwidth.reservation_scaled();
         let pending_reservation = sched
             .policy
@@ -288,7 +301,7 @@ impl TaskSystem {
             .sched
             .lock()
             .affinity
-            .affinity
+            .requested_affinity
             .as_ref()
             .clone())
     }

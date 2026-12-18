@@ -1,7 +1,7 @@
 use alloc::{collections::btree_set::BTreeSet, vec::Vec};
 
 use ax_lazyinit::OnceLock;
-use ax_sync::SpinLock as Mutex;
+use ax_sync::RawSpinLock;
 
 use crate::{
     Descriptor, PlatformDevice,
@@ -12,8 +12,19 @@ use crate::{
 
 static SYSTEM: OnceLock<System> = OnceLock::new();
 
+/// Callback invoked for a driver registered with the static probe backend.
+///
+/// The callback receives a synthetic [`PlatformDevice`] carrying the driver's
+/// registration name.
 pub type FnOnProbe = fn(plat_dev: PlatformDevice) -> Result<(), OnProbeError>;
 
+/// Initializes the static probe backend.
+///
+/// Initialization is idempotent; later calls keep the first initialized state.
+///
+/// # Errors
+///
+/// Returns [`DriverError`] if backend initialization fails.
 pub fn init() -> Result<(), DriverError> {
     SYSTEM.call_once(System::new);
     Ok(())
@@ -26,13 +37,13 @@ pub(crate) fn try_probe_register(
 }
 
 struct System {
-    probed_names: Mutex<BTreeSet<&'static str>>,
+    probed_names: RawSpinLock<BTreeSet<&'static str>>,
 }
 
 impl System {
     fn new() -> Self {
         Self {
-            probed_names: Mutex::new(BTreeSet::new()),
+            probed_names: RawSpinLock::new(BTreeSet::new()),
         }
     }
 

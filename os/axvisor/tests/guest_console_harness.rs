@@ -6,11 +6,17 @@
 )]
 
 pub(crate) mod host {
-    pub(crate) fn submit_host_bytes(_bytes: &[u8]) {}
+    pub(super) fn submit_host_bytes(_bytes: &[u8]) {}
 
-    pub(crate) fn submit_host_transaction(transaction: impl FnOnce(&mut dyn FnMut(&[u8]))) {
-        transaction(&mut |_bytes| {});
-    }
+    pub(super) fn notify_serial_worker() {}
+}
+
+pub(crate) fn drain_output() {
+    let mut worker = mux::SerialOutputWorker::default();
+    while worker
+        .service(|| 0, |_, _| Ok(()))
+        .expect("service virtual serial output")
+    {}
 }
 
 #[path = "../src/guest_console/mux/mod.rs"]

@@ -215,6 +215,11 @@ impl DwMmc {
         self.submit_dma_data(transfer, buffer, dma, slot)
     }
 
+    /// Submits a block read using a caller-prepared DMA buffer.
+    ///
+    /// On validation or preparation failure, the returned error retains the
+    /// prepared buffer so the caller can recover it. On success, the request
+    /// owns the mapping until completion or abort.
     pub fn submit_prepared_read_blocks(
         &mut self,
         start_block: u32,
@@ -230,6 +235,11 @@ impl DwMmc {
         self.submit_prepared_data(transfer, buffer, dma, slot)
     }
 
+    /// Submits a block write using a caller-prepared DMA buffer.
+    ///
+    /// On validation or preparation failure, the returned error retains the
+    /// prepared buffer so the caller can recover it. On success, the request
+    /// owns the mapping until completion or abort.
     pub fn submit_prepared_write_blocks(
         &mut self,
         start_block: u32,
@@ -334,6 +344,11 @@ impl DwMmc {
         }
     }
 
+    /// Aborts the active block request and restores the IDMAC data path.
+    ///
+    /// The request slot returns to idle and the pending DMA mapping is discarded
+    /// only after the controller has been quiesced. Returns a recovery error if
+    /// the FIFO or DMA engine could not be fully reset.
     pub fn abort_block_request_response(
         &mut self,
         request: &mut Option<BlockRequest>,
@@ -770,9 +785,12 @@ fn dma_write_block_count(size: NonZeroUsize) -> Result<u32, Error> {
 
 fn map_dma_error(err: dma_api::DmaError, phase: Phase) -> Error {
     match err {
-        dma_api::DmaError::NoMemory | dma_api::DmaError::CoherentReleaseFailed => {
-            Error::BusError(ErrorContext::new(phase))
-        }
+        dma_api::DmaError::NoMemory
+        | dma_api::DmaError::NoIova
+        | dma_api::DmaError::MappingFailed
+        | dma_api::DmaError::UnmapFailed
+        | dma_api::DmaError::DomainMismatch { .. }
+        | dma_api::DmaError::CoherentReleaseFailed => Error::BusError(ErrorContext::new(phase)),
         dma_api::DmaError::LayoutError(_)
         | dma_api::DmaError::DmaMaskNotMatch { .. }
         | dma_api::DmaError::AlignMismatch { .. }

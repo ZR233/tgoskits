@@ -43,7 +43,7 @@ pub use ax_plat_macros::secondary_main;
 | `PlatformInfoIf` | `platform.rs` | `fn platform_name() -> &'static str` |
 | `InitIf` | `init.rs` | `init_early`、`init_later`，以及 `smp` feature 下的 `_secondary` 变种 |
 | `ConsoleIf` | `console.rs` | `write_bytes`、`read_bytes`、`device_id`、`claim_runtime_output`，以及始终存在的 IRQ 系列；具体 console 可返回无硬件 IRQ |
-| `MemIf` | `mem.rs` | `phys_ram_ranges`、`reserved_phys_ram_ranges`、`mmio_ranges`、`phys_to_virt`、`virt_to_phys`、`kernel_aspace` |
+| `MemIf` | `mem.rs` | `phys_memory_regions`、`phys_to_virt`、`virt_to_phys`、`virtual_address_space` |
 | `TimeIf` | `time.rs` | `current_ticks`、`ticks_to_nanos`、`nanos_to_ticks`、`epochoffset_nanos`、`irq_num`、`set_oneshot_timer` |
 | `PowerIf` | `power.rs` | `system_off`、`system_reset`、`cpu_num`，`smp` 下同步 `cpu_boot(cpu_id, stack_top_paddr)`；动态平台内部可轮询 someboot 的非阻塞启动 handle |
 | `IrqIf` | `irq.rs` | `set_enable`、`set_affinity`、`handle`、`send_ipi`、`ipi_irq`、`resolve_source`、`resolve_percpu` |
@@ -92,6 +92,8 @@ pub enum IpiTarget {
 
 辅助函数 `total_ram_size`、`check_sorted_ranges_overlap`、`ranges_difference` 在平台 crate 内组合 ranges 时被反复使用。
 
+动态平台在 `someboot` 选择启动分配区前登记架构固定资源。x86_64 预先读取 LAPIC 地址，LoongArch 根据启动来源确定低地址 DMA 保留范围和 EFI 栈别名。`axplat-dyn` 将最终内存清单投影为 `PhysMemRegion`，保留设备缓存类型、固件归属、访问权限与 `NO_MAP` 排除范围。平台发布阶段只对可用 RAM 做整页裁剪。
+
 ### ConsoleIf 的 IRQ 事件
 
 `console.rs` 定义：
@@ -107,7 +109,7 @@ bitflags! ConsoleIrqEvent: u32 {
 }
 ```
 
-并提供全局 `CONSOLE_LOCK: SpinLock<()>`；写日志时通过 `lock_irqsave()` 获取。该模块还提供 `write_text_bytes`、`__simple_print`，以及导出宏 `console_print!` / `console_println!` 供内核早期日志使用。
+并提供全局 `CONSOLE_LOCK: RawSpinLock<()>`；写日志时通过 `lock_irqsave()` 获取。该模块还提供 `write_text_bytes`、`__simple_print`，以及导出宏 `console_print!` / `console_println!` 供内核早期日志使用。
 
 ## `def_plat_interface` 宏展开
 
@@ -207,6 +209,6 @@ AX_PLATFORM_CRATE=axplat_myplat cargo check -p ax-hal --features axplat-myplat
 
 - 平台 crate 实现的是链接期全局接口，不是运行时插件。`ax-crate-interface` 只为每个 `*If` trait 保留一个实现槽。
 - `axplat-dyn` 与另一个外部平台同时进入最终链接时，会因为重复实现 `ax-plat` crate-interface 符号而失败。
-- IRQ 和多任务调度是基础能力，不通过 feature 传播；平台必须提供 trap dispatch、timer IRQ 和本地 IRQ enable 契约。`smp`、`hv`、`uspace` 等独立能力 feature 仍必须同时满足平台实现和上层 runtime 的需求。例如 `axplat-dyn` 的 `hv` feature 会开启 `somehal/hv`，再由 `somehal` 的 AArch64 目标依赖选择 `ax-cpu/arm-el2`，避免影响其他架构。
+- IRQ 和多任务调度是基础能力，不通过 feature 传播；平台必须提供 trap dispatch、timer IRQ 和本地 IRQ enable 契约。`smp`、`hv`、`uspace` 等独立能力 feature 仍必须同时满足平台实现和上层 runtime 的需求。例如 `axplat-dyn` 的 `hv` feature 会开启 `somehal/hv`，AArch64 的 `ax-hal` 根据交接模式选择 `mmu::El2` 与 `El2PagingMeta`；CPU 的 EL1/EL2 能力同时存在，不由 feature 改写描述符或寄存器语义。
 - `AX_PLATFORM_CRATE` 只决定 `ax-hal` 生成哪个 crate 标识符；Cargo 仍需要通过 `ax-hal` 自己的 feature/依赖把该 crate 放进依赖图。
 - `unsafe extern "Rust"` 入口符号的调用方必须确保 `cpu_id`、`arg` 语义与平台宏文档一致：`arg` 通常是 bootloader 传下来的 device tree blob 地址。

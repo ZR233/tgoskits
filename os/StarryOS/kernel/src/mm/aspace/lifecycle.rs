@@ -20,10 +20,21 @@ use core::{
 };
 
 use ax_memory_addr::{PhysAddr, VirtAddr};
-use ax_runtime::hal::trap::PageFaultFlags;
+use ax_runtime::{hal::trap::PageFaultFlags, task::sync::WaitQueue};
 
-use super::{AddrSpace, FaultResult, PageFaultApplyOutcome, TransparentHugePageMode};
-use crate::sync::{IrqMutex, Mutex};
+use super::{
+    AddrSpace, FaultResult, PageFaultApplyOutcome, PageFaultPlan, TransparentHugePageMode,
+};
+use crate::sync::{Mutex, RawSpinLock};
+
+#[cfg(all(test, axtest, target_arch = "aarch64"))]
+mod lazy_reclaim_axtest;
+
+mod populate;
+pub(crate) use populate::PopulateAccess;
+
+mod retry;
+use retry::LazyReclaimRetry;
 
 mod work_queue;
 use work_queue::{MmWorkLink, MmWorkQueue};
@@ -218,10 +229,10 @@ impl AddressSpaceTagAllocator {
 // zero and a full flush for every installation.
 // Architecture code invalidates an incoming nonzero tag before installing it,
 // so a generation rollover cannot expose an inactive stale translation.
-static TAG_ALLOCATOR: IrqMutex<Option<AddressSpaceTagAllocator>> = IrqMutex::new(None);
+static TAG_ALLOCATOR: RawSpinLock<Option<AddressSpaceTagAllocator>> = RawSpinLock::new(None);
 
 fn allocate_default_tag(epoch: u64) -> AddressSpaceTag {
-    let mut allocator_slot = TAG_ALLOCATOR.lock();
+    let mut allocator_slot = TAG_ALLOCATOR.lock_irqsave();
     let allocator = allocator_slot.get_or_insert_with(|| {
         AddressSpaceTagAllocator::new(ax_runtime::hal::cache::freeze_address_space_tag_capacity())
     });
@@ -334,7 +345,7 @@ struct MmInner {
     /// Linearizes ownership-count changes with `Retiring -> Retired` and
     /// `RetirePermit` creation. The gate is IRQ-safe and never covers page
     /// table work, allocation, I/O, callbacks, or reclaim.
-    lifecycle_gate: IrqMutex<()>,
+    lifecycle_gate: RawSpinLock<()>,
     state: AtomicU8,
     user_refs: AtomicUsize,
     kernel_pins: AtomicUsize,
@@ -348,7 +359,13 @@ struct MmInner {
     retire_queued: AtomicBool,
     /// Allocated with the MM, like Linux's mm_struct::async_put_work. Token
     /// destruction never needs to allocate a separate deferred-work node.
-    work_link: IrqMutex<MmWorkLink>,
+    work_link: RawSpinLock<MmWorkLink>,
+    /// Independent of destruction: an IPI can complete while retry is queued.
+    lazy_reclaim_link: RawSpinLock<MmWorkLink>,
+    lazy_reclaim_retry: RawSpinLock<LazyReclaimRetry>,
+    /// Reclaim publishes Freed/NeedsRepair before waking task-context cache
+    /// invalidators. Waiting retains metadata, not a kernel pin or activation.
+    reclaim_done: WaitQueue,
 }
 
 #[derive(Clone, Copy)]
@@ -394,6 +411,30 @@ impl MmInner {
             && self.active_mask.load(Ordering::Relaxed) == 0
     }
 
+    fn request_lazy_cpu_reclaim(self: &Arc<Self>) {
+        // Retiring excludes new pins. Once established continuations drain,
+        // remaining lazy activations must not wait for unrelated user work.
+        // Run outside lifecycle_gate: a UP runtime can release locally.
+        if self.state() == MmState::Retiring
+            && self.kernel_pins.load(Ordering::Acquire) == 0
+            && self.active_mask.load(Ordering::Acquire) != 0
+        {
+            // Publish a retained retry owner before sending. A successful or
+            // coalesced send is not a completion; only activation release may
+            // retire the MM. This also covers a coalesced sender failing later.
+            enqueue_mm_work(&LAZY_CPU_RECLAIM_QUEUE, self.clone());
+            let send = self
+                .lazy_reclaim_retry
+                .lock_irqsave()
+                .claim(ax_hal::time::monotonic_time());
+            // Release the retry lock before local release callbacks or IPI.
+            // Queued ownership survives a deferred attempt or a failed send.
+            if send {
+                self.runtime_cpu_state.request_lazy_reclaim();
+            }
+        }
+    }
+
     fn maybe_retire_locked(&self) {
         if !self.is_quiescent_locked() {
             return;
@@ -407,7 +448,7 @@ impl MmInner {
     }
 
     fn take_retire_permit(inner: &Arc<Self>) -> Option<RetirePermit> {
-        let _gate = inner.lifecycle_gate.lock();
+        let _gate = inner.lifecycle_gate.lock_irqsave();
         inner.maybe_retire_locked();
         if inner.state() != MmState::Retired
             || !inner.is_quiescent_locked()
@@ -422,7 +463,7 @@ impl MmInner {
     }
 
     fn try_pin(inner: &Arc<Self>) -> Result<MmPin, PinError> {
-        let _gate = inner.lifecycle_gate.lock();
+        let _gate = inner.lifecycle_gate.lock_irqsave();
         if inner.state() != MmState::Live {
             return Err(PinError::Retired);
         }
@@ -470,7 +511,7 @@ impl MmInner {
         if cpu >= ax_runtime::hal::cpu_num().min(usize::BITS as usize) {
             return Err(ActivationError::InvalidCpu);
         }
-        let _gate = inner.lifecycle_gate.lock();
+        let _gate = inner.lifecycle_gate.lock_irqsave();
         if !authority.permits(inner.state()) {
             return Err(ActivationError::Retired);
         }
@@ -514,6 +555,9 @@ impl MmInner {
 type MmRegistry = BTreeMap<AddressSpaceId, Weak<MmInner>>;
 static MM_REGISTRY: Mutex<MmRegistry> = Mutex::new(BTreeMap::new());
 static LAZY_FREE_SCAN_CURSOR: AtomicU64 = AtomicU64::new(0);
+static SWAP_SCAN_CURSOR: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static RMAP_MM_REGISTRY_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 fn next_registry_id_after<V>(
     registry: &BTreeMap<AddressSpaceId, V>,
@@ -636,7 +680,14 @@ pub(crate) fn is_address_space_live(id: AddressSpaceId) -> bool {
 /// Resolves one rmap identity into a short-lived kernel pin.  A retiring MM is
 /// deliberately reported as Busy: an eviction must not assume that a missing
 /// new pin means its stale PTE has already disappeared.
+#[cfg(test)]
+pub(super) fn rmap_mm_registry_lookup_count_for_test() -> usize {
+    RMAP_MM_REGISTRY_LOOKUPS.load(Ordering::Relaxed)
+}
+
 pub(crate) fn pin_mm_for_rmap(id: AddressSpaceId) -> Result<MmPin, RmapMmLookupError> {
+    #[cfg(test)]
+    RMAP_MM_REGISTRY_LOOKUPS.fetch_add(1, Ordering::Relaxed);
     let weak = registered_mm(id);
     let Some(weak) = weak else {
         return Err(RmapMmLookupError::Gone);
@@ -650,6 +701,46 @@ pub(crate) fn pin_mm_for_rmap(id: AddressSpaceId) -> Result<MmPin, RmapMmLookupE
         MmState::Freed => Err(RmapMmLookupError::Gone),
         MmState::Retiring | MmState::Retired | MmState::Reclaiming | MmState::NeedsRepair => {
             Err(RmapMmLookupError::Busy)
+        }
+    }
+}
+
+/// Resolves a cache invalidation without treating queued, quiescent teardown
+/// as a userspace EBUSY. None proves that this registered MM finished clearing
+/// its PTEs and reverse mappings. A missing registry entry alone is not proof.
+///
+/// Callers hold no MM, page graph, cached-I/O or IRQ lock. A Retiring MM may
+/// sleep only after its last kernel pin has drained: new pins require Live,
+/// so no fault continuation can need this cache layout update. Remaining CPU
+/// activations are actively evicted from lazy kernel CPUs before reclaim.
+pub(crate) fn pin_mm_for_cache_invalidation(
+    id: AddressSpaceId,
+) -> Result<Option<MmPin>, RmapMmLookupError> {
+    let weak = registered_mm(id).ok_or(RmapMmLookupError::Gone)?;
+    let Some(inner) = weak.upgrade() else {
+        remove_registered_mm(id);
+        return Err(RmapMmLookupError::Gone);
+    };
+    loop {
+        match inner.state() {
+            MmState::Live => match MmInner::try_pin(&inner) {
+                Ok(pin) => return Ok(Some(pin)),
+                Err(PinError::Retired) => continue,
+                Err(PinError::Overflow) => return Err(RmapMmLookupError::Busy),
+            },
+            state @ (MmState::Retiring | MmState::Retired | MmState::Reclaiming) => {
+                if state == MmState::Retiring && inner.kernel_pins.load(Ordering::Acquire) != 0 {
+                    return Err(RmapMmLookupError::Busy);
+                }
+                inner
+                    .reclaim_done
+                    .try_wait_until(|| {
+                        matches!(inner.state(), MmState::Freed | MmState::NeedsRepair)
+                    })
+                    .map_err(|_| RmapMmLookupError::Busy)?;
+            }
+            MmState::Freed => return Ok(None),
+            MmState::NeedsRepair => return Err(RmapMmLookupError::Busy),
         }
     }
 }
@@ -702,7 +793,7 @@ impl MmHandle {
                 tag,
                 transparent_huge_page_mode: AtomicU8::new(TransparentHugePageMode::Enabled as u8),
                 install_seq: AtomicU64::new(0),
-                lifecycle_gate: IrqMutex::new(()),
+                lifecycle_gate: RawSpinLock::new(()),
                 state: AtomicU8::new(MmState::Live as u8),
                 user_refs: AtomicUsize::new(1),
                 kernel_pins: AtomicUsize::new(0),
@@ -716,7 +807,10 @@ impl MmHandle {
                 active_mask,
                 active_per_cpu: core::array::from_fn(|_| AtomicUsize::new(0)),
                 retire_queued: AtomicBool::new(false),
-                work_link: IrqMutex::new(MmWorkLink::default()),
+                work_link: RawSpinLock::new(MmWorkLink::default()),
+                lazy_reclaim_link: RawSpinLock::new(MmWorkLink::default()),
+                lazy_reclaim_retry: RawSpinLock::new(LazyReclaimRetry::default()),
+                reclaim_done: WaitQueue::new(),
             }),
             owner: AtomicBool::new(true),
         };
@@ -784,7 +878,7 @@ impl MmHandle {
         let guard = self.inner.aspace.lock();
         // A switch can read the descriptor in IRQ context. Exclude that reader
         // while the sequence is odd, including on a preemptible RT kernel.
-        let _gate = self.inner.lifecycle_gate.lock();
+        let _gate = self.inner.lifecycle_gate.lock_irqsave();
         self.inner.install_seq.fetch_add(1, Ordering::AcqRel);
         self.inner
             .root
@@ -797,7 +891,7 @@ impl MmHandle {
 
     /// Explicitly duplicates a process owner (`fork`, `CLONE_VM`, or `vfork`).
     pub fn clone_user_ref(&self) -> Result<Self, CloneUserRefError> {
-        let _gate = self.inner.lifecycle_gate.lock();
+        let _gate = self.inner.lifecycle_gate.lock_irqsave();
         if !self.owner.load(Ordering::Relaxed) || self.inner.state() != MmState::Live {
             return Err(CloneUserRefError::Retired);
         }
@@ -827,21 +921,25 @@ impl MmHandle {
 
     /// Transitions the last user owner to `Retiring` without reclaiming data.
     pub fn retire_if_quiescent(&self) -> Option<RetirePermit> {
+        self.inner.request_lazy_cpu_reclaim();
         MmInner::take_retire_permit(&self.inner)
     }
 
     /// Releases this handle's process ownership while retaining a non-owning
     /// view of the address space.  This is the operation used by process exit;
     /// unlike cloning and dropping a temporary handle, it cannot keep the
-    /// owner count artificially non-zero.
+    /// owner count artificially non-zero. The last release may sleep to end
+    /// executable/writer exclusion; callers must not hold the address-space lock.
     pub fn release_user_ref(&self) -> Option<RetirePermit> {
+        let mut last_user = false;
         {
-            let _gate = self.inner.lifecycle_gate.lock();
+            let _gate = self.inner.lifecycle_gate.lock_irqsave();
             if self.owner.swap(false, Ordering::Relaxed) {
                 let previous = self.inner.user_refs.load(Ordering::Relaxed);
                 debug_assert!(previous > 0, "MmHandle user reference underflow");
                 self.inner.user_refs.store(previous - 1, Ordering::Release);
                 if previous == 1 {
+                    last_user = true;
                     let _ = self.inner.state.compare_exchange(
                         MmState::Live as u8,
                         MmState::Retiring as u8,
@@ -852,6 +950,15 @@ impl MmHandle {
                 self.inner.maybe_retire_locked();
             }
         }
+        if last_user {
+            // Linux releases mm->exe_file when the last process owner exits,
+            // independently of deferred page-table/CPU reclamation. No new
+            // user owner can appear after the Retiring transition. Detach this
+            // MM's executable and VMA file leases under its metadata lock,
+            // then drop them outside both MM locks because destruction may block.
+            let file_accesses = self.inner.aspace.lock().take_file_accesses();
+            drop(file_accesses);
+        }
         self.retire_if_quiescent()
     }
 }
@@ -859,7 +966,7 @@ impl MmHandle {
 impl Drop for MmHandle {
     fn drop(&mut self) {
         {
-            let _gate = self.inner.lifecycle_gate.lock();
+            let _gate = self.inner.lifecycle_gate.lock_irqsave();
             if !self.owner.swap(false, Ordering::Relaxed) {
                 return;
             }
@@ -890,6 +997,32 @@ impl MmPin {
         self.0.id
     }
 
+    /// Returns the lifecycle state of the pinned process address space.
+    ///
+    /// LinuxKPI's current-mm adapter uses this to stop user copies as soon as
+    /// the last process owner begins retiring the address space.
+    pub fn state(&self) -> MmState {
+        self.0.state()
+    }
+
+    /// Confirms that this existing kernel pin still proves `id` is registered
+    /// and `Live` for reverse-mapped read-cache publication without acquiring
+    /// the global `MM_REGISTRY` lock.
+    pub(crate) fn check_for_rmap(&self, id: AddressSpaceId) -> Result<(), RmapMmLookupError> {
+        debug_assert_eq!(self.id(), id);
+        if self.id() != id {
+            return Err(RmapMmLookupError::Gone);
+        }
+        match self.state() {
+            MmState::Live => Ok(()),
+            MmState::Freed => Err(RmapMmLookupError::Gone),
+            MmState::Retiring
+            | MmState::Retired
+            | MmState::Reclaiming
+            | MmState::NeedsRepair => Err(RmapMmLookupError::Busy),
+        }
+    }
+
     /// Returns the process policy attached to the pinned MM identity.
     pub fn transparent_huge_page_mode(&self) -> TransparentHugePageMode {
         self.0.transparent_huge_page_mode()
@@ -909,20 +1042,66 @@ impl MmPin {
         vaddr: VirtAddr,
         access_flags: PageFaultFlags,
     ) -> FaultResult {
+        self.handle_page_fault_with_available_memory(
+            vaddr,
+            access_flags,
+            ax_alloc::global_allocator().available_bytes(),
+        )
+    }
+
+    fn handle_page_fault_with_available_memory(
+        &self,
+        vaddr: VirtAddr,
+        access_flags: PageFaultFlags,
+        available: usize,
+    ) -> FaultResult {
         let plan = {
-            let aspace = self.0.aspace.lock();
+            let mut aspace = self.0.aspace.lock();
+            if available < ax_runtime::hal::mem::total_ram_size() / 8 {
+                // Couple reclaim to allocation when the background worker
+                // cannot keep up. Scan only this MM and only one bounded
+                // anonymous batch: user-copy faults may already hold file
+                // locks, so invoking file-cache reclaim here could deadlock.
+                // Take the fault preimage after any swap epoch publication.
+                if let Err(error) = aspace.swap_out_batch(128) {
+                    debug!(
+                        "direct anonymous swap for MM {} deferred: {error}",
+                        self.id().get()
+                    );
+                }
+            }
             let mode = self.0.transparent_huge_page_mode();
             match aspace.plan_page_fault(vaddr, access_flags, mode) {
                 Ok(plan) => plan,
                 Err(result) => return result,
             }
         };
+        self.resolve_page_fault_plan(plan, vaddr)
+    }
+
+    fn resolve_page_fault_plan(&self, plan: PageFaultPlan, vaddr: VirtAddr) -> FaultResult {
         // Allocation, file I/O and page-cache reservation happen with no
         // address-space metadata lock held. The apply phase below rechecks the
         // exact VMA epoch and PTE preimage before publishing anything.
-        let prepared = match AddrSpace::prepare_page_fault(plan) {
+        let base_epoch = plan.base_epoch;
+        let range_start = plan.range.start;
+        let preimage = plan.preimage;
+        let prepared = { AddrSpace::prepare_page_fault_with_pin(plan, Some(self)) };
+        let prepared = match prepared {
             Ok(prepared) => prepared,
-            Err(result) => return result,
+            Err(result) => {
+                // A competing fault can retire the old COW owner before
+                // preparation looks it up. An error from that obsolete view
+                // must not become a signal against the replacement mapping.
+                let aspace = self.0.aspace.lock();
+                return if aspace.vm_epoch() != base_epoch
+                    || !preimage.matches(range_start, &aspace.pt)
+                {
+                    FaultResult::Retry
+                } else {
+                    result
+                };
+            }
         };
         let mut attempt = prepared.into_apply_attempt();
         let outcome = {
@@ -974,7 +1153,7 @@ impl MmPin {
             }
         };
         if matches!(result, FaultResult::Handled) {
-            ax_runtime::hal::cache::update_mmu_cache(vaddr);
+            ax_cpu::mmu::update_mmu_cache(vaddr);
         }
         result
     }
@@ -1021,7 +1200,7 @@ impl Deref for MmPin {
 impl Drop for MmPin {
     fn drop(&mut self) {
         {
-            let _gate = self.0.lifecycle_gate.lock();
+            let _gate = self.0.lifecycle_gate.lock_irqsave();
             let previous = self.0.kernel_pins.load(Ordering::Relaxed);
             debug_assert!(previous > 0, "MmPin reference underflow");
             self.0.kernel_pins.store(previous - 1, Ordering::Release);
@@ -1090,7 +1269,7 @@ impl Drop for ActivationLease {
 
 fn abandon_activation(inner: Arc<MmInner>, cpu: usize) {
     {
-        let _gate = inner.lifecycle_gate.lock();
+        let _gate = inner.lifecycle_gate.lock_irqsave();
         inner
             .state
             .store(MmState::NeedsRepair as u8, Ordering::Release);
@@ -1105,7 +1284,7 @@ fn abandon_activation(inner: Arc<MmInner>, cpu: usize) {
 
 fn release_activation_accounting(inner: &Arc<MmInner>, cpu: usize) {
     {
-        let _gate = inner.lifecycle_gate.lock();
+        let _gate = inner.lifecycle_gate.lock_irqsave();
         let previous = inner.active_count.load(Ordering::Relaxed);
         debug_assert!(previous > 0, "ActivationLease reference underflow");
         inner.active_count.store(previous - 1, Ordering::Release);
@@ -1161,7 +1340,7 @@ fn task_address_space(installed: InstalledAddressSpace) -> ax_hal::context::Inst
 /// inner Arc anchors callback storage until the runtime reaps its owning token.
 struct RuntimeMmOwner {
     _inner: Arc<MmInner>,
-    pin: IrqMutex<Option<MmPin>>,
+    pin: RawSpinLock<Option<MmPin>>,
 }
 
 // SAFETY: the pin permits activations of Live/Retiring MM state. Each activation
@@ -1177,7 +1356,7 @@ unsafe impl ax_runtime::thread::UserAddressSpaceOwner for RuntimeMmOwner {
         ax_runtime::task::thread::TaskError,
     > {
         self.pin
-            .lock()
+            .lock_irqsave()
             .as_ref()
             .ok_or(ax_runtime::task::thread::TaskError::InvalidRuntimeHandle)?
             .activation_for_switch(cpu)
@@ -1186,7 +1365,7 @@ unsafe impl ax_runtime::thread::UserAddressSpaceOwner for RuntimeMmOwner {
     }
 
     fn detach_from_task(&self) {
-        let pin = self.pin.lock().take();
+        let pin = self.pin.lock_irqsave().take();
         drop(pin);
     }
 }
@@ -1204,7 +1383,7 @@ impl MmHandle {
             self.inner.runtime_cpu_state.clone(),
             RuntimeMmOwner {
                 _inner: self.inner.clone(),
-                pin: IrqMutex::new(Some(pin)),
+                pin: RawSpinLock::new(Some(pin)),
             },
         )
     }
@@ -1241,8 +1420,10 @@ pub struct RetirePermit(Option<Arc<MmInner>>);
 /// Retired MMs are queued as inert permits; a sleepable reaper must call
 /// [`reap_retired`] from process context.  No page-table or backend cleanup is
 /// performed by `Drop` of a handle/pin/activation token.
-static RETIRE_QUEUE: IrqMutex<MmWorkQueue> = IrqMutex::new(MmWorkQueue::new());
-static REPAIR_QUEUE: IrqMutex<MmWorkQueue> = IrqMutex::new(MmWorkQueue::new());
+static RETIRE_QUEUE: RawSpinLock<MmWorkQueue> = RawSpinLock::new(MmWorkQueue::new());
+static LAZY_CPU_RECLAIM_QUEUE: RawSpinLock<MmWorkQueue> =
+    RawSpinLock::new(MmWorkQueue::lazy_cpu_reclaim());
+static REPAIR_QUEUE: RawSpinLock<MmWorkQueue> = RawSpinLock::new(MmWorkQueue::new());
 static RECLAIMER_STARTED: AtomicBool = AtomicBool::new(false);
 static REPAIR_RETRY_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1297,6 +1478,7 @@ pub(super) fn lazy_free_reclaim_request_count_for_test() -> usize {
 }
 
 fn queue_if_retired(inner: &Arc<MmInner>) {
+    inner.request_lazy_cpu_reclaim();
     if let Some(permit) = MmInner::take_retire_permit(inner) {
         enqueue_retire(permit);
     }
@@ -1307,8 +1489,8 @@ pub fn enqueue_retire(permit: RetirePermit) {
     drop(permit);
 }
 
-fn enqueue_mm_work(queue: &IrqMutex<MmWorkQueue>, inner: Arc<MmInner>) {
-    let duplicate = queue.lock().push(inner);
+fn enqueue_mm_work(queue: &RawSpinLock<MmWorkQueue>, inner: Arc<MmInner>) {
+    let duplicate = queue.lock_irqsave().push(inner);
     // The existing queue entry owns the MM on this path; release the extra
     // reference only after dropping the IRQ-safe queue guard.
     drop(duplicate);
@@ -1318,6 +1500,20 @@ fn enqueue_repair_candidate(inner: Arc<MmInner>) {
     enqueue_mm_work(&REPAIR_QUEUE, inner);
 }
 
+/// Retries at most one kick per selected MM in each reclaimer pass. The
+/// snapshot bound prevents requeued failures from forming a busy loop; the
+/// worker sleeps between passes. Retained entries are released only here, in
+/// sleepable context, independently of the destruction/repair queue link.
+fn retry_lazy_cpu_reclaim(limit: usize) {
+    let count = limit.min(LAZY_CPU_RECLAIM_QUEUE.lock_irqsave().len());
+    for _ in 0..count {
+        let Some(inner) = LAZY_CPU_RECLAIM_QUEUE.lock_irqsave().pop() else {
+            break;
+        };
+        queue_if_retired(&inner);
+    }
+}
+
 /// Reclaims up to `limit` retired address spaces.  This function is deliberately
 /// explicit so callers can schedule it on a sleepable kernel worker; it never
 /// holds the queue lock while taking the address-space mutex.
@@ -1325,14 +1521,15 @@ pub fn reap_retired(limit: usize) -> (usize, usize) {
     if limit == 0 {
         return (0, 0);
     }
+    retry_lazy_cpu_reclaim(limit);
     let count = {
-        let queue = RETIRE_QUEUE.lock();
+        let queue = RETIRE_QUEUE.lock_irqsave();
         limit.min(queue.len())
     };
     let mut reclaimed = 0;
     let mut failed = 0;
     for _ in 0..count {
-        let Some(inner) = RETIRE_QUEUE.lock().pop() else {
+        let Some(inner) = RETIRE_QUEUE.lock_irqsave().pop() else {
             break;
         };
         if inner.state() == MmState::Freed {
@@ -1393,7 +1590,7 @@ pub struct RepairPermit(Arc<MmInner>);
 
 pub fn take_repair_candidates(limit: usize) -> Vec<RepairPermit> {
     let count = {
-        let queue = REPAIR_QUEUE.lock();
+        let queue = REPAIR_QUEUE.lock_irqsave();
         limit.min(queue.len())
     };
     let mut candidates: Vec<RepairPermit> = Vec::new();
@@ -1401,7 +1598,7 @@ pub fn take_repair_candidates(limit: usize) -> Vec<RepairPermit> {
         return candidates;
     }
     for _ in 0..count {
-        let Some(inner) = REPAIR_QUEUE.lock().pop() else {
+        let Some(inner) = REPAIR_QUEUE.lock_irqsave().pop() else {
             break;
         };
         candidates.push(RepairPermit(inner));
@@ -1422,7 +1619,7 @@ pub fn request_repair_retry() {
 impl RepairPermit {
     pub fn retry(self) -> Result<(), ReclaimError> {
         {
-            let _gate = self.0.lifecycle_gate.lock();
+            let _gate = self.0.lifecycle_gate.lock_irqsave();
             if !self.0.is_quiescent_locked()
                 || self
                     .0
@@ -1457,24 +1654,66 @@ pub fn spawn_reclaimer_task() {
     }
     ax_std::thread::Builder::new()
         .name("starry-mm-reclaimer".to_owned())
-        .spawn(|| {
-            loop {
-                let _ = ax_mm::retry_kernel_virtual_quarantines(16);
-                let _ = LAZY_FREE_RECLAIM.run_one_batch(16, reclaim_live_lazy_free_pages);
-                let _ = reap_retired(16);
-                if REPAIR_RETRY_REQUESTED.swap(false, Ordering::AcqRel) {
-                    // A repair coordinator explicitly requested this pass after
-                    // proving the failed precondition is fixed.  Without that
-                    // request the queue remains untouched and `NeedsRepair` is
-                    // never silently treated as success.
-                    for permit in take_repair_candidates(16) {
-                        let _ = permit.retry();
-                    }
-                }
-                ax_std::thread::sleep(core::time::Duration::from_millis(10));
-            }
-        })
+        .spawn(|| run_reclaimer(|| false))
         .expect("MM reclaimer thread must start before userspace");
+}
+
+// The bounded pass and sleep belong to one implementation. Runtime tests use
+// the same worker with a stop condition and fixed affinity for isolation.
+fn run_reclaimer(mut stop: impl FnMut() -> bool) {
+    let total = ax_runtime::hal::mem::total_ram_size();
+    let mut pressure = false;
+    while !stop() {
+        let _ = ax_mm::retry_kernel_virtual_quarantines(16);
+        let _ = LAZY_FREE_RECLAIM.run_one_batch(16, reclaim_live_lazy_free_pages);
+        let _ = reap_retired(16);
+        if REPAIR_RETRY_REQUESTED.swap(false, Ordering::AcqRel) {
+            // A coordinator explicitly requested this pass after proving the
+            // failed precondition is fixed. Never treat NeedsRepair as success.
+            for permit in take_repair_candidates(16) {
+                let _ = permit.retry();
+            }
+        }
+        let available = ax_alloc::global_allocator().available_bytes();
+        if available < total / 4 {
+            pressure = true;
+        } else if available >= total / 3 {
+            pressure = false;
+        }
+        if pressure {
+            // Clean cache is cheaper than compressing anonymous working sets.
+            let clean = ax_alloc::try_page_reclaim(256);
+            let swapped = reclaim_registered_items(
+                128,
+                8,
+                &SWAP_SCAN_CURSOR,
+                next_registered_mm_after,
+                |inner, remaining| {
+                    let Some(inner) = inner else {
+                        return 0;
+                    };
+                    let Ok(pin) = MmInner::try_pin(&inner) else {
+                        return 0;
+                    };
+                    let Some(mut aspace) = pin.try_lock() else {
+                        return 0;
+                    };
+                    match aspace.swap_out_batch(remaining) {
+                        Ok(pages) => pages,
+                        Err(error) => {
+                            debug!("anonymous swap for MM {} deferred: {error}", pin.id().get());
+                            0
+                        }
+                    }
+                },
+            );
+            if clean != 0 || swapped != 0 {
+                ax_std::thread::yield_now();
+                continue;
+            }
+        }
+        ax_std::thread::sleep(core::time::Duration::from_millis(10));
+    }
 }
 
 impl RetirePermit {
@@ -1495,7 +1734,7 @@ impl RetirePermit {
 
     fn reclaim_inner(inner: &Arc<MmInner>) -> Result<(), ReclaimError> {
         {
-            let _gate = inner.lifecycle_gate.lock();
+            let _gate = inner.lifecycle_gate.lock_irqsave();
             if !inner.is_quiescent_locked()
                 || inner
                     .state
@@ -1514,20 +1753,22 @@ impl RetirePermit {
         match result {
             Ok(()) => {
                 {
-                    let _gate = inner.lifecycle_gate.lock();
+                    let _gate = inner.lifecycle_gate.lock_irqsave();
                     inner.state.store(MmState::Freed as u8, Ordering::Release);
                 }
                 unregister_mm(inner);
+                inner.reclaim_done.notify_all();
                 Ok(())
             }
             Err(_) => {
                 {
-                    let _gate = inner.lifecycle_gate.lock();
+                    let _gate = inner.lifecycle_gate.lock_irqsave();
                     inner
                         .state
                         .store(MmState::NeedsRepair as u8, Ordering::Release);
                     inner.retire_queued.store(false, Ordering::Release);
                 }
+                inner.reclaim_done.notify_all();
                 Err(ReclaimError::Backend)
             }
         }
@@ -1598,6 +1839,10 @@ mod tests {
             .upgrade()
             .expect("failed reclaim must retain its MM for repair");
         assert_eq!(inner.state(), MmState::NeedsRepair);
+        assert!(matches!(
+            pin_mm_for_cache_invalidation(inner.id),
+            Err(RmapMmLookupError::Busy)
+        ));
         // Taking and abandoning a repair token must not silently discard it.
         drop(take_repair_candidates(usize::MAX));
         drop(inner);
@@ -1613,13 +1858,13 @@ mod tests {
     }
 
     #[axtest::axtest]
-    fn mm_pin_services_blocking_discard_before_refault_retry() {
+    fn mm_pin_retries_stale_faults_and_services_blocking_discard() {
         use ax_runtime::hal::paging::MappingFlags;
 
         use super::super::{MutationError, TlbRange};
 
         let start = VirtAddr::from(0x7500_0000);
-        let aspace = Arc::new(Mutex::new(AddrSpace::new_empty(start, 0x1000).unwrap()));
+        let aspace = Arc::new(Mutex::new(AddrSpace::new_empty(start, 0x2000).unwrap()));
         let handle = MmHandle::from_arc(aspace).unwrap();
         let pin = handle.pin().unwrap();
         {
@@ -1651,6 +1896,63 @@ mod tests {
             pin.handle_page_fault_result(start, access),
             FaultResult::Handled
         ));
+
+        // Two writers can plan against the same read-only zero-page PTE.
+        // Finish one COW before the other starts preparing its retained plan:
+        // the old zero-page identity then has no mapping references, while
+        // the current PTE already permits the write. Preparation failure from
+        // that obsolete plan must retry instead of delivering SIGSEGV.
+        let write = PageFaultFlags::WRITE | PageFaultFlags::USER;
+        let stale = pin
+            .lock()
+            .plan_page_fault(start, write, pin.0.transparent_huge_page_mode())
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            pin.handle_page_fault_result(start, write),
+            FaultResult::Handled
+        ));
+        let current = pin.lock().pt.query(start).unwrap();
+        assert!(current.1.contains(MappingFlags::WRITE));
+        let result = pin.resolve_page_fault_plan(stale, start);
+        assert!(
+            matches!(result, FaultResult::Retry),
+            "stale COW result: {result:?}"
+        );
+        assert_eq!(pin.lock().pt.query(start).unwrap(), current);
+
+        {
+            let mut space = pin.lock();
+            space.write(start, &[0x5a; 4096]).unwrap();
+            space
+                .map(
+                    start + 4096,
+                    4096,
+                    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
+                    false,
+                    MappingOperation::new_alloc(start + 4096, 4096, "[direct-reclaim]"),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(start + 4096, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let space = pin.lock();
+            assert!(
+                space.pt.query(start).is_err(),
+                "low-memory fault did not reclaim the old resident page"
+            );
+            assert_eq!(space.swapped_page_count(), 1);
+        }
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(start, access, usize::MAX),
+            FaultResult::Handled
+        );
+        let mut contents = [0; 4096];
+        pin.lock().read(start, &mut contents).unwrap();
+        assert_eq!(contents, [0x5a; 4096]);
         drop(pin);
         let permit = handle.release_user_ref().unwrap();
         drop(handle);
@@ -1740,7 +2042,7 @@ mod tests {
         assert_eq!(inner.active_count.load(Ordering::Acquire), 1);
         // Only the test can supply this proof: no CPU ever installed the MM.
         {
-            let _gate = inner.lifecycle_gate.lock();
+            let _gate = inner.lifecycle_gate.lock_irqsave();
             inner.active_count.store(0, Ordering::Release);
             inner.active_mask.store(0, Ordering::Release);
             inner.active_per_cpu[0].store(0, Ordering::Release);
@@ -1959,7 +2261,7 @@ mod tests {
         let pin = handle.pin().unwrap();
         let activation = handle.activation(2).unwrap();
         assert_eq!(
-            pin.handle_page_fault_result(start, PageFaultFlags::READ | PageFaultFlags::USER,),
+            pin.handle_page_fault_result(start, PageFaultFlags::WRITE | PageFaultFlags::USER,),
             FaultResult::Handled
         );
         {
@@ -2029,8 +2331,20 @@ mod tests {
         assert_eq!(handle.cpu_state().active_cpus, 1usize << 2);
         assert_ne!(aspace.lock().materialized_root().as_usize(), 0);
 
+        // No new owner release or unrelated scheduler event is needed to
+        // drive retries. The synthetic activation intentionally does not
+        // acknowledge IPIs, so each bounded worker pass must retain its work.
+        assert!(handle.inner.lazy_reclaim_link.lock_irqsave().queued);
+        retry_lazy_cpu_reclaim(usize::MAX);
+        assert!(handle.inner.lazy_reclaim_link.lock_irqsave().queued);
+        assert_eq!(handle.state(), MmState::Retiring);
+        assert_eq!(handle.active_cpu_mask(), 1 << 2);
+
         activation.release_after_kernel_switch();
         assert_eq!(handle.state(), MmState::Retired);
+        // Destruction can be queued while the independent retry link remains.
+        retry_lazy_cpu_reclaim(usize::MAX);
+        assert!(!handle.inner.lazy_reclaim_link.lock_irqsave().queued);
 
         let (reclaimed, failed) = reap_retired(usize::MAX);
         assert!(reclaimed >= 1);
@@ -2048,6 +2362,12 @@ mod tests {
 
         assert!(handle.release_user_ref().is_none());
         assert_eq!(handle.state(), MmState::Retiring);
+        // Invalidation must not wait on this continuation: its fault may need
+        // the same cache layout update that the invalidator currently owns.
+        assert!(matches!(
+            pin_mm_for_cache_invalidation(handle.id()),
+            Err(RmapMmLookupError::Busy)
+        ));
 
         let activation = pin
             .activation_for_switch(2)
@@ -2078,7 +2398,7 @@ mod tests {
         // stale zero counters. Permit creation must independently revalidate
         // quiescence under the same gate instead of trusting state alone.
         {
-            let _gate = handle.inner.lifecycle_gate.lock();
+            let _gate = handle.inner.lifecycle_gate.lock_irqsave();
             handle
                 .inner
                 .state
@@ -2088,7 +2408,7 @@ mod tests {
         assert!(!handle.inner.retire_queued.load(Ordering::Acquire));
 
         {
-            let _gate = handle.inner.lifecycle_gate.lock();
+            let _gate = handle.inner.lifecycle_gate.lock_irqsave();
             handle
                 .inner
                 .state

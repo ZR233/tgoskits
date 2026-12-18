@@ -17,7 +17,7 @@ mod history;
 mod vm;
 
 pub use base::*;
-pub use history::*;
+pub use history::{CommandHistory, redraw_line};
 pub use vm::*;
 
 use std::string::String;
@@ -31,8 +31,9 @@ use std::{
 pub static COMMAND_TREE: LazyLock<BTreeMap<String, CommandNode>> =
     LazyLock::new(build_command_tree);
 
+const HISTORY_USAGE: &str = "history [-N] [| grep PATTERN], or history -c";
+
 pub(super) fn shutdown(exit_code: i32) -> ! {
-    #[cfg(feature = "fs")]
     if let Err(error) = axvm::host::shutdown_filesystems() {
         println!("Warning: failed to shut down host filesystems: {error}");
     }
@@ -454,16 +455,11 @@ pub fn print_prompt() {
 }
 
 pub fn prompt_string() -> String {
-    #[cfg(feature = "fs")]
     {
         match std::env::current_dir() {
             Ok(dir) => format!("axvisor:{}$ ", dir.display()),
             Err(_) => "axvisor:$ ".to_string(),
         }
-    }
-    #[cfg(not(feature = "fs"))]
-    {
-        "axvisor:$ ".to_string()
     }
 }
 
@@ -508,13 +504,50 @@ fn print_parse_error(error: ParseError) {
     }
 }
 
+/// Completes an unquoted command word using the same tree as command parsing.
+pub(super) fn command_completions(context: &str, prefix: &str) -> Vec<String> {
+    let mut tree = &*COMMAND_TREE;
+    for word in context.split_whitespace() {
+        let Some(node) = tree.get(word) else {
+            return Vec::new();
+        };
+        tree = &node.subcommands;
+    }
+    let mut matches: Vec<String> = tree
+        .keys()
+        .filter(|name| name.starts_with(prefix))
+        .cloned()
+        .collect();
+    if context.trim().is_empty() {
+        matches.extend(
+            ["help", "clear", "exit", "quit"]
+                .into_iter()
+                .filter(|name| name.starts_with(prefix) && !tree.contains_key(*name))
+                .map(String::from),
+        );
+    }
+    matches
+}
+
 // Built-in command handler
-pub fn handle_builtin_commands(input: &str) -> bool {
+pub fn handle_builtin_commands(input: &str, history: Option<&mut CommandHistory>) -> bool {
     let Ok(tokens) = CommandParser::tokenize(input) else {
         return false;
     };
 
     match tokens.as_slice() {
+        #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+        [command, args @ ..] if command == "rt-trace" => {
+            trace_capture(args);
+            true
+        }
+        [command, ..] if command == "history" => {
+            match history {
+                Some(history) => history::handle_history_command(&tokens, history),
+                None => println!("history: not available in the network shell"),
+            }
+            true
+        }
         [command] if command == "help" => {
             show_available_commands();
             true
@@ -534,6 +567,45 @@ pub fn handle_builtin_commands(input: &str) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+fn trace_capture(args: &[String]) {
+    use ax_std::os::arceos::modules::ax_runtime::rt_trace;
+    use std::io::{BufWriter, Write};
+
+    let write_capture = |path: &str| -> std::io::Result<()> {
+        let records = rt_trace::stop();
+        let mut file = BufWriter::new(std::fs::File::create(path)?);
+        writeln!(file, "counter_hz {}", rt_trace::frequency())?;
+        for cpu in records {
+            writeln!(
+                file,
+                "cpu {} overwritten {} suppressed {}",
+                cpu.cpu, cpu.overwritten, cpu.suppressed
+            )?;
+            for record in cpu.records {
+                writeln!(
+                    file,
+                    "{} {:?} {} {} {}",
+                    record.counter, record.event, record.a, record.b, record.elapsed
+                )?;
+            }
+        }
+        file.flush()
+    };
+    match args {
+        [start] if start == "start" => rt_trace::start(0),
+        [start, threshold] if start == "start" => match threshold.parse::<u64>() {
+            Ok(us) => rt_trace::start(us.saturating_mul(rt_trace::frequency()) / 1_000_000),
+            Err(_) => println!("rt-trace: threshold must be an integer in microseconds"),
+        },
+        [stop, path] if stop == "stop" => match write_capture(path) {
+            Ok(()) => println!("rt-trace: saved to {path}"),
+            Err(error) => println!("rt-trace: {error}"),
+        },
+        _ => println!("Usage: rt-trace start [threshold-us] | rt-trace stop <file>"),
     }
 }
 
@@ -559,6 +631,8 @@ pub fn show_available_commands() {
     println!("  help <command>  Show help for a specific command");
     println!("  clear           Clear the screen");
     println!("  exit/quit       Exit the shell");
+    #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+    println!("  rt-trace        Capture per-CPU timing events to a file");
     println!();
     println!("Tip: Use 'help <command>' to see detailed usage of a command");
 }

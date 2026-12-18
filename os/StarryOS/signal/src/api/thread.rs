@@ -6,8 +6,8 @@ use core::{
     task::Waker,
 };
 
-use ax_cpu::uspace::UserContext;
-use ax_runtime::task::sync::SpinLock;
+use ax_cpu::user::UserContext;
+use ax_runtime::task::sync::RawSpinLock;
 use starry_vm::{VmIo, VmMutPtr, VmPtr};
 
 use super::ProcessSignalManager;
@@ -66,17 +66,19 @@ struct PreparedSignalHandler {
 
 /// Thread-level signal manager.
 pub struct ThreadSignalManager {
+    /// PF_EXITING-equivalent claim, shared by OS teardown and signal selection.
+    exit_started: AtomicBool,
     /// The process-level signal manager
     proc: Arc<ProcessSignalManager>,
 
     /// The pending signals
-    pending: SpinLock<PendingSignals>,
+    pending: RawSpinLock<PendingSignals>,
     /// The set of signals currently blocked from delivery.
-    blocked: SpinLock<SignalSet>,
+    blocked: RawSpinLock<SignalSet>,
     /// The stack used by signal handlers
-    stack: SpinLock<SignalStack>,
+    stack: RawSpinLock<SignalStack>,
     /// Number of active signal handlers currently executing on the alternate stack.
-    stack_active_depth: SpinLock<usize>,
+    stack_active_depth: RawSpinLock<usize>,
 
     possibly_has_signal: AtomicBool,
 
@@ -86,32 +88,71 @@ pub struct ThreadSignalManager {
     /// a coherent registration. The syscall still rechecks pending signals
     /// after installing the waker, matching Linux's state-publication then
     /// dequeue-again protocol without coupling this component to a scheduler.
-    sigwait: SpinLock<SigwaitState>,
+    sigwait: RawSpinLock<SigwaitState>,
+}
+
+impl Drop for ThreadSignalManager {
+    fn drop(&mut self) {
+        // The process remains owned through this destructor. Compare pointer
+        // identity only; no raw pointer is dereferenced. Arc retains its implicit
+        // weak reference until Drop returns, including failed registration.
+        self.proc.unregister_child(core::ptr::from_ref(self));
+    }
 }
 
 impl ThreadSignalManager {
-    pub fn new(tid: u32, proc: Arc<ProcessSignalManager>) -> Arc<Self> {
+    /// Creates a thread signal manager with an initially empty blocked set.
+    ///
+    /// Returns an error if the manager allocation fails or the thread cannot
+    /// be registered with `proc`.
+    pub fn new(tid: u32, proc: Arc<ProcessSignalManager>) -> SignalResult<Arc<Self>> {
         Self::new_with_blocked(tid, proc, SignalSet::default())
     }
 
+    /// Creates a thread signal manager with the supplied initial blocked set.
+    ///
+    /// The set is stored as supplied; callers should exclude `SIGKILL` and
+    /// `SIGSTOP`, which cannot be blocked. Returns an error if allocation or
+    /// process registration fails.
     pub fn new_with_blocked(
         tid: u32,
         proc: Arc<ProcessSignalManager>,
         blocked: SignalSet,
-    ) -> Arc<Self> {
-        let this = Arc::new(Self {
+    ) -> SignalResult<Arc<Self>> {
+        #[cfg(axtest)]
+        ax_runtime::task::thread::ThreadAllocationProbe::allocation_point()
+            .map_err(|_| crate::SignalError::NoMemory)?;
+        let this = Arc::try_new(Self {
+            exit_started: AtomicBool::new(false),
             proc: proc.clone(),
 
-            pending: SpinLock::new(PendingSignals::default()),
-            blocked: SpinLock::new(blocked),
-            stack: SpinLock::new(SignalStack::default()),
-            stack_active_depth: SpinLock::new(0),
+            pending: RawSpinLock::new(PendingSignals::default()),
+            blocked: RawSpinLock::new(blocked),
+            stack: RawSpinLock::new(SignalStack::default()),
+            stack_active_depth: RawSpinLock::new(0),
 
             possibly_has_signal: AtomicBool::new(false),
-            sigwait: SpinLock::new(SigwaitState::default()),
-        });
-        proc.register_child(tid, Arc::downgrade(&this));
-        this
+            sigwait: RawSpinLock::new(SigwaitState::default()),
+        })
+        .map_err(|_| crate::SignalError::NoMemory)?;
+        proc.register_child(tid, Arc::downgrade(&this))?;
+        Ok(this)
+    }
+
+    /// Claims OS thread teardown exactly once and excludes normal signal selection.
+    pub fn begin_exit(&self) -> bool {
+        self.exit_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Returns whether OS teardown has claimed this receiver.
+    pub fn is_exiting(&self) -> bool {
+        self.exit_started.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wants_signal(&self, signo: Signo) -> bool {
+        !self.is_exiting() && !self.signal_blocked(signo)
     }
 
     /// Dequeues a signal from the thread's pending signals.
@@ -151,6 +192,7 @@ impl ThreadSignalManager {
         self.proc.dequeue_signal(mask)
     }
 
+    /// Returns the process-level signal manager shared by this thread.
     pub fn process(&self) -> &Arc<ProcessSignalManager> {
         &self.proc
     }
@@ -239,6 +281,11 @@ impl ThreadSignalManager {
             let actions_arc = self.proc.actions();
             let mut actions = actions_arc.lock_irqsave();
             let action = actions[signo].clone();
+            if self.proc.ignores_init_default(&action)
+                || self.proc.rejects_kernel_only_signal(signo)
+            {
+                return (action.is_restartable(), PreparedSignal::Ignore);
+            }
             if action.flags.contains(SignalActionFlags::RESETHAND) {
                 actions[signo] = SignalAction::default();
             }
@@ -333,7 +380,7 @@ impl ThreadSignalManager {
                 fpstate,
             )
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = fpstate;
         #[cfg(not(target_arch = "x86_64"))]
         let aligned_sp = {
@@ -343,9 +390,9 @@ impl ThreadSignalManager {
             frame_address & !(layout.align() - 1)
         };
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut ucontext = UContext::new(uctx, prepared.restore_blocked);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let ucontext = UContext::new(uctx, prepared.restore_blocked);
         #[cfg(target_arch = "x86_64")]
         {
@@ -354,6 +401,8 @@ impl ThreadSignalManager {
                 return SignalOSAction::CoreDump;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        ucontext.set_fpstate(&fpstate);
         let frame_ptr = aligned_sp as *mut SignalFrame;
         if frame_ptr
             .vm_write(
@@ -452,6 +501,17 @@ impl ThreadSignalManager {
         F: FnMut(&mut UserContext, &SignalInfo, bool),
         C: FnMut() -> crate::arch::SignalFpState,
     {
+        if self.is_exiting() {
+            return None;
+        }
+        // Linux get_signal handles SIGNAL_GROUP_EXIT before dequeuing signals
+        // or consulting a disposition that userspace could change afterwards.
+        if self.proc.group_exit.status().is_some() {
+            return Some((
+                SignalInfo::new_kernel(Signo::SIGKILL),
+                SignalOSAction::Terminate,
+            ));
+        }
         // Fast path
         if !self.possibly_has_signal.load(Ordering::Acquire)
             && !self.proc.possibly_has_signal.load(Ordering::Acquire)
@@ -503,19 +563,66 @@ impl ThreadSignalManager {
 
         #[cfg(target_arch = "x86_64")]
         let restored_fpstate = crate::arch::SignalFpState::restore(vm, frame.ucontext.fpstate())?;
+        #[cfg(target_arch = "aarch64")]
+        let restored_fpstate = frame.ucontext.fpstate()?;
 
-        *uctx = frame.uctx;
+        // RISC-V mcontext restores every user-visible register. Preserve the
+        // live kernel-owned sstatus instead of copying it from the user stack.
+        #[cfg(target_arch = "riscv64")]
         frame.ucontext.mcontext.restore(uctx);
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            // Validate the candidate before publishing any frame state.
+            let mut restored = frame.uctx;
+            #[cfg(target_arch = "aarch64")]
+            frame.ucontext.mcontext.restore(&mut restored)?;
+            #[cfg(not(target_arch = "aarch64"))]
+            frame.ucontext.mcontext.restore(&mut restored);
+            *uctx = restored;
+        }
 
         *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
         if frame.used_sigaltstack != 0 {
             self.leave_stack();
         }
         self.possibly_has_signal.store(true, Ordering::Release);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         return Ok(restored_fpstate);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         Ok(())
+    }
+
+    /// Publishes a synchronous signal to this thread without scheduling it.
+    ///
+    /// The OS calls this for its retained current thread and notifies the
+    /// return-to-user path after this method releases the signal locks. The
+    /// normal delivery path owns any subsequent fatal group decision.
+    /// `is_traced` distinguishes Linux's protected-init rule from job stopping.
+    pub fn force_signal(&self, sig: SignalInfo, is_traced: bool) {
+        let signo = sig.signo();
+        let mut prepared = Some(crate::pending::PreparedSignalInfo::new(sig));
+        let actions_owner = self.proc.actions();
+        {
+            let mut actions = actions_owner.lock_irqsave();
+            let mut blocked = self.blocked.lock_irqsave();
+            let action = &mut actions[signo];
+            if blocked.has(signo) || matches!(action.disposition, SignalDisposition::Ignore) {
+                action.disposition = SignalDisposition::Default;
+                blocked.remove(signo);
+            }
+            if !is_traced && matches!(action.disposition, SignalDisposition::Default) {
+                self.proc.allow_init_fault_exit();
+            }
+            prepared = self.pending.lock_irqsave().put_prepared(
+                prepared
+                    .take()
+                    .expect("forced signal owns its prepared information"),
+            );
+            // A coalesced standard signal is still pending. In particular,
+            // unblocking it must publish return-to-user work again.
+            self.possibly_has_signal.store(true, Ordering::Release);
+        }
+        drop(prepared);
     }
 
     /// Sends a signal to the thread.
@@ -525,37 +632,71 @@ impl ThreadSignalManager {
     ///
     /// See [`ProcessSignalManager::send_signal`] for the process-level version.
     #[must_use]
-    pub fn send_signal(&self, sig: SignalInfo) -> bool {
+    pub fn send_signal(&self, sig: SignalInfo, defer_fatal: bool) -> bool {
         let signo = sig.signo();
-
-        // Lock by `actions`
-        let actions_arc = self.proc.actions();
-        let actions = actions_arc.lock_irqsave();
-        debug!("signal: {signo:?}");
-
-        // Skip is_ignore() when the signal is blocked in this thread OR when
-        // this thread is inside rt_sigtimedwait/sigwaitinfo waiting for it.
-        // POSIX requires that a blocked signal is queued as pending even if
-        // its default disposition is to ignore it, so that sigtimedwait() can
-        // synchronously consume it.  tgkill/tkill target a specific thread, so
-        // we must apply the same exemption here as ProcessSignalManager does
-        // for the process-level path.
-        let blocked = self.signal_blocked(signo);
-        let in_sigwait = self.is_sigwait_for(signo);
-        if !blocked && !in_sigwait && actions[signo].is_ignore(signo) {
-            return false;
-        }
-
-        if self.pending.lock_irqsave().put_signal(sig) {
-            self.possibly_has_signal.store(true, Ordering::Release);
-        }
-        let deliverable = !self.signal_blocked(signo);
-        drop(actions);
-        // The sigwait future is owned by this signal manager. Publish pending
-        // state before invoking the task-context waker and never wake while an
-        // action or pending-signal lock remains held.
+        let mut prepared = Some(crate::pending::PreparedSignalInfo::new(sig));
+        let (deliverable, _targets) = self.proc.publish_with_targets(|actions, targets| {
+            if self.proc.rejects_kernel_only_signal(signo) {
+                return false;
+            }
+            let blocked = self.signal_blocked(signo);
+            let deliverable = self.wants_signal(signo);
+            let in_sigwait = self.is_sigwait_for(signo);
+            if !blocked
+                && !in_sigwait
+                && (actions[signo].is_ignore(signo)
+                    || self.proc.ignores_init_default(&actions[signo]))
+            {
+                return false;
+            }
+            prepared = self.pending.lock_irqsave().put_prepared(
+                prepared
+                    .take()
+                    .expect("signal publication consumes its prepared info once"),
+            );
+            if prepared.is_none() {
+                self.possibly_has_signal.store(true, Ordering::Release);
+            }
+            if deliverable {
+                self.proc
+                    .complete_fatal_signal(signo, defer_fatal, &actions[signo], targets);
+            }
+            deliverable
+        });
         self.wake_sigwait(signo);
         deliverable
+    }
+
+    /// Commits the first group exit status and every peer's SIGKILL bit under
+    /// the disposition lock, like Linux do_group_exit/zap_other_threads.
+    /// The OS must hold its clone publication gate and notify peers only after
+    /// this method returns and that gate is released. The caller does not
+    /// receive an additional pending signal. Returns the winning wait status
+    /// for the caller's subsequent per-thread exit, preserving any earlier exit.
+    #[must_use]
+    pub fn begin_group_exit(&self, status: i32) -> i32 {
+        let (status, targets) = self.proc.publish_with_targets(|_, targets| {
+            if self.proc.group_exit.begin(status) {
+                for (_, target) in targets {
+                    if !core::ptr::eq(self, Arc::as_ref(target)) {
+                        target.publish_group_kill();
+                    }
+                }
+            }
+            self.proc
+                .group_exit
+                .status()
+                .expect("group exit was committed")
+        });
+        drop(targets);
+        status
+    }
+
+    /// Allocation-free SIGKILL publication used by Linux group exit. The group
+    /// decision owns the original exit code; no per-thread sigqueue is needed.
+    pub(super) fn publish_group_kill(&self) {
+        self.pending.lock_irqsave().set.add(Signo::SIGKILL);
+        self.possibly_has_signal.store(true, Ordering::Release);
     }
 
     /// Gets the blocked signals.
@@ -598,6 +739,8 @@ impl ThreadSignalManager {
         *self.stack.lock_irqsave() = stack.without_runtime_flags();
     }
 
+    /// Returns whether one or more signal handlers are currently executing on
+    /// the alternate signal stack.
     pub fn stack_active(&self) -> bool {
         *self.stack_active_depth.lock_irqsave() > 0
     }
@@ -641,10 +784,72 @@ mod tests {
     }
 
     #[test]
+    fn forced_signal_unblocks_and_keeps_the_first_pending_record() {
+        let actions = Arc::new(RawSpinLock::new(SignalActions::default()));
+        let process = Arc::new(ProcessSignalManager::new(
+            actions.clone(),
+            0,
+            Arc::default(),
+        ));
+        let thread = ThreadSignalManager::new(1, process).unwrap();
+        let mut mask = SignalSet::default();
+        mask.add(Signo::SIGSYS);
+        thread.set_blocked(mask);
+        let mut action_mask = SignalSet::default();
+        action_mask.add(Signo::SIGUSR1);
+        {
+            let mut guard = actions.lock_irqsave();
+            guard[Signo::SIGSYS].disposition = SignalDisposition::Ignore;
+            guard[Signo::SIGSYS].mask = action_mask;
+            guard[Signo::SIGSYS].flags = SignalActionFlags::ONSTACK;
+        }
+        let first = SignalInfo::new_seccomp(crate::SeccompSignal {
+            instruction_pointer: 0x1234,
+            number: 1,
+            audit_arch: 0,
+            data: 7,
+        });
+        let _deliverable = thread.send_signal(first, false);
+        assert!(thread.dequeue_deliverable(&!mask).is_none());
+        assert!(!thread.has_pending_signal_work());
+        let second = SignalInfo::new_seccomp(crate::SeccompSignal {
+            instruction_pointer: 0x5678,
+            number: 2,
+            audit_arch: 0,
+            data: 9,
+        });
+        let ((), locked_heap_operations) =
+            crate::allocation_audit::with_action_lock(&actions, || {
+                thread.force_signal(second, false)
+            });
+        assert_eq!(locked_heap_operations, 0);
+        assert!(!thread.blocked().has(Signo::SIGSYS));
+        assert!(thread.has_pending_signal_work());
+        {
+            let guard = actions.lock_irqsave();
+            assert!(matches!(
+                guard[Signo::SIGSYS].disposition,
+                SignalDisposition::Default
+            ));
+            assert_eq!(
+                bytemuck::bytes_of(&guard[Signo::SIGSYS].mask),
+                bytemuck::bytes_of(&action_mask)
+            );
+            assert_eq!(
+                guard[Signo::SIGSYS].flags.bits(),
+                SignalActionFlags::ONSTACK.bits()
+            );
+        }
+        let pending = thread.dequeue_signal(&!SignalSet::default()).unwrap();
+        assert_eq!(pending.errno(), 7);
+        assert!(!thread.pending().has(Signo::SIGSYS));
+    }
+
+    #[test]
     fn sigwait_waker_only_fires_for_the_published_set() {
-        let actions = Arc::new(SpinLock::new(SignalActions::default()));
-        let process = Arc::new(ProcessSignalManager::new(actions, 0));
-        let thread = ThreadSignalManager::new(1, process);
+        let actions = Arc::new(RawSpinLock::new(SignalActions::default()));
+        let process = Arc::new(ProcessSignalManager::new(actions, 0, Arc::default()));
+        let thread = ThreadSignalManager::new(1, process).unwrap();
         let counter = Arc::new(CountWake(AtomicUsize::new(0)));
         let waker = Waker::from(counter.clone());
         let mut set = SignalSet::default();
@@ -655,7 +860,7 @@ mod tests {
         thread.wake_sigwait(Signo::SIGURG);
         assert_eq!(counter.0.load(Ordering::Relaxed), 0);
 
-        let _deliverable = thread.send_signal(SignalInfo::new_kernel(Signo::SIGCHLD));
+        let _deliverable = thread.send_signal(SignalInfo::new_kernel(Signo::SIGCHLD), false);
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
 
         thread.finish_sigwait();

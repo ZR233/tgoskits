@@ -20,12 +20,16 @@ uboot_config = "configs/snapshot-uboot.toml"
     )
     .unwrap();
 
+    let custom_config = root.path().join("custom-build.toml");
+    fs::write(&custom_config, "").unwrap();
+
     let app = test_app_context(root.path());
 
     let (request, snapshot) = prepare_arceos_request(
         &app,
         BuildCliArgs {
-            config: Some(PathBuf::from("/tmp/custom-build.toml")),
+            preset: None,
+            config: Some(custom_config.clone()),
             package: Some("from-cli".into()),
             arch: Some("aarch64".into()),
             target: Some(DEFAULT_ARCEOS_TARGET.into()),
@@ -41,10 +45,7 @@ uboot_config = "configs/snapshot-uboot.toml"
     assert_eq!(request.target, DEFAULT_ARCEOS_TARGET);
     assert_eq!(request.smp, Some(4));
     assert!(request.debug);
-    assert_eq!(
-        request.build_info_path,
-        PathBuf::from("/tmp/custom-build.toml")
-    );
+    assert_eq!(request.config_path().unwrap().to_path_buf(), custom_config);
     assert_eq!(request.qemu_config, Some(PathBuf::from("/tmp/qemu.toml")));
     assert_eq!(request.uboot_config, None);
     assert_eq!(snapshot.package.as_deref(), Some("from-cli"));
@@ -125,12 +126,22 @@ qemu_config = "configs/qemu.toml"
     assert_eq!(request.package, "arceos-helloworld");
     assert_eq!(request.arch, "aarch64");
     assert_eq!(request.target, "aarch64-unknown-none-softfloat");
-    assert_eq!(request.build_info_path, config_path);
+    assert_eq!(request.config_path().unwrap().to_path_buf(), config_path);
     assert_eq!(
         request.qemu_config,
         Some(root.path().join("configs/qemu.toml"))
     );
     assert_eq!(snapshot.config, Some(PathBuf::from("configs/board.toml")));
+
+    // Restoring a file selection must read its current preset, not promote the
+    // previous file control key into a competing CLI selector.
+    fs::write(&config_path, "preset = 'qemu-aarch64'\n").unwrap();
+    let (_, snapshot) = prepare_arceos_request(&app, BuildCliArgs::default(), None, None).unwrap();
+    app.store_arceos_snapshot(&snapshot).unwrap();
+    fs::write(&config_path, "preset = 'qemu-riscv64'\n").unwrap();
+    let (request, _) = prepare_arceos_request(&app, BuildCliArgs::default(), None, None).unwrap();
+    assert_eq!(request.arch, "riscv64");
+    assert_eq!(request.target, ax_config::boards::TARGET_RISCV64);
 }
 
 #[test]
@@ -167,6 +178,7 @@ qemu_config = "configs/qemu.toml"
     let (request, snapshot) = prepare_arceos_request(
         &app,
         BuildCliArgs {
+            preset: None,
             config: Some(config_path.clone()),
             package: None,
             arch: None,
@@ -182,7 +194,7 @@ qemu_config = "configs/qemu.toml"
     assert_eq!(request.package, "arceos-helloworld");
     assert_eq!(request.arch, "aarch64");
     assert_eq!(request.target, "aarch64-unknown-none-softfloat");
-    assert_eq!(request.build_info_path, config_path);
+    assert_eq!(request.config_path().unwrap().to_path_buf(), config_path);
     assert_eq!(request.qemu_config, None);
     assert_eq!(
         snapshot.config,
@@ -219,6 +231,7 @@ config = "configs/orangepi.toml"
     let (request, snapshot) = prepare_arceos_request(
         &app,
         BuildCliArgs {
+            preset: None,
             package: Some("arceos-helloworld".to_string()),
             ..Default::default()
         },
@@ -228,60 +241,13 @@ config = "configs/orangepi.toml"
     .unwrap();
 
     assert_eq!(request.package, "arceos-helloworld");
-    assert_eq!(
-        request.build_info_path,
-        crate::arceos::build::default_build_info_path(
-            "arceos-helloworld",
-            "aarch64-unknown-none-softfloat",
-        )
-        .unwrap()
-    );
+    assert_eq!(request.config_path(), None);
+    assert_eq!(request.source, crate::build::ConfigSource::Custom);
+    assert!(!root.path().join("tmp/axbuild/config").exists());
     assert_ne!(
         snapshot.config,
         Some(PathBuf::from("configs/orangepi.toml"))
     );
-}
-
-#[test]
-fn prepare_request_explicit_config_drops_snapshot_platform_mode() {
-    let root = tempdir().unwrap();
-    write_snapshot_text(
-        root.path(),
-        ARCEOS_SNAPSHOT_FILE,
-        r#"
-package = "from-snapshot"
-arch = "riscv64"
-target = "riscv64gc-unknown-none-elf"
-smp = 4
-
-[qemu]
-qemu_config = "configs/snapshot-qemu.toml"
-"#,
-    )
-    .unwrap();
-
-    let app = test_app_context(root.path());
-
-    let (request, snapshot) = prepare_arceos_request(
-        &app,
-        BuildCliArgs {
-            config: Some(PathBuf::from("/tmp/build-riscv64.toml")),
-            package: Some("arceos-test-suit".into()),
-            arch: None,
-            target: Some("riscv64gc-unknown-none-elf".into()),
-            smp: None,
-            debug: false,
-        },
-        None,
-        None,
-    )
-    .unwrap();
-
-    assert_eq!(request.package, "arceos-test-suit");
-    assert_eq!(request.smp, None);
-    assert_eq!(request.qemu_config, None);
-    assert_eq!(snapshot.smp, None);
-    assert_eq!(snapshot.qemu.qemu_config, None);
 }
 
 #[test]
@@ -295,7 +261,7 @@ fn prepare_request_requires_package() {
 }
 
 #[test]
-fn prepare_request_rejects_package_override_for_c_app_config() {
+fn prepare_request_validates_c_app_package_after_cli_override() {
     let root = tempdir().unwrap();
     let config_path = root.path().join("configs/c-app.toml");
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
@@ -315,7 +281,8 @@ log = "Info"
     let err = prepare_arceos_request(
         &app,
         BuildCliArgs {
-            config: Some(config_path),
+            preset: None,
+            config: Some(config_path.clone()),
             package: Some("arceos-helloworld".into()),
             ..Default::default()
         },
@@ -324,50 +291,35 @@ log = "Info"
     )
     .unwrap_err();
 
-    assert!(err.to_string().contains("app-c"));
-    assert!(err.to_string().contains("ax-libc"));
-}
+    let diagnostic = format!("{err:#}");
+    assert!(diagnostic.contains("app-c"));
+    assert!(diagnostic.contains("ax-libc"));
 
-#[test]
-fn prepare_request_resolves_arceos_target_from_arch() {
-    let root = tempdir().unwrap();
-    let app = test_app_context(root.path());
-
-    let (request, snapshot) = prepare_arceos_request(
+    let app_dir = config_path.parent().unwrap().join("c");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(app_dir.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    let (request, _) = prepare_arceos_request(
         &app,
         BuildCliArgs {
-            config: None,
-            package: Some("arceos-helloworld".into()),
-            arch: Some("x86_64".into()),
-            target: None,
-            smp: None,
-            debug: false,
+            preset: None,
+            config: Some(config_path.clone()),
+            package: Some(crate::arceos::cbuild::AX_LIBC_PACKAGE.into()),
+            ..Default::default()
         },
         None,
         None,
     )
     .unwrap();
-
-    assert_eq!(request.arch, "x86_64");
-    assert_eq!(request.target, "x86_64-unknown-none");
-    assert_eq!(snapshot.arch.as_deref(), Some("x86_64"));
-    assert_eq!(snapshot.target.as_deref(), Some("x86_64-unknown-none"));
-}
-
-#[test]
-fn should_use_loongarch_lvz_only_for_axvisor_loongarch() {
-    assert!(should_use_loongarch_lvz_for(
-        crate::axvisor::build::AXVISOR_PACKAGE,
-        "loongarch64-unknown-none-softfloat"
-    ));
-    assert!(!should_use_loongarch_lvz_for(
-        crate::axvisor::build::AXVISOR_PACKAGE,
-        "riscv64gc-unknown-none-elf"
-    ));
-    assert!(!should_use_loongarch_lvz_for(
-        STARRY_PACKAGE,
-        "loongarch64-unknown-none-softfloat"
-    ));
+    let mode = crate::arceos::build::arceos_build_mode(&request.config).unwrap();
+    match mode {
+        crate::arceos::build::ArceosBuildMode::AppC {
+            app_dir: resolved, ..
+        } => {
+            assert_eq!(resolved, app_dir.canonicalize().unwrap());
+            assert_eq!(request.package, crate::arceos::cbuild::AX_LIBC_PACKAGE);
+        }
+        crate::arceos::build::ArceosBuildMode::Rust => panic!("expected the C application path"),
+    }
 }
 
 #[test]
@@ -389,60 +341,6 @@ fn find_loongarch_qemu_dir_prefers_explicit_env_override() {
         find_loongarch_qemu_dir(),
         Some(qemu_bin_dir.path().to_path_buf())
     );
-}
-
-#[test]
-fn find_loongarch_qemu_dir_uses_latest_cache() {
-    let _lock = ENV_LOCK.lock().unwrap();
-    let home = tempdir().unwrap();
-    let qemu_dir = home
-        .path()
-        .join(".cache/axvisor/qemu-lvz")
-        .join("latest")
-        .join("bin");
-
-    fs::create_dir_all(&qemu_dir).unwrap();
-    fs::write(qemu_dir.join("qemu-system-loongarch64"), "").unwrap();
-
-    let _qemu_dir = TempEnvVar::unset("AXBUILD_QEMU_DIR");
-    let _qemu_bin = TempEnvVar::unset("AXBUILD_QEMU_SYSTEM_LOONGARCH64");
-    let _home = TempEnvVar::set("HOME", home.path());
-
-    assert_eq!(find_loongarch_qemu_dir(), Some(qemu_dir));
-}
-
-#[test]
-fn find_loongarch_qemu_dir_honors_custom_latest_cache_root() {
-    let _lock = ENV_LOCK.lock().unwrap();
-    let cache = tempdir().unwrap();
-    let qemu_dir = cache.path().join("latest").join("bin");
-
-    fs::create_dir_all(&qemu_dir).unwrap();
-    fs::write(qemu_dir.join("qemu-system-loongarch64"), "").unwrap();
-
-    let _qemu_dir = TempEnvVar::unset("AXBUILD_QEMU_DIR");
-    let _qemu_bin = TempEnvVar::unset("AXBUILD_QEMU_SYSTEM_LOONGARCH64");
-    let _home = TempEnvVar::unset("HOME");
-    let _cache = TempEnvVar::set("AXVISOR_QEMU_LVZ_CACHE", cache.path());
-
-    assert_eq!(find_loongarch_qemu_dir(), Some(qemu_dir));
-}
-
-#[test]
-fn find_loongarch_qemu_dir_uses_existing_cached_version() {
-    let _lock = ENV_LOCK.lock().unwrap();
-    let cache = tempdir().unwrap();
-    let qemu_dir = cache.path().join("abcdef1234567890").join("bin");
-
-    fs::create_dir_all(&qemu_dir).unwrap();
-    fs::write(qemu_dir.join("qemu-system-loongarch64"), "").unwrap();
-
-    let _qemu_dir = TempEnvVar::unset("AXBUILD_QEMU_DIR");
-    let _qemu_bin = TempEnvVar::unset("AXBUILD_QEMU_SYSTEM_LOONGARCH64");
-    let _home = TempEnvVar::unset("HOME");
-    let _cache = TempEnvVar::set("AXVISOR_QEMU_LVZ_CACHE", cache.path());
-
-    assert_eq!(find_loongarch_qemu_dir(), Some(qemu_dir));
 }
 
 #[test]
@@ -470,8 +368,9 @@ uboot_config = "configs/uboot-aarch64.toml"
     let (request, snapshot) = prepare_arceos_request(
         &app,
         BuildCliArgs {
+            preset: None,
             config: None,
-            package: None,
+            package: Some("arceos-helloworld".into()),
             arch: None,
             target: Some("riscv64gc-unknown-none-elf".into()),
             smp: None,

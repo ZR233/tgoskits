@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
+use ostool::run::qemu::QemuConfig;
 use regex_automata::{
     Input,
     dfa::{Automaton, dense},
@@ -178,24 +179,44 @@ fn append_bounded_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
 
 pub(crate) fn capture_required_success_output(
     success_regex: &[String],
-    capture: Option<crate::backtrace::BacktraceQemuCapture>,
-) -> (
-    Option<crate::backtrace::BacktraceQemuCapture>,
-    Option<QemuSuccessOutput>,
-) {
+) -> Option<QemuSuccessOutput> {
     if success_regex.is_empty() {
-        return (capture, None);
+        return None;
     }
 
     let success_output = QemuSuccessOutput::new(success_regex);
-    let capture = match capture {
-        Some(capture) => capture.with_success_output(success_output.clone()),
-        None => crate::backtrace::BacktraceQemuCapture::success_output_only(success_output.clone()),
-    };
-    (Some(capture), Some(success_output))
+    Some(success_output)
+}
+
+pub(crate) fn configured_success_regex(qemu: &QemuConfig) -> Vec<String> {
+    qemu.shell_check_steps
+        .last()
+        .and_then(|step| step.success_regex.as_ref())
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn replace_configured_success_regex(qemu: &mut QemuConfig, patterns: Vec<String>) {
+    if let Some(step) = qemu.shell_check_steps.last_mut() {
+        step.success_regex = Some(patterns);
+    }
 }
 
 const BENIGN_QEMU_STOP_ERROR: &str = "QEMU stopped without matching a configured success regex";
+const INCOMPLETE_SHELL_SEQUENCE_PREFIX: &str =
+    "shell check sequence ended before shell_check_steps[";
+
+fn incomplete_shell_sequence_step(message: &str) -> Option<usize> {
+    let rest = message.strip_prefix(INCOMPLETE_SHELL_SEQUENCE_PREFIX)?;
+    let (index, suffix) = rest.split_once(']')?;
+    if suffix != " completed"
+        || index.is_empty()
+        || !index.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    index.parse().ok()
+}
 
 fn is_benign_qemu_stop_error(err: &anyhow::Error) -> bool {
     let message = err.to_string();
@@ -208,6 +229,26 @@ fn is_benign_qemu_stop_error(err: &anyhow::Error) -> bool {
         .and_then(|suffix| suffix.strip_prefix("; transcript tail:"))
         .is_some_and(|transcript| transcript.is_empty() || transcript.starts_with('\n'))
 }
+/// Host profile collection can finish after QEMU stops. Only that explicitly
+/// verified completion may replace an unfinished guest shell sequence.
+pub(crate) fn verify_qemu_host_completion_contract(
+    run_result: Result<()>,
+    success_output: Option<&QemuSuccessOutput>,
+    verified_host_step: Option<usize>,
+) -> Result<()> {
+    let run_result = match run_result {
+        Err(error)
+            if success_output.is_some()
+                && verified_host_step.is_some()
+                && incomplete_shell_sequence_step(&error.to_string()) == verified_host_step =>
+        {
+            Ok(())
+        }
+        result => result,
+    };
+    verify_qemu_success_contract(run_result, success_output)
+}
+
 pub(crate) fn verify_qemu_success_contract(
     run_result: Result<()>,
     success_output: Option<&QemuSuccessOutput>,
@@ -240,9 +281,30 @@ pub(crate) fn verify_qemu_success_contract(
 {tail}"
     )
 }
+
+/// Preserve the primary QEMU failure and retain simultaneous coverage context.
+pub(crate) fn combine_qemu_and_coverage_results(
+    qemu_result: Result<()>,
+    coverage_result: Result<()>,
+) -> Result<()> {
+    match (qemu_result, coverage_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(coverage_error)) => Err(coverage_error),
+        (Err(qemu_error), Ok(())) => Err(qemu_error),
+        (Err(qemu_error), Err(coverage_error)) if is_benign_qemu_stop_error(&qemu_error) => {
+            Err(coverage_error)
+        }
+        (Err(qemu_error), Err(coverage_error)) => Err(anyhow::anyhow!(
+            "{qemu_error:#}; additional coverage failure: {coverage_error:#}"
+        )),
+    }
+}
 #[cfg(test)]
 mod tests {
-    use super::{QemuSuccessOutput, TRANSCRIPT_TAIL_BYTES, verify_qemu_success_contract};
+    use super::{
+        QemuSuccessOutput, TRANSCRIPT_TAIL_BYTES, combine_qemu_and_coverage_results,
+        verify_qemu_host_completion_contract, verify_qemu_success_contract,
+    };
 
     fn captured_output(patterns: &[&str], chunks: &[&[u8]]) -> QemuSuccessOutput {
         let patterns = patterns.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -291,6 +353,91 @@ mod tests {
             Some(&output),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn incomplete_guest_sequence_is_not_overridden_by_its_last_marker() {
+        let output = captured_output(&["DONE"], &[b"DONE\n"]);
+        let error = verify_qemu_success_contract(
+            Err(anyhow::anyhow!(
+                "shell check sequence ended before shell_check_steps[1] completed"
+            )),
+            Some(&output),
+        );
+        assert!(
+            error.is_err(),
+            "missing earlier guest steps must remain a failure"
+        );
+    }
+
+    #[test]
+    fn incomplete_shell_sequence_is_accepted_after_host_completion() {
+        let output = captured_output(&["AXTEST_COVERAGE_DONE"], &[b"AXTEST_COVERAGE_DONE\n"]);
+
+        verify_qemu_host_completion_contract(
+            Err(anyhow::anyhow!(
+                "shell check sequence ended before shell_check_steps[0] completed"
+            )),
+            Some(&output),
+            Some(0),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unverified_host_completion_cannot_override_a_missing_guest_step() {
+        let output = captured_output(&["DONE"], &[b"DONE\n"]);
+        assert!(
+            verify_qemu_host_completion_contract(
+                Err(anyhow::anyhow!(
+                    "shell check sequence ended before shell_check_steps[0] completed"
+                )),
+                Some(&output),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_qemu_host_completion_contract(
+                Err(anyhow::anyhow!("guest step matched fail_regex")),
+                Some(&output),
+                Some(0),
+            )
+            .is_err()
+        );
+        assert!(
+            verify_qemu_host_completion_contract(
+                Err(anyhow::anyhow!(
+                    "shell check sequence ended before shell_check_steps[0] completed"
+                )),
+                Some(&output),
+                Some(1),
+            )
+            .is_err(),
+            "host profile completion cannot replace an earlier guest step"
+        );
+        assert!(
+            verify_qemu_host_completion_contract(
+                Err(anyhow::anyhow!(
+                    "shell check sequence ended before shell_check_steps[0] completed"
+                )),
+                None,
+                Some(0),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn qemu_failure_remains_primary_when_coverage_also_fails() {
+        let error = combine_qemu_and_coverage_results(
+            Err(anyhow::anyhow!("QEMU launch failed")),
+            Err(anyhow::anyhow!("profile missing")),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().starts_with("QEMU launch failed"));
+        assert!(error.to_string().contains("profile missing"));
     }
     #[test]
     fn extended_benign_stop_error_is_not_ignored() {
@@ -346,15 +493,6 @@ mod tests {
     }
 
     #[test]
-    fn runner_error_takes_precedence_over_missing_marker() {
-        let output = captured_output(&["PASS"], &[]);
-        let err = verify_qemu_success_contract(Err(anyhow::anyhow!("QEMU timeout")), Some(&output))
-            .unwrap_err();
-
-        assert_eq!(err.to_string(), "QEMU timeout");
-    }
-
-    #[test]
     fn success_marker_after_boot_log_and_across_chunks_is_accepted() {
         let output = captured_output(
             &[r"(?m)^guest smp ipi pass!\s*$"],
@@ -376,6 +514,24 @@ mod tests {
             &[r"(?m)^STARRY_GROUPED_TESTS_PASSED$"],
             &[b"STARRY_GROUPED_", b"TESTS_PASSED\n"],
         );
+        verify_qemu_success_contract(Ok(()), Some(&output)).unwrap();
+    }
+
+    #[test]
+    fn ovmf_acpi_success_requires_a_standalone_guest_marker() {
+        // Shipped configuration contracts are checked by repository-owned CI
+        // tests; this library test must also compile outside that repository.
+        let patterns = [r"(?m)^AXVISOR_X86_OVMF_ACPI_PASSED\s*$"];
+        let output = captured_output(
+            &patterns,
+            &[
+                b"error: AXVISOR_X86_OVMF_ACPI_PASSED was not observed\n",
+                b"AXVISOR_X86_OVMF_ACPI_PASSED failed\n",
+            ],
+        );
+        assert!(verify_qemu_success_contract(Ok(()), Some(&output)).is_err());
+        output.append(b"AXVISOR_X86_OVMF_");
+        output.append(b"ACPI_PASSED\r\n");
         verify_qemu_success_contract(Ok(()), Some(&output)).unwrap();
     }
 
@@ -443,13 +599,5 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.to_string(), "QEMU timeout");
-    }
-
-    #[test]
-    fn success_only_output_does_not_enable_backtrace_block_capture() {
-        let output = captured_output(&["PASS"], &[]);
-        let capture = crate::backtrace::BacktraceQemuCapture::success_output_only(output);
-
-        assert!(!capture.captures_backtrace_blocks());
     }
 }

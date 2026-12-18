@@ -1,6 +1,6 @@
 [package]
 name = "ax-libc"
-version = "0.5.35"
+version = "0.5.41"
 repository = "https://github.com/rcore-os/tgoskits"
 edition.workspace = true
 authors = [
@@ -34,7 +34,6 @@ tls = ["alloc", "ax-runtime/tls"]
 
 # Scheduler diagnostics
 lockdep = ["ax-posix-api/lockdep", "ax-runtime/lockdep"]
-stack-protector = ["ax-runtime/stack-protector"]
 
 # File system
 fs = ["ax-posix-api/fs", "ax-runtime/fs", "fd"]

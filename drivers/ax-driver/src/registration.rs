@@ -21,7 +21,12 @@ where
     irq
 }
 
-#[cfg(any(feature = "display", feature = "input", feature = "vsock"))]
+#[cfg(any(
+    feature = "display",
+    feature = "input",
+    feature = "vsock",
+    feature = "audio"
+))]
 pub trait TakeRegistered {
     type Output;
 

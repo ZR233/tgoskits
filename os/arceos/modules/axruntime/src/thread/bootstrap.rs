@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::*;
 
 static TASK_SYSTEM: LazyInit<Pin<Box<TaskSystem>>> = LazyInit::new();
@@ -61,16 +63,84 @@ fn with_irq_cpu_pin<R>(operation: impl for<'scope> FnOnce(&CpuPin<'scope>) -> R)
 
 /// Creates the global task system and the primary CPU-local scheduler object.
 pub(crate) fn initialize_primary(cpu_id: usize) -> Result<(), TaskError> {
+    let cpu_count = ax_hal::cpu_num();
+    let nohz_full = crate::build_info::NOHZ_FULL_MASK;
+    let exclusive_pool = crate::build_info::EXCLUSIVE_CPU_POOL;
+    let housekeeping = crate::build_info::HOUSEKEEPING_CPUS;
+    configure_irq_housekeeping(cpu_id, cpu_count, exclusive_pool, housekeeping)?;
+    if nohz_full != 0 {
+        if cpu_count < u128::BITS as usize && nohz_full >> cpu_count != 0 {
+            error!("runtime.nohz_full selects a CPU outside the boot topology of {cpu_count} CPUs");
+            return Err(TaskError::InvalidConfiguration);
+        }
+        if cpu_count > 1 && !cfg!(any(feature = "ipi", feature = "wake-ipi")) {
+            error!("runtime.nohz_full on SMP requires scheduler IPI delivery");
+            return Err(TaskError::InvalidConfiguration);
+        }
+        if ax_hal::time::scheduler_clock_stability()
+            != ax_hal::time::SchedulerClockStability::Stable
+        {
+            error!("runtime.nohz_full requires a stable scheduler clock");
+            return Err(TaskError::InvalidConfiguration);
+        }
+        info!("Adaptive scheduler ticks enabled on logical CPU mask {nohz_full:#x}");
+    }
     // Linux's periodic Fair balance is a scheduler-tick fallback. Keep the
     // runtime's diagnostic tick override as one complete latency bound instead
     // of leaving an independent hard-coded 10 ms balance deadline active.
-    let config = TaskSystemConfig::new(ax_hal::cpu_num())
-        .with_balance_interval_ns(crate::build_info::SCHEDULER_TICK_INTERVAL_NANOS);
-    let system = Box::pin(TaskSystem::new(config)?);
+    let config = TaskSystemConfig::new(cpu_count)
+        .with_balance_interval_ns(crate::build_info::SCHEDULER_TICK_INTERVAL_NANOS)
+        .with_nohz_full_mask(nohz_full)
+        .with_exclusive_cpu_pool(exclusive_pool)
+        .with_housekeeping_cpus(housekeeping);
+    let capacities = (0..config.cpu_count())
+        .map(|cpu| ax_hal::topology::cpu_capacity(cpu).ok_or(TaskError::InvalidConfiguration))
+        .collect::<Result<Vec<_>, _>>()?;
+    let system = Box::pin(TaskSystem::new_with_cpu_capacities(config, &capacities)?);
     TASK_SYSTEM.init_once(system);
     let bootstrap = initialize_current_cpu(cpu_id)?;
     PRIMARY_BOOTSTRAP_THREAD.init_once(PrimaryBootstrapThread(bootstrap));
     Ok(())
+}
+
+fn configure_irq_housekeeping(
+    cpu_id: usize,
+    cpu_count: usize,
+    exclusive_pool: u128,
+    requested: u128,
+) -> Result<(), TaskError> {
+    if exclusive_pool == 0 && requested == 0 {
+        return Ok(());
+    }
+    if !cfg!(all(target_arch = "aarch64", feature = "smp"))
+        || !(1..=u128::BITS as usize).contains(&cpu_count)
+    {
+        error!("CPU partitioning requires AArch64 SMP host IRQ routing");
+        return Err(TaskError::InvalidConfiguration);
+    }
+    let possible = u128::MAX >> (u128::BITS as usize - cpu_count);
+    let shared = possible & !exclusive_pool;
+    let housekeeping = if requested == 0 { shared } else { requested };
+    let mut cpus = ax_hal::irq::CpuMask::empty();
+    for cpu in 0..cpu_count {
+        if housekeeping & (1_u128 << cpu) != 0 {
+            cpus.insert(ax_hal::irq::CpuId(cpu));
+        }
+    }
+    if exclusive_pool & !possible != 0
+        || housekeeping & !shared != 0
+        || !cpus.contains(ax_hal::irq::CpuId(cpu_id))
+    {
+        error!(
+            "CPU partitioning needs the boot CPU in housekeeping and all selected CPUs in the \
+             boot topology"
+        );
+        return Err(TaskError::InvalidConfiguration);
+    }
+    ax_hal::irq::initialize_housekeeping_irqs(cpus, ax_hal::irq::CpuId(cpu_id)).map_err(|error| {
+        error!("failed to constrain host IRQ routes to housekeeping CPUs: {error}");
+        TaskError::InvalidConfiguration
+    })
 }
 
 /// Installs temporary TLS before platform late-init can enter Rust code that
@@ -149,6 +219,8 @@ pub(crate) fn run_idle() -> ! {
     loop {
         ax_task::runtime::switch::schedule_current_cpu()
             .unwrap_or_else(|error| panic!("idle scheduler safe point failed: {error}"));
+        #[cfg(feature = "fault-injection")]
+        super::creation_probe::service_idle_cpu_round_trip();
         ax_task::runtime::cpu::idle_current_cpu_once()
             .unwrap_or_else(|error| panic!("idle wait handshake failed: {error}"));
     }
@@ -182,7 +254,7 @@ fn initialize_current_cpu(cpu_id: usize) -> Result<ThreadId, TaskError> {
     #[cfg(feature = "uspace")]
     {
         let kernel_root = if cfg!(any(target_arch = "x86_64", target_arch = "riscv64")) {
-            ax_hal::asm::read_kernel_page_table().as_usize()
+            ax_cpu::mmu::read_kernel_page_table().as_usize()
         } else {
             0
         };
@@ -287,7 +359,7 @@ pub(super) fn task_system() -> Option<&'static TaskSystem> {
 fn with_current_cpu_local_mut_for_boot<R>(
     operation: impl for<'cpu> FnOnce(Pin<&'cpu mut CpuLocal>) -> Result<R, TaskError>,
 ) -> Result<R, TaskError> {
-    if ax_hal::asm::irqs_enabled() {
+    if ax_cpu::interrupt::irqs_enabled() {
         return Err(TaskError::InvalidConfiguration);
     }
     // SAFETY: this CPU has installed its final area but remains offline with
@@ -310,44 +382,11 @@ fn with_current_cpu_local_mut_for_boot<R>(
     }
 }
 
-struct RuntimeIrqScope;
-
-impl RuntimeIrqScope {
-    fn enter() -> Self {
-        crate::guard::enter_irq();
-        Self
-    }
-}
-
-impl Drop for RuntimeIrqScope {
-    fn drop(&mut self) {
-        crate::guard::exit_irq("runtime CPU owner");
-    }
-}
-
-pub(super) fn with_current_cpu_local_mut_owner<R>(
-    operation: impl for<'cpu> FnOnce(Pin<&'cpu mut CpuLocal>) -> Result<R, TaskError>,
-) -> Result<R, TaskError> {
-    let _irq = RuntimeIrqScope::enter();
-    // SAFETY: RuntimeIrqScope prevents migration and local re-entry for the
-    // complete pin and dynamically gated owner borrow.
-    unsafe {
-        with_current_cpu_pin(|pin| {
-            let remote = current_cpu_remote(pin).ok_or(TaskError::NotInitialized)?;
-            let raw = CPU_LOCAL_OWNER_HANDLE.read_current(pin);
-            if raw == 0 {
-                return Err(TaskError::NotInitialized);
-            }
-            // SAFETY: publication pairs this owner pointer with `remote`; its
-            // gate excludes every overlapping runtime-derived mutable borrow.
-            let mut cpu = remote.claim_local(ptr::with_exposed_provenance_mut::<CpuLocal>(raw))?;
-            operation(cpu.as_pin_mut())
-        })
-    }
-}
-
 pub(crate) fn current_cpu_remote(cpu_pin: &CpuPin) -> Option<&'static CpuRemote> {
-    let raw = current_cpu_remote_handle(cpu_pin).into_raw();
+    let raw = CPU_REMOTE_HANDLE.with_current(cpu_pin, |slot| {
+        slot.get()
+            .map(|_| initialized_cpu_remote_handle(slot).into_raw())
+    })?;
     // SAFETY: bootstrap cached the Arc-backed endpoint from TaskSystem before
     // online publication, and TaskSystem retains it until shutdown.
     let remote = unsafe { &*ptr::with_exposed_provenance::<CpuRemote>(raw) };
@@ -404,7 +443,9 @@ mod tests {
     #[test]
     fn scheduler_remote_handle_uses_pre_pin_current_cpu_area() {
         std::thread::spawn(|| {
-            const TEST_REMOTE_HANDLE: usize = 0x1000;
+            let system = TaskSystem::new(TaskSystemConfig::new(1)).unwrap();
+            let expected = system.runtime_cpu_remote_handle(CpuId::new(0));
+            assert!(!expected.is_none());
 
             ax_hal::percpu::initialize_host_test_cpu();
             // SAFETY: this fresh host thread models one offline, non-migrating
@@ -412,7 +453,7 @@ mod tests {
             unsafe {
                 with_current_cpu_pin(|pin| {
                     CPU_REMOTE_HANDLE.with_current(pin, |slot| {
-                        slot.call_once(|| TEST_REMOTE_HANDLE);
+                        slot.call_once(|| expected.into_raw());
                     });
                 })
             };
@@ -421,7 +462,7 @@ mod tests {
             // SAFETY: the modeled CPU cannot migrate, switch context, or take
             // interrupts for the complete observation.
             let handle = unsafe { scheduler_current_cpu_remote_handle() };
-            assert_eq!(handle.into_raw(), TEST_REMOTE_HANDLE);
+            assert_eq!(handle, expected);
             assert_eq!(
                 cpu_local::host_test::register_read_counts(),
                 cpu_local::host_test::RegisterReadCounts {

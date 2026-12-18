@@ -265,118 +265,22 @@ capacity = "20GiB"
 }
 
 #[test]
-fn ivc_channel_uses_catalog_and_planned_mmio_aperture() {
-    const IVC_APERTURE_SIZE: u64 = 0x100_0000;
-
+fn axvm_catalog_rejects_removed_ivc_channel() {
     let config = GuestConfig::from_toml(
         r#"
 [devices]
 [[devices.virtual]]
 id = "ivc0"
 model = "ivc-channel"
-"#,
-    )
-    .unwrap();
-
-    let mut catalog = ConfiguredDeviceCatalog::new();
-    axvm::machine::register_devices(&mut catalog).unwrap();
-    let controller_id = DeviceNodeId::new("controller").unwrap();
-    let context = DeviceInstantiationContext::new()
-        .with_default_wired_controller(controller_id.clone(), InterruptControllerId::new(0));
-    let mut graph = DeviceGraphBuilder::new();
-    graph
-        .add(DeviceNodeSpec::virtual_device(
-            controller_id,
-            Arc::new(ControllerModel),
-        ))
-        .unwrap();
-    for request in config.devices.virtual_device_requests() {
-        let node = catalog.instantiate_node(request, &context).unwrap();
-        graph.add(node).unwrap();
-    }
-
-    let mut pools = ResourcePools::new();
-    pools
-        .add_auto_mmio(0x1000_0000..0x1000_0000 + IVC_APERTURE_SIZE)
-        .unwrap();
-    pools
-        .add_auto_controller_inputs(
-            InterruptControllerId::new(0),
-            ControllerInputId::new(32)..ControllerInputId::new(33),
-        )
-        .unwrap();
-    let graph = graph.declare().unwrap().resolve(pools).unwrap();
-
-    let ivc_id = DeviceNodeId::new("ivc0").unwrap();
-    let registers = ResourceSlot::new("registers").unwrap();
-    let notify = ResourceSlot::new("notify").unwrap();
-    let resources = graph.resources_for(&ivc_id).unwrap();
-    assert_eq!(
-        resources.mmio(&registers).unwrap(),
-        (0x1000_0000, IVC_APERTURE_SIZE)
-    );
-    assert_eq!(resources.wired_irq(&notify).unwrap().input().value(), 32);
-
-    let ivc_node = graph
-        .nodes()
-        .find(|node| node.id() == &ivc_id)
-        .expect("IVC node is present in the resolved graph");
-    let [FdtContributionSpec::Conventional(fdt)] = ivc_node.firmware().fdt().unwrap() else {
-        panic!("IVC model must expose one conventional FDT node");
-    };
-    assert_eq!(fdt.node_name(), "ivc-channel");
-    assert_eq!(fdt.compatible(), ["axvisor,ivc-channel"]);
-    assert_eq!(
-        fdt.properties(),
-        [
-            DeviceFirmwareProperty::InterruptInput {
-                name: "axvisor,notify-irq".into(),
-                slot: notify.clone(),
-            },
-            DeviceFirmwareProperty::String {
-                name: "status".into(),
-                value: "okay".into(),
-            },
-            DeviceFirmwareProperty::U32 {
-                name: "axvisor,ivc-version".into(),
-                value: 1,
-            },
-        ]
-    );
-    assert_eq!(fdt.register_slots(), [registers]);
-    assert_eq!(fdt.interrupt_slots(), [notify]);
-
-    let mut runtime = axdevice::DeviceRuntimeBuilder::new(Default::default());
-    for node in graph.nodes() {
-        runtime
-            .build_graph_node(node, graph.resource_plan())
-            .unwrap();
-    }
-    let _runtime = runtime.finish(graph.resource_plan()).unwrap();
-}
-
-#[test]
-fn ivc_channel_rejects_raw_notify_irq_option() {
-    let config = GuestConfig::from_toml(
-        r#"
-[devices]
-[[devices.virtual]]
-id = "ivc0"
-model = "ivc-channel"
-notify_irq = 160
 "#,
     )
     .unwrap();
     let request = config.devices.virtual_device_requests().first().unwrap();
-    let controller_id = DeviceNodeId::new("controller").unwrap();
-    let context = DeviceInstantiationContext::new()
-        .with_default_wired_controller(controller_id, InterruptControllerId::new(0));
-
     let mut catalog = ConfiguredDeviceCatalog::new();
     axvm::machine::register_devices(&mut catalog).unwrap();
     assert!(matches!(
-        catalog.instantiate_node(request, &context),
-        Err(ConfiguredDeviceError::InvalidOptions { .. })
+        catalog.instantiate_node(request, &DeviceInstantiationContext::new()),
+        Err(ConfiguredDeviceError::UnknownVirtualDeviceModel { model }) if model == "ivc-channel"
     ));
 }
 
@@ -410,10 +314,256 @@ guest_mac = [2, 0, 0, 0, 0, 1]
             .instantiate_node(&config.devices.virtual_devices[0], &context)
             .is_ok()
     );
+    assert!(
+        catalog
+            .instantiate_node(&config.devices.virtual_devices[1], &context)
+            .is_ok()
+    );
+}
+
+#[test]
+fn virtio_net_guest_mac_is_optional_but_validated_when_present() {
+    let config = GuestConfig::from_toml(
+        r#"
+[devices]
+[[devices.virtual]]
+id = "net0"
+model = "virtio-net"
+
+[[devices.virtual]]
+id = "net1"
+model = "virtio-net"
+guest_mac = [2, 0, 0, 0, 0, 1]
+"#,
+    )
+    .unwrap();
+    let context = DeviceInstantiationContext::new().with_default_wired_controller(
+        DeviceNodeId::new("controller").unwrap(),
+        InterruptControllerId::new(0),
+    );
+    let mut catalog = ConfiguredDeviceCatalog::new();
+    axvm::machine::register_devices(&mut catalog).unwrap();
+
+    // Omitting `guest_mac` must still instantiate; the address is chosen later
+    // at build time.
+    assert!(
+        catalog
+            .instantiate_node(&config.devices.virtual_devices[0], &context)
+            .is_ok()
+    );
+    assert!(
+        catalog
+            .instantiate_node(&config.devices.virtual_devices[1], &context)
+            .is_ok()
+    );
+
+    let invalid = GuestConfig::from_toml(
+        r#"
+[devices]
+[[devices.virtual]]
+id = "net2"
+model = "virtio-net"
+guest_mac = [1, 0, 0, 0, 0, 1]
+"#,
+    )
+    .unwrap();
     assert!(matches!(
-        catalog.instantiate_node(&config.devices.virtual_devices[1], &context),
+        catalog.instantiate_node(&invalid.devices.virtual_devices[0], &context),
+        Err(ConfiguredDeviceError::InvalidOptions { .. })
+    ));
+}
+
+#[test]
+fn virtio_blk_pci_requires_architecture_pci_host() {
+    let config = GuestConfig::from_toml(
+        r#"
+[devices]
+[[devices.virtual]]
+id = "disk0"
+model = "virtio-blk"
+transport = "pci"
+backend = "ramdisk"
+"#,
+    )
+    .unwrap();
+    let context = DeviceInstantiationContext::new().with_default_wired_controller(
+        DeviceNodeId::new("controller").unwrap(),
+        InterruptControllerId::new(0),
+    );
+    let mut catalog = ConfiguredDeviceCatalog::new();
+    axvm::machine::register_devices(&mut catalog).unwrap();
+
+    let result = catalog.instantiate_node(&config.devices.virtual_devices[0], &context);
+    assert!(matches!(
+        result,
         Err(ConfiguredDeviceError::Instantiation { .. })
     ));
+}
+
+#[test]
+fn virtio_blk_pci_declares_a_host_bound_function() {
+    let config = GuestConfig::from_toml(
+        r#"
+[devices]
+[[devices.virtual]]
+id = "disk0"
+model = "virtio-blk"
+transport = "pci"
+backend = "ramdisk"
+capacity = "1MiB"
+read_only = true
+"#,
+    )
+    .unwrap();
+    let context = DeviceInstantiationContext::new()
+        .with_default_wired_controller(
+            DeviceNodeId::new("controller").unwrap(),
+            InterruptControllerId::new(0),
+        )
+        .with_default_pci_host_key(PciHostKey::new("x86-q35").unwrap());
+    let mut catalog = ConfiguredDeviceCatalog::new();
+    axvm::machine::register_devices(&mut catalog).unwrap();
+
+    let node = catalog
+        .instantiate_node(&config.devices.virtual_devices[0], &context)
+        .unwrap();
+    let mut builder = DeviceGraphBuilder::new();
+    builder
+        .add(DeviceNodeSpec::firmware_only(
+            DeviceNodeId::new("controller").unwrap(),
+        ))
+        .unwrap();
+    builder.add(node).unwrap();
+    let requests = builder.requests().unwrap();
+    let requirements = requests[1].requirements();
+    assert!(requirements.entries().is_empty());
+    assert_eq!(
+        requirements.pci_function().unwrap().host(),
+        &PciHostKey::new("x86-q35").unwrap()
+    );
+}
+
+#[test]
+fn virtio_blk_pci_accepts_file_options_before_vm_identity_and_rejects_unknown_options() {
+    let file_config = GuestConfig::from_toml(
+        r#"
+[devices]
+[[devices.virtual]]
+id = "disk0"
+model = "virtio-blk"
+transport = "pci"
+backend = "file"
+path = "/tmp/disk0.img"
+filesystem = "ext4"
+"#,
+    )
+    .unwrap();
+    let unknown_config = GuestConfig::from_toml(
+        r#"
+[devices]
+[[devices.virtual]]
+id = "disk1"
+model = "virtio-blk"
+backend = "ramdisk"
+unknown = true
+"#,
+    )
+    .unwrap();
+    let context = DeviceInstantiationContext::new()
+        .with_default_wired_controller(
+            DeviceNodeId::new("controller").unwrap(),
+            InterruptControllerId::new(0),
+        )
+        .with_default_pci_host_key(PciHostKey::new("x86-q35").unwrap());
+    let mut catalog = ConfiguredDeviceCatalog::new();
+    axvm::machine::register_devices(&mut catalog).unwrap();
+
+    assert!(
+        catalog
+            .instantiate_node(&file_config.devices.virtual_devices[0], &context)
+            .is_ok()
+    );
+    assert!(matches!(
+        catalog.instantiate_node(&unknown_config.devices.virtual_devices[0], &context),
+        Err(ConfiguredDeviceError::InvalidOptions { .. })
+    ));
+}
+
+#[test]
+fn virtio_blk_default_transport_keeps_mmio_requirements() {
+    let config = GuestConfig::from_toml(
+        r#"
+[devices]
+[[devices.virtual]]
+id = "disk0"
+model = "virtio-blk"
+backend = "ramdisk"
+"#,
+    )
+    .unwrap();
+    let context = DeviceInstantiationContext::new().with_default_wired_controller(
+        DeviceNodeId::new("controller").unwrap(),
+        InterruptControllerId::new(0),
+    );
+    let mut catalog = ConfiguredDeviceCatalog::new();
+    axvm::machine::register_devices(&mut catalog).unwrap();
+    let node = catalog
+        .instantiate_node(&config.devices.virtual_devices[0], &context)
+        .unwrap();
+    let mut builder = DeviceGraphBuilder::new();
+    builder
+        .add(DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("controller").unwrap(),
+            Arc::new(ControllerModel),
+        ))
+        .unwrap();
+    builder.add(node).unwrap();
+    let node_id = DeviceNodeId::new("disk0").unwrap();
+    let requests = builder.requests().unwrap();
+    let requirements = requests[1].requirements();
+    assert!(requirements.pci_function().is_none());
+    assert_eq!(requirements.entries().len(), 2);
+
+    let mut pools = ResourcePools::new();
+    pools.add_auto_mmio(0x1000_0000..0x1002_0000).unwrap();
+    pools
+        .add_auto_controller_inputs(
+            InterruptControllerId::new(0),
+            ControllerInputId::new(32)..ControllerInputId::new(33),
+        )
+        .unwrap();
+    let graph = builder.declare().unwrap().resolve(pools).unwrap();
+    let resolved_node = graph
+        .nodes()
+        .find(|node| node.id() == &node_id)
+        .expect("default virtio-blk node is present in the resolved graph");
+    let [FdtContributionSpec::Conventional(fdt)] = resolved_node.firmware().fdt().unwrap() else {
+        panic!("default virtio-blk must expose one conventional FDT node");
+    };
+    let [AcpiContributionSpec::Conventional(acpi)] = resolved_node.firmware().acpi().unwrap()
+    else {
+        panic!("default virtio-blk must expose one conventional ACPI node");
+    };
+    let registers = ResourceSlot::new("mmio").unwrap();
+    let irq = ResourceSlot::new("irq").unwrap();
+    assert_eq!(fdt.node_name(), "virtio_mmio");
+    assert_eq!(fdt.compatible(), ["virtio,mmio"]);
+    assert_eq!(fdt.register_slots(), [registers.clone()]);
+    assert_eq!(fdt.interrupt_slots(), [irq.clone()]);
+    assert_eq!(acpi.hid(), Some("LNRO0005"));
+    assert_eq!(acpi.register_slots(), [registers.clone()]);
+    assert_eq!(acpi.interrupt_slots(), [irq.clone()]);
+    let resources = graph.resources_for(&node_id).unwrap();
+    assert_eq!(resources.mmio(&registers).unwrap(), (0x1000_0000, 0x200));
+    assert_eq!(resources.wired_irq(&irq).unwrap().input().value(), 32);
+
+    let mut runtime = DeviceRuntimeBuilder::new(Default::default());
+    for graph_node in graph.nodes() {
+        runtime
+            .build_graph_node(graph_node, graph.resource_plan())
+            .unwrap();
+    }
+    runtime.finish(graph.resource_plan()).unwrap();
 }
 
 #[test]
@@ -474,7 +624,7 @@ cache = "writeback"
 #[test]
 fn axvm_common_registration_rolls_back_the_complete_batch() {
     let conflicting_registration = ConfiguredModelRegistration {
-        model: "ivc-channel",
+        model: "ivshmem-pci",
         create: create_block_like,
     };
     let mut catalog = ConfiguredDeviceCatalog::new();

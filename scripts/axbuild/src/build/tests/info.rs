@@ -1,19 +1,272 @@
 use super::*;
 use crate::build::info::{
-    build_info_enables_backtrace, features_enable_stack_protector, toolchain_rustflags,
+    package_enables_mmu, package_enables_mmu_with_defaults, package_mmu_enabled,
+    toolchain_rustflags, toolchain_rustflags_for_mmu,
 };
 
+fn prepare_rustflags_cargo(
+    info: CommonConfig,
+    std_build: bool,
+    metadata: &cargo_metadata::Metadata,
+    axbuild_dir: &std::path::Path,
+) -> Cargo {
+    if std_build {
+        into_prepared_std_cargo_config_with_metadata(
+            info,
+            "arceos-helloworld",
+            "aarch64-unknown-none-softfloat",
+            metadata,
+            axbuild_dir,
+            default_runtime(),
+        )
+    } else {
+        into_prepared_no_std_cargo_config_with_metadata(
+            info,
+            "arceos-helloworld",
+            "aarch64-unknown-none-softfloat",
+            metadata,
+            BareKernelLinkMode::Pie,
+            default_runtime(),
+        )
+    }
+    .unwrap()
+}
+
+// Decode only the command-line layer, not a second implementation of Cargo's
+// configuration merging. The std builder's file layer is checked separately.
+fn inline_target_rustflags(cargo: &Cargo) -> Vec<String> {
+    let target = std::path::Path::new(&cargo.target)
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    cargo
+        .args
+        .windows(2)
+        .filter(|pair| pair[0] == "--config")
+        .find_map(|pair| {
+            let table: toml::Table = toml::from_str(&pair[1]).unwrap();
+            table
+                .get("target")?
+                .get(target)?
+                .get("rustflags")
+                .map(|flags| {
+                    flags
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|flag| flag.as_str().unwrap().to_string())
+                        .collect()
+                })
+        })
+        .unwrap_or_default()
+}
+
 #[test]
-fn build_info_enables_backtrace_matches_env_flags() {
-    let mut info = BuildInfo::default();
-    assert!(!build_info_enables_backtrace(&info));
+fn build_config_rustflags_extend_std_and_no_std_defaults() {
+    let metadata = repo_metadata();
+    let root = tempfile::tempdir().unwrap();
+    let legacy = "features = []\nlog = 'Warn'\n[env]\nDWARF = '1'\n";
+    let appended = concat!(
+        "features = []\nlog = 'Warn'\n",
+        "rustflags = ['--cfg', 'label=\"hello world\"', '-Ctarget-cpu=cortex-a76']\n",
+        "[env]\nDWARF = '1'\n",
+    );
 
-    info.env.insert("BACKTRACE".to_string(), "y".to_string());
-    assert!(build_info_enables_backtrace(&info));
+    for std_build in [false, true] {
+        for (source, expected) in [
+            (legacy, vec![]),
+            (
+                appended,
+                vec!["--cfg", "label=\"hello world\"", "-Ctarget-cpu=cortex-a76"],
+            ),
+        ] {
+            let config: crate::arceos::build::ArceosConfig =
+                parse_build_config(Path::new("flags.toml"), source).unwrap();
+            let cargo = prepare_rustflags_cargo(config.common, std_build, &metadata, root.path());
+            let inline = inline_target_rustflags(&cargo);
+            let defaults = if std_build {
+                let source = fs::read_to_string(cargo.extra_config.as_ref().unwrap()).unwrap();
+                let config: toml::Table = toml::from_str(&source).unwrap();
+                let target = &config["target"]["aarch64-unknown-linux-musl"];
+                assert!(target["linker"].as_str().unwrap().ends_with(".sh"));
+                // Cargo merges this file array with the command-line array.
+                assert_eq!(inline, expected);
+                target["rustflags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|flag| flag.as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            } else {
+                assert!(
+                    inline
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .ends_with(&expected)
+                );
+                assert!(inline.contains(&"-Crelocation-model=pic".to_string()));
+                assert!(inline.contains(&"-Clink-args=-Tlinker.x".to_string()));
+                assert!(inline.contains(&"-Cllvm-args=--max-store-memcpy=16".to_string()));
+                inline
+            };
+            for flag in [
+                "-Zstack-protector=strong",
+                "-Cdebuginfo=2",
+                "-Cstrip=none",
+                "-Cforce-frame-pointers=yes",
+            ] {
+                assert!(defaults.iter().any(|value| value == flag), "missing {flag}");
+            }
+            assert!(!cargo.env.contains_key("RUSTFLAGS"));
+            assert!(!cargo.env.contains_key("CARGO_ENCODED_RUSTFLAGS"));
+            assert!(cargo.features.is_empty());
+        }
+    }
+}
 
-    info.env.clear();
-    info.env.insert("DWARF".to_string(), "1".to_string());
-    assert!(build_info_enables_backtrace(&info));
+#[test]
+fn build_config_rustflags_extend_only_the_active_environment_source() {
+    let metadata = repo_metadata();
+    let root = tempfile::tempdir().unwrap();
+    for std_build in [false, true] {
+        for encoded in [false, true] {
+            let config: crate::arceos::config::ArceosConfig = parse_build_config(
+                Path::new("flags.toml"),
+                concat!(
+                    "features = []\nlog = 'Warn'\n",
+                    "rustflags = ['--cfg', 'label=\"hello world\"']\n",
+                    "[env]\nRUSTFLAGS = '-Copt-level=1'\nDWARF = '1'\n",
+                ),
+            )
+            .unwrap();
+            let mut info = config.common;
+            if encoded {
+                info.env
+                    .insert("CARGO_ENCODED_RUSTFLAGS".into(), "--cfg\x1fexisting".into());
+            }
+            let cargo = prepare_rustflags_cargo(info, std_build, &metadata, root.path());
+            let expected = if encoded {
+                "--cfg\x1fexisting"
+            } else {
+                "-Copt-level=1"
+            };
+            assert_eq!(
+                cargo.env.get("CARGO_ENCODED_RUSTFLAGS").unwrap(),
+                &format!("{expected}\x1f--cfg\x1flabel=\"hello world\"")
+            );
+            assert_eq!(cargo.env.contains_key("RUSTFLAGS"), encoded);
+            assert!(
+                !inline_target_rustflags(&cargo)
+                    .iter()
+                    .any(|flag| flag == "--cfg")
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_mmu_capabilities_add_only_one_stack_protector_rustflag() {
+    let flags = toolchain_rustflags_for_mmu(&HashMap::new(), true);
+
+    assert_eq!(
+        flags
+            .iter()
+            .filter(|flag| flag.as_str() == "-Zstack-protector=strong")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn package_metadata_resolves_mmu_capability_through_defaults_and_aliases() {
+    let metadata = repo_metadata();
+
+    for package in ["arceos-helloworld", "starryos", "axvisor"] {
+        assert!(
+            package_enables_mmu(package, &metadata, &[]).unwrap(),
+            "{package} must resolve a paging-enabled dependency"
+        );
+    }
+    assert!(package_enables_mmu("ax-runtime", &metadata, &["paging".into()]).unwrap());
+    assert!(package_enables_mmu("ax-libc", &metadata, &["paging".into()]).unwrap());
+    assert!(package_enables_mmu("ax-std", &metadata, &["dns".into()]).unwrap());
+    assert!(package_enables_mmu("ax-runtime", &metadata, &["vmap-task-stack".into()]).unwrap());
+    assert!(!package_enables_mmu("ax-hal", &metadata, &["uspace".into()]).unwrap());
+    assert!(!package_enables_mmu("ax-runtime", &metadata, &[]).unwrap());
+    assert!(package_enables_mmu_with_defaults("arceos-helloworld", &metadata, &[], true,).unwrap());
+    assert!(
+        !package_enables_mmu_with_defaults("arceos-helloworld", &metadata, &[], false,).unwrap()
+    );
+}
+
+#[test]
+fn package_mmu_detection_does_not_mutate_feature_selection() {
+    let metadata = repo_metadata();
+
+    let libc = CommonConfig {
+        features: vec!["fs".to_string()],
+        ..CommonConfig::default()
+    };
+    assert!(package_mmu_enabled("ax-libc", &metadata, &libc.features, true).unwrap());
+    assert_eq!(libc.features, vec!["fs".to_string()]);
+
+    let app = CommonConfig::default();
+    assert!(package_mmu_enabled("arceos-helloworld", &metadata, &app.features, true).unwrap());
+    assert!(app.features.is_empty());
+
+    assert!(!package_mmu_enabled("arceos-helloworld", &metadata, &app.features, false,).unwrap());
+}
+
+#[test]
+fn package_mmu_rustflags_follow_metadata_without_injecting_features() {
+    let metadata = repo_metadata();
+    let cargo = into_prepared_no_std_cargo_config_with_metadata_and_defaults(
+        CommonConfig::default(),
+        "arceos-helloworld",
+        "x86_64-unknown-none",
+        &metadata,
+        BareKernelLinkMode::Default,
+        true,
+        default_runtime(),
+    )
+    .unwrap();
+    assert!(cargo.features.is_empty());
+    assert!(cargo.args.join("\n").contains("-Zstack-protector=strong"));
+
+    let cargo = into_prepared_no_std_cargo_config_with_metadata_and_defaults(
+        CommonConfig::default(),
+        "arceos-helloworld",
+        "x86_64-unknown-none",
+        &metadata,
+        BareKernelLinkMode::Default,
+        false,
+        default_runtime(),
+    )
+    .unwrap();
+    assert!(!cargo.args.join("\n").contains("-Zstack-protector=strong"));
+}
+
+#[test]
+fn axlibc_paging_alias_is_normalized_before_cargo_feature_resolution() {
+    let metadata = repo_metadata();
+    let app = CommonConfig {
+        features: vec!["axlibc/paging".to_string()],
+        ..CommonConfig::default()
+    };
+
+    let cargo = into_prepared_no_std_cargo_config_with_metadata(
+        app,
+        "arceos-helloworld",
+        "x86_64-unknown-none",
+        &metadata,
+        BareKernelLinkMode::Default,
+        default_runtime(),
+    )
+    .unwrap();
+
+    assert_eq!(cargo.features, vec!["ax-std/paging".to_string()]);
 }
 
 #[test]
@@ -26,20 +279,6 @@ fn toolchain_rustflags_preserves_debug_and_backtrace_env() {
             "-Cdebuginfo=2".to_string(),
             "-Cstrip=none".to_string(),
             "-Cforce-frame-pointers=yes".to_string(),
-        ]
-    );
-}
-
-#[test]
-fn toolchain_rustflags_enable_stack_protector_from_features() {
-    let env = HashMap::from([("BACKTRACE".to_string(), "y".to_string())]);
-    let features = vec!["ax-std/stack-protector".to_string()];
-
-    assert_eq!(
-        toolchain_rustflags_for_features(&env, &features),
-        vec![
-            "-Cforce-frame-pointers=yes".to_string(),
-            "-Zstack-protector=strong".to_string(),
         ]
     );
 }
@@ -73,48 +312,6 @@ fn appended_rustflags_preserve_quoted_inline_target_contract() {
 }
 
 #[test]
-fn appended_rustflags_accept_joined_cargo_config_form() {
-    let mut cargo = Cargo {
-        target: "x86_64-unknown-none".into(),
-        args: vec![
-            concat!(
-                "--config=target.x86_64-unknown-none.rustflags=[",
-                "\"-Clink-args=-Tlinker.x\"",
-                "]"
-            )
-            .into(),
-        ],
-        ..Cargo::default()
-    };
-
-    append_cargo_rustflags(&mut cargo, &["-Cdebuginfo=2"]);
-
-    let rendered = cargo.args.join("\n");
-    assert!(rendered.contains("-Clink-args=-Tlinker.x"));
-    assert!(rendered.contains("-Cdebuginfo=2"));
-    assert!(!cargo.env.contains_key("CARGO_ENCODED_RUSTFLAGS"));
-}
-
-#[test]
-fn appended_rustflags_preserve_string_target_config_form() {
-    let mut cargo = Cargo {
-        target: "x86_64-unknown-none".into(),
-        args: vec![
-            "--config".into(),
-            "target.x86_64-unknown-none.rustflags=\"-Clink-args=-Tlinker.x\"".into(),
-        ],
-        ..Cargo::default()
-    };
-
-    append_cargo_rustflags(&mut cargo, &["-Cdebuginfo=2"]);
-
-    let rendered = cargo.args.join("\n");
-    assert!(rendered.contains("-Clink-args=-Tlinker.x"));
-    assert!(rendered.contains("-Cdebuginfo=2"));
-    assert!(!cargo.env.contains_key("CARGO_ENCODED_RUSTFLAGS"));
-}
-
-#[test]
 fn appended_rustflags_preserve_plain_rustflags_source() {
     let mut cargo = Cargo {
         target: "x86_64-unknown-none".into(),
@@ -129,21 +326,6 @@ fn appended_rustflags_preserve_plain_rustflags_source() {
         Some("-Cdebuginfo=1\x1f-Cstrip=none\x1f-Cforce-frame-pointers=yes")
     );
     assert!(!cargo.env.contains_key("RUSTFLAGS"));
-}
-
-#[test]
-fn appended_rustflags_stay_in_target_config_with_extra_config() {
-    let mut cargo = Cargo {
-        target: "x86_64-unknown-linux-musl".into(),
-        extra_config: Some("target/axbuild-std/x86_64/config.toml".into()),
-        ..Cargo::default()
-    };
-
-    append_cargo_rustflags(&mut cargo, &["--cfg", "axtest"]);
-
-    assert!(!cargo.env.contains_key("CARGO_ENCODED_RUSTFLAGS"));
-    assert!(cargo.args.join("\n").contains("--cfg"));
-    assert!(cargo.args.join("\n").contains("axtest"));
 }
 
 #[test]
@@ -162,50 +344,6 @@ fn appended_build_rustflags_preserve_cargo_build_env_source() {
     );
     assert!(
         !cargo.args.join("\n").contains("target."),
-        "a target rustflags source would shadow build.rustflags"
-    );
-}
-
-#[test]
-fn appended_build_rustflags_preserve_inline_build_config_source() {
-    let mut cargo = Cargo {
-        target: "x86_64-unknown-none".into(),
-        args: vec![
-            "--config".into(),
-            "build.rustflags=[\"-Cdebuginfo=1\"]".into(),
-        ],
-        ..Cargo::default()
-    };
-
-    append_cargo_rustflags(&mut cargo, &["-Cforce-frame-pointers=yes"]);
-
-    let rendered = cargo.args.join("\n");
-    assert!(rendered.contains("-Cdebuginfo=1"));
-    assert!(rendered.contains("-Cforce-frame-pointers=yes"));
-    assert!(
-        !rendered.contains("target."),
-        "a target rustflags source would shadow build.rustflags"
-    );
-}
-
-#[test]
-fn appended_build_rustflags_preserve_extra_build_config_source() {
-    let temp = tempdir().unwrap();
-    let config = temp.path().join("config.toml");
-    fs::write(&config, "[build]\nrustflags = [\"-Cdebuginfo=1\"]\n").unwrap();
-    let mut cargo = Cargo {
-        target: "x86_64-unknown-none".into(),
-        extra_config: Some(config.display().to_string()),
-        ..Cargo::default()
-    };
-
-    append_cargo_rustflags(&mut cargo, &["-Cforce-frame-pointers=yes"]);
-
-    let rendered = cargo.args.join("\n");
-    assert!(rendered.contains("build.rustflags"));
-    assert!(rendered.contains("-Cforce-frame-pointers=yes"));
-    assert!(
-        !rendered.contains("target."),
         "a target rustflags source would shadow build.rustflags"
     );
 }
@@ -285,32 +423,17 @@ fn appended_rustflags_deduplicate_only_the_complete_sequence() {
 }
 
 #[test]
-fn stack_protector_feature_detection_accepts_supported_surfaces() {
-    for feature in [
-        "stack-protector",
-        "ax-std/stack-protector",
-        "starry-kernel/stack-protector",
-    ] {
-        assert!(features_enable_stack_protector(&[feature.to_string()]));
-    }
-
-    assert!(!features_enable_stack_protector(&[
-        "stack-guard-page".to_string()
-    ]));
-}
-
-#[test]
 fn build_info_rejects_uspace_and_tls_register_modes_before_cargo() {
     for features in [
         vec!["uspace".to_string(), "tls".to_string()],
         vec!["ax-std/uspace".to_string(), "ax-std/tls".to_string()],
     ] {
-        let info = BuildInfo {
+        let info = CommonConfig {
             features,
-            ..BuildInfo::default()
+            ..CommonConfig::default()
         };
 
-        let error = info.validate_features().unwrap_err();
+        let error = validate_features(&info).unwrap_err();
         assert!(
             error
                 .to_string()

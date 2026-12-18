@@ -4,15 +4,16 @@ use alloc::{
 };
 
 use super::{Process, ProcessGroup};
-use crate::{sync::LockdepMutexExt, task::PidNumber};
+use crate::{
+    sync::{LockdepMutexExt, Mutex},
+    task::PidNumber,
+};
 
 type Pid = PidNumber;
 
 // Relationship transactions run in task context and may block behind another
 // task holding several ordered relationship locks, so they use one PI-backed
-// lock path in every Starry build.
-pub(crate) type RelationLock<T> = crate::sync::Mutex<T>;
-
+// sleep lock path in every Starry build.
 // Relationship writers use one order:
 // process group binding -> parent child sets (ascending PID) -> child parent
 // binding -> process-group member sets (ascending PGID). Session membership is
@@ -129,6 +130,14 @@ impl GroupMembers {
         self.entries.len()
     }
 
+    pub(super) fn has_attached_process(&self) -> bool {
+        // A fork can link its group entry before publishing its PID identity.
+        self.entries
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|process| process.identity().has_public_process())
+    }
+
     fn has_capacity_for(&self, additional: usize) -> bool {
         self.entries.has_capacity_for(additional)
     }
@@ -206,7 +215,6 @@ impl SessionGroups {
         self.entries.get(pid).and_then(Weak::upgrade)
     }
 
-    #[cfg(all(test, axtest))]
     pub(crate) fn snapshot(&self, output: &mut Vec<Arc<ProcessGroup>>) {
         assert!(
             output.capacity() - output.len() >= self.entries.len(),
@@ -227,7 +235,7 @@ impl SessionGroups {
     }
 }
 
-pub(crate) fn ensure_child_capacity(lock: &RelationLock<ChildRelations>, additional: usize) {
+pub(crate) fn ensure_child_capacity(lock: &Mutex<ChildRelations>, additional: usize) {
     ensure_capacity(
         lock,
         additional,
@@ -237,7 +245,7 @@ pub(crate) fn ensure_child_capacity(lock: &RelationLock<ChildRelations>, additio
     );
 }
 
-pub(crate) fn ensure_member_capacity(lock: &RelationLock<GroupMembers>, additional: usize) {
+pub(crate) fn ensure_member_capacity(lock: &Mutex<GroupMembers>, additional: usize) {
     ensure_capacity(
         lock,
         additional,
@@ -247,7 +255,7 @@ pub(crate) fn ensure_member_capacity(lock: &RelationLock<GroupMembers>, addition
     );
 }
 
-pub(crate) fn ensure_session_capacity(lock: &RelationLock<SessionGroups>, additional: usize) {
+pub(crate) fn ensure_session_capacity(lock: &Mutex<SessionGroups>, additional: usize) {
     ensure_capacity(
         lock,
         additional,
@@ -258,7 +266,7 @@ pub(crate) fn ensure_session_capacity(lock: &RelationLock<SessionGroups>, additi
 }
 
 fn ensure_capacity<T, V>(
-    lock: &RelationLock<T>,
+    lock: &Mutex<T>,
     additional: usize,
     len: impl Fn(&T) -> usize,
     has_capacity_for: impl Fn(&T, usize) -> bool,

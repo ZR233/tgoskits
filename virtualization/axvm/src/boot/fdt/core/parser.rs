@@ -18,12 +18,12 @@ use std::{
     collections::BTreeSet,
     format,
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
 
 use axvmconfig::{
-    GuestConfig, HostDeviceAssignment, ReservedAddressConfig, VmMemConfig, VmMemMappingType,
+    GuestConfig, GuestType, HostDeviceAssignment, ReservedAddressConfig, VmMemConfig,
+    VmMemMappingType,
 };
 use fdt_edit::{Fdt, Node, NodeType, PciRange, PciSpace};
 
@@ -32,6 +32,7 @@ use crate::{config::*, *};
 
 const PAGE_SIZE_4K: usize = 0x1000;
 
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub fn try_get_host_fdt() -> Option<&'static [u8]> {
     let bootarg = super::super::host_fdt_bootarg();
     if bootarg == 0 {
@@ -53,37 +54,90 @@ pub fn setup_guest_fdt_from_vmm(
     let fdt = Fdt::from_bytes(fdt_bytes)
         .map_err(|e| ax_err_type!(InvalidData, format!("Failed to parse host FDT: {e:#?}")))?;
 
-    // The runtime configuration may contain an implicit root selector to
-    // establish the passthrough address-space policy. Keep its non-PCI
-    // devices (for example the guest-owned virtio-blk endpoint), but remove
-    // PCI host bridges unless the guest explicitly claims one.
+    // A passthrough guest starts from the root baseline: every guest-assignable
+    // device, minus the PCI host bridges the baseline always strips. An empty
+    // list takes that baseline implicitly. Writing an explicit "/" names the
+    // same baseline, and any path written next to it is appended on top, so a
+    // host bridge named there survives the strip. An endpoint named under a
+    // host bridge that the baseline strips must have that bridge named too: the
+    // guest finds PCI endpoints by probing the bridge's config space, so a
+    // silent exemption for the bridge would also hand over its other endpoints.
+    // A list with no "/" stays an exact selection with no baseline at all.
+    //
+    // The baseline needs the passthrough guest type next to the runtime root
+    // selector: the host installs that selector for a passthrough guest (the
+    // machine default for an empty list, the guest's own "/" otherwise). The
+    // axvmconfig TOML validation rejects "/" for a virtualized guest, but a
+    // directly constructed GuestConfig bypasses that check, so the parser still
+    // gates on guest_type and never hands a virtualized guest the baseline.
     let explicit_device_names = crate_config
         .devices
         .passthrough
         .iter()
         .map(|device| device.path.clone())
         .collect::<Vec<_>>();
-    let implicit_root_passthrough = explicit_device_names.is_empty()
+    let appended_device_names = explicit_device_names
+        .iter()
+        .filter(|name| name.as_str() != "/")
+        .cloned()
+        .collect::<Vec<_>>();
+    let base_is_root = crate_config.base.guest_type == GuestType::Passthrough
         && vm_cfg
             .pass_through_devices()
             .iter()
             .any(|device| device.name == "/");
-    let selected_device_names = if implicit_root_passthrough {
+
+    if base_is_root {
+        // Decide which host bridges the guest did not name before touching
+        // `vm_cfg`. A selector that only names an endpoint under an unnamed
+        // bridge is rejected, and that rejection must not leave the
+        // configuration with a partially stripped bridge set.
+        let mut bridges_to_strip = Vec::new();
+        for node_id in fdt.iter_node_ids() {
+            if !fdt.node(node_id).is_some_and(Node::is_pci) {
+                continue;
+            }
+            let path = fdt.path_of(node_id);
+            // A host bridge named next to "/" overrides the baseline strip.
+            if appended_device_names
+                .iter()
+                .any(|selector| super::device::selector_includes_path(selector, &path))
+            {
+                continue;
+            }
+            // Keeping a bridge for a selector that only names one of its
+            // endpoints would silently hand over the bridge's other endpoints,
+            // so require the bridge to be named explicitly.
+            if let Some(selector) = appended_device_names
+                .iter()
+                .find(|selector| super::device::selector_includes_path(&path, selector))
+            {
+                return Err(ax_err_type!(
+                    InvalidData,
+                    format!(
+                        "passthrough selector {selector} is below PCI host bridge {path}, which \
+                         the root baseline strips: list {path} explicitly so the endpoint and its \
+                         bridge stay assigned, or drop the selector"
+                    )
+                ));
+            }
+            bridges_to_strip.push(path);
+        }
+        for path in bridges_to_strip {
+            vm_cfg.exclude_device_path(path);
+        }
+    }
+
+    let mut selected_device_names = if base_is_root {
         vm_cfg
             .pass_through_devices()
             .iter()
             .map(|device| device.name.clone())
             .collect::<Vec<_>>()
     } else {
-        explicit_device_names
+        Vec::new()
     };
-    if implicit_root_passthrough {
-        for node_id in fdt.iter_node_ids() {
-            if fdt.node(node_id).is_some_and(Node::is_pci) {
-                vm_cfg.exclude_device_path(fdt.path_of(node_id));
-            }
-        }
-    }
+    selected_device_names.extend(appended_device_names);
     reserve_excluded_device_ranges(vm_cfg, crate_config, fdt_bytes)?;
     let excluded_device_paths = vm_cfg
         .excluded_devices()
@@ -95,7 +149,7 @@ pub fn setup_guest_fdt_from_vmm(
         &selected_device_names,
         &excluded_device_paths,
         &fdt,
-    );
+    )?;
     super::create::create_guest_fdt(
         &fdt,
         &passthrough_device_names,
@@ -137,49 +191,6 @@ fn align_reserved_region_4k(gpa: usize, size: usize) -> Option<(usize, usize)> {
     let aligned_size = aligned_end.saturating_sub(aligned_gpa);
 
     (aligned_size > 0).then_some((aligned_gpa, aligned_size))
-}
-
-fn subtract_memory_region_overlap(
-    start: usize,
-    size: usize,
-    existing_regions: &[VmMemConfig],
-) -> Vec<(usize, usize)> {
-    let mut remaining = vec![(start, start.saturating_add(size))];
-    let mut overlaps = existing_regions.to_vec();
-    overlaps.sort_by_key(|region| region.gpa);
-
-    for region in overlaps {
-        let overlap_start = region.gpa;
-        let overlap_end = region.gpa.saturating_add(region.size);
-        let mut next_remaining = Vec::new();
-
-        for (seg_start, seg_end) in remaining {
-            if overlap_end <= seg_start || overlap_start >= seg_end {
-                next_remaining.push((seg_start, seg_end));
-                continue;
-            }
-
-            if seg_start < overlap_start {
-                next_remaining.push((seg_start, overlap_start.min(seg_end)));
-            }
-            if overlap_end < seg_end {
-                next_remaining.push((overlap_end.max(seg_start), seg_end));
-            }
-        }
-
-        remaining = next_remaining;
-        if remaining.is_empty() {
-            break;
-        }
-    }
-
-    remaining
-        .into_iter()
-        .filter_map(|(seg_start, seg_end)| {
-            let seg_size = seg_end.saturating_sub(seg_start);
-            (seg_size > 0).then_some((seg_start, seg_size))
-        })
-        .collect()
 }
 
 fn reserved_memory_regions(crate_cfg: &GuestConfig) -> impl Iterator<Item = &VmMemConfig> {
@@ -281,6 +292,9 @@ pub fn reserve_excluded_device_ranges(
         )
     })?;
     protect_machine_owned_firmware_devices(vm_cfg, crate_cfg, &fdt)?;
+    for device in &crate_cfg.devices.disabled {
+        vm_cfg.exclude_device_path(device.path.clone());
+    }
     let excluded_paths = excluded_device_paths(vm_cfg, crate_cfg);
     if excluded_paths.is_empty() {
         return Ok(());
@@ -342,14 +356,20 @@ fn protect_machine_owned_firmware_devices(
     crate_cfg: &GuestConfig,
     fdt: &Fdt,
 ) -> AxVmResult {
-    let selected_paths = crate_cfg
+    // The root baseline is not a concrete claim: an empty list already takes it,
+    // and the machine-owned paths are excluded from it further down either way.
+    let claimed = crate_cfg
         .devices
         .passthrough
         .iter()
+        .filter(|device| device.path != "/")
+        .collect::<Vec<_>>();
+    let selected_paths = claimed
+        .iter()
         .map(|device| device.path.as_str())
         .collect::<Vec<_>>();
-    let console_paths = super::serial::host_owned_serial_paths(fdt);
-    if let Some(selected) = crate_cfg.devices.passthrough.iter().find(|selected| {
+    let console_paths = super::serial::host_owned_serial_paths(fdt)?;
+    if let Some(selected) = claimed.iter().find(|selected| {
         console_paths
             .iter()
             .any(|console_path| super::device::selector_includes_path(&selected.path, console_path))
@@ -358,7 +378,7 @@ fn protect_machine_owned_firmware_devices(
             path: selected.path.clone(),
         });
     }
-    let mut host_owned_paths = super::serial::physical_serial_paths(fdt);
+    let mut host_owned_paths = super::serial::physical_serial_paths(fdt)?;
     host_owned_paths.retain(|path| {
         console_paths.contains(path)
             || !selected_paths
@@ -367,14 +387,13 @@ fn protect_machine_owned_firmware_devices(
     });
     host_owned_paths.extend(fdt.iter_node_ids().filter_map(|node_id| {
         let node = fdt.node(node_id)?;
-        (is_machine_interrupt_controller(node) || super::timer::is_machine_timer_node(node))
-            .then(|| fdt.path_of(node_id))
+        (super::interrupt::is_machine_interrupt_provider(node)
+            || super::timer::is_machine_timer_node(node))
+        .then(|| fdt.path_of(node_id))
     }));
     host_owned_paths.sort();
     host_owned_paths.dedup();
-    if let Some(selected) = crate_cfg
-        .devices
-        .passthrough
+    if let Some(selected) = claimed
         .iter()
         .find(|selected| host_owned_paths.iter().any(|path| path == &selected.path))
     {
@@ -386,23 +405,6 @@ fn protect_machine_owned_firmware_devices(
         vm_cfg.exclude_device_path(path);
     }
     Ok(())
-}
-
-fn is_machine_interrupt_controller(node: &Node) -> bool {
-    if node.get_property("interrupt-controller").is_none() {
-        return false;
-    }
-    node.name().starts_with("interrupt-controller")
-        || node.name().starts_with("intc")
-        || node.name().starts_with("its")
-        || node.compatibles().any(|compatible| {
-            compatible.contains("gic")
-                || compatible.contains("plic")
-                || compatible.contains("eiointc")
-                || compatible.contains("extioi")
-                || compatible.contains("liointc")
-                || compatible.contains("pch-pic")
-        })
 }
 
 fn is_memory_like_compatible(node: &Node) -> bool {
@@ -458,53 +460,12 @@ fn should_skip_passthrough_node(
     false
 }
 
-pub fn parse_reserved_memory_regions(crate_cfg: &mut GuestConfig, dtb: &[u8]) -> AxVmResult {
-    let fdt = Fdt::from_bytes(dtb).map_err(|e| {
-        ax_err_type!(
-            InvalidData,
-            format!("Failed to parse DTB image while reading reserved memory: {e:#?}")
-        )
-    })?;
-    let default_flags = (MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE).bits();
-
-    let mut added_count = 0usize;
-    for node_id in fdt.iter_node_ids() {
-        let node_path = fdt.path_of(node_id);
-        if !is_reserved_memory_path(&node_path) {
-            continue;
-        }
-
-        for reg in node_regs(&fdt, node_id) {
-            let original_gpa = reg.address as usize;
-            let original_size = reg.size.unwrap_or(0) as usize;
-            let Some((gpa, size)) = align_reserved_region_4k(original_gpa, original_size) else {
-                continue;
-            };
-
-            let remaining_segments =
-                subtract_memory_region_overlap(gpa, size, &crate_cfg.kernel.memory_regions);
-
-            for (seg_gpa, seg_size) in remaining_segments {
-                crate_cfg.kernel.memory_regions.push(VmMemConfig {
-                    gpa: seg_gpa,
-                    size: seg_size,
-                    flags: default_flags,
-                    map_type: VmMemMappingType::MapReserved,
-                });
-                added_count += 1;
-            }
-        }
-    }
-
-    if added_count > 0 {
-        debug!(
-            "Added {} reserved-memory region(s) from DTB into VM kernel memory_regions",
-            added_count
-        );
-    }
-    Ok(())
+pub fn parse_reserved_memory_regions(crate_cfg: &GuestConfig, dtb: &[u8]) -> AxVmResult {
+    let tree = super::tree::FdtTree::from_bytes(dtb)?;
+    super::reserved::validate_configured(tree.inner(), crate_cfg)
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub fn set_phys_cpu_sets(
     vm_cfg: &mut AxVMConfig,
     fdt: &Fdt,
@@ -516,29 +477,57 @@ pub fn set_phys_cpu_sets(
         .as_ref()
         .ok_or_else(|| ax_err_type!(InvalidInput, "phys_cpu_ids is missing"))?;
 
-    let cpu_nodes_info: Vec<_> = fdt
-        .iter_node_ids()
-        .filter_map(|node_id| {
-            let path = fdt.path_of(node_id);
-            let node_id_from_path = path
-                .strip_prefix("/cpus/cpu@")
-                .and_then(|id| id.split('/').next())
-                .and_then(|id| usize::from_str_radix(id, 16).ok())?;
-            let hardware_cpu_id = node_regs(fdt, node_id).first()?.address as usize;
+    let policy = super::selected_guest_fdt_policy();
+    let host_cpu_count = (policy.host_cpu_count)();
+
+    // When `phys_cpu_sets` is configured explicitly, each entry is the final
+    // physical-CPU affinity mask of the corresponding vCPU, so `phys_cpu_ids`
+    // only carries the guest-visible virtual CPU id (the low bits of the
+    // virtualized MPIDR) and must not be required to exist in the host FDT.
+    // This is what makes vCPU over-subscription possible: more guest vCPUs
+    // than host physical CPUs, all scheduled on the CPUs selected by the mask.
+    if let Some(phys_cpu_sets) = crate_config.base.phys_cpu_sets.as_ref() {
+        if phys_cpu_sets.len() != phys_cpu_ids.len() {
+            return Err(ax_err_type!(
+                InvalidInput,
+                format!(
+                    "phys_cpu_sets length ({}) must equal phys_cpu_ids length ({})",
+                    phys_cpu_sets.len(),
+                    phys_cpu_ids.len()
+                )
+            ));
+        }
+        let Some(valid_masks) = host_affinity_mask(host_cpu_count) else {
+            return Err(ax_err_type!(
+                InvalidInput,
+                format!("host CPU count {host_cpu_count} exceeds the affinity mask width")
+            ));
+        };
+        for &mask in phys_cpu_sets {
+            validate_phys_cpu_set(mask, valid_masks, host_cpu_count)?;
+        }
+        let phys_cpu_ls = vm_cfg.phys_cpu_ls_mut();
+        phys_cpu_ls.set_guest_cpu_sets(phys_cpu_sets.clone());
+        phys_cpu_ls.set_guest_phys_cpu_ids(phys_cpu_ids.clone());
+        return Ok(());
+    }
+
+    let hardware_cpu_ids: Vec<_> = super::tree::cpu_nodes(fdt)
+        .filter_map(|(node, address)| {
+            let hardware_cpu_id = usize::try_from(address).ok()?;
             info!(
-                "CPU node: {}, node_id: 0x{:x}, hardware_cpu_id: 0x{:x}",
-                path, node_id_from_path, hardware_cpu_id
+                "CPU node: {}, hardware_cpu_id: {hardware_cpu_id:#x}",
+                fdt.path_of(node)
             );
-            Some((node_id_from_path, hardware_cpu_id))
+            Some(hardware_cpu_id)
         })
         .collect();
-    info!("Found {} host CPU nodes", cpu_nodes_info.len());
+    info!("Found {} host CPU nodes", hardware_cpu_ids.len());
 
-    let policy = super::selected_guest_fdt_policy();
     let (new_phys_cpu_sets, guest_phys_cpu_ids) = resolve_phys_cpu_sets(
         phys_cpu_ids,
-        &cpu_nodes_info,
-        (policy.host_cpu_count)(),
+        &hardware_cpu_ids,
+        host_cpu_count,
         policy.resolve_cpu_index,
     )?;
 
@@ -548,9 +537,42 @@ pub fn set_phys_cpu_sets(
     Ok(())
 }
 
+/// Returns the affinity mask that selects every usable host CPU.
+///
+/// `None` means the CPU count cannot be represented by an affinity mask at all.
+/// A count equal to the mask width stays valid: it covers CPUs
+/// `0..usize::BITS`, which is exactly what `usize::MAX` selects, so it must not
+/// be rejected by the shift below.
+fn host_affinity_mask(host_cpu_count: usize) -> Option<usize> {
+    if host_cpu_count > usize::BITS as usize {
+        return None;
+    }
+    Some(match host_cpu_count {
+        0 => 0,
+        width if width == usize::BITS as usize => usize::MAX,
+        width => (1usize << width) - 1,
+    })
+}
+
+fn validate_phys_cpu_set(mask: usize, valid_masks: usize, host_cpu_count: usize) -> AxVmResult {
+    if mask == 0 || mask & !valid_masks != 0 {
+        return Err(ax_err_type!(
+            InvalidInput,
+            format!("phys_cpu_sets mask 0x{mask:x} is not within the {host_cpu_count} host CPUs")
+        ));
+    }
+    if mask.count_ones() != 1 {
+        return Err(ax_err_type!(
+            InvalidInput,
+            format!("phys_cpu_sets mask 0x{mask:x} must select exactly one host CPU")
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_phys_cpu_sets(
     phys_cpu_ids: &[usize],
-    cpu_nodes: &[(usize, usize)],
+    hardware_cpu_ids: &[usize],
     host_cpu_count: usize,
     mut resolve_cpu_index: impl FnMut(usize) -> Option<usize>,
 ) -> AxVmResult<(Vec<usize>, Vec<usize>)> {
@@ -558,15 +580,13 @@ fn resolve_phys_cpu_sets(
     let mut guest_cpu_ids = Vec::with_capacity(phys_cpu_ids.len());
 
     for &phys_cpu_id in phys_cpu_ids {
-        let &(_, hardware_cpu_id) = cpu_nodes
-            .iter()
-            .find(|(node_id, _)| *node_id == phys_cpu_id)
-            .ok_or_else(|| {
-                ax_err_type!(
-                    InvalidInput,
-                    format!("physical CPU ID 0x{phys_cpu_id:x} is missing from the host FDT")
-                )
-            })?;
+        let hardware_cpu_id = phys_cpu_id;
+        if !hardware_cpu_ids.contains(&hardware_cpu_id) {
+            return Err(ax_err_type!(
+                InvalidInput,
+                format!("physical CPU ID {hardware_cpu_id:#x} is missing from the host FDT")
+            ));
+        }
         let logical_index = resolve_cpu_index(hardware_cpu_id).ok_or_else(|| {
             ax_err_type!(
                 InvalidInput,
@@ -679,7 +699,7 @@ pub fn parse_passthrough_devices_address(
         )
     })?;
 
-    let selected_paths = super::device::find_all_passthrough_devices(vm_cfg, &fdt)
+    let selected_paths = super::device::find_all_passthrough_devices(vm_cfg, &fdt)?
         .into_iter()
         .collect::<BTreeSet<_>>();
     vm_cfg.clear_pass_through_devices();
@@ -692,6 +712,7 @@ pub fn parse_passthrough_devices_address(
         let node_path = fdt.path_of(node_id);
 
         if !selected_paths.contains(&node_path)
+            || !super::device::node_enabled(&fdt, node_id)
             || node_path == "/"
             || node.name().starts_with("memory")
             || is_reserved_memory_path(&node_path)
@@ -749,11 +770,11 @@ pub fn parse_vm_interrupt(
             format!("Failed to parse DTB image while reading interrupts: {e:#?}")
         )
     })?;
-    let selected_paths = super::device::find_all_passthrough_devices(vm_cfg, &fdt)
+    let selected_paths = super::device::find_all_passthrough_devices(vm_cfg, &fdt)?
         .into_iter()
         .collect::<BTreeSet<_>>();
     let excluded_paths = excluded_device_paths(vm_cfg, crate_cfg);
-    let host_owned_serial_paths = super::serial::host_owned_serial_paths(&fdt);
+    let host_owned_serial_paths = super::serial::host_owned_serial_paths(&fdt)?;
     let mut passthrough_interrupts = Vec::new();
 
     for node_id in fdt.iter_node_ids() {
@@ -763,11 +784,10 @@ pub fn parse_vm_interrupt(
         let name = node.name();
         let path = fdt.path_of(node_id);
         if !selected_paths.contains(&path)
+            || !super::device::node_enabled(&fdt, node_id)
             || is_excluded_node_path(&path, &excluded_paths)
             || name.starts_with("memory")
-            || name.starts_with("interrupt-controller")
-            || name.starts_with("intc")
-            || name.starts_with("its")
+            || super::interrupt::is_machine_interrupt_provider(node)
             || host_owned_serial_paths.contains(&path)
         {
             continue;
@@ -808,23 +828,125 @@ pub fn update_provided_fdt(
     crate_config: &GuestConfig,
 ) -> AxVmResult<Vec<u8>> {
     let patch_provided = super::selected_guest_fdt_policy().patch_provided;
-    patch_provided(provided_dtb, host_dtb, crate_config)
+    let bytes = patch_provided(provided_dtb, host_dtb, crate_config)?;
+    let mut tree = super::tree::FdtTree::from_bytes(&bytes)?;
+    super::disabled::apply(&mut tree, crate_config)?;
+    Ok(tree.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use std::{string::ToString, vec, vec::Vec};
 
-    use axvm_types::{AddressSpacePolicy, HostDeviceAssignment, VmMemConfig, VmMemMappingType};
+    use axvm_types::{AddressSpacePolicy, HostDeviceAssignment};
     use axvmconfig::{GuestConfig, GuestDevices, GuestType, PhysicalDeviceRef};
     use fdt_edit::{Fdt, Node};
     use fdt_raw::RegInfo;
 
     use super::{
-        align_reserved_region_4k, parse_passthrough_devices_address, parse_vm_interrupt,
-        reserve_excluded_device_ranges, resolve_phys_cpu_sets, setup_guest_fdt_from_vmm,
+        align_reserved_region_4k, host_affinity_mask, parse_passthrough_devices_address,
+        parse_vm_interrupt, reserve_excluded_device_ranges, resolve_phys_cpu_sets,
+        setup_guest_fdt_from_vmm,
     };
     use crate::config::{AxVMConfig, AxVMConfigParams, PhysCpuList};
+
+    #[test]
+    fn reserved_memory_outside_guest_ram_keeps_firmware_without_adding_mappings() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let reserved = fdt.add_node(root, Node::new("reserved-memory"));
+        fdt.node_mut(reserved)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 2));
+        fdt.node_mut(reserved)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 2));
+        let region = fdt.add_node(reserved, Node::new("buffer@4000"));
+        fdt.view_typed_mut(region)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x4000, Some(0x1000))]);
+        let cfg = GuestConfig::default();
+        let bytes = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap();
+        super::parse_reserved_memory_regions(&cfg, &bytes).unwrap();
+        let guest = Fdt::from_bytes(&bytes).unwrap();
+        super::super::reserved::validate_allocated(&guest, &[]).unwrap();
+        let retained = guest.get_by_path("/reserved-memory/buffer@4000").unwrap();
+        assert_eq!(retained.regs()[0].address, 0x4000);
+        assert_eq!(retained.regs()[0].size, Some(0x1000));
+
+        let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
+            pass_through_devices: vec![HostDeviceAssignment {
+                name: "/reserved-memory".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        parse_passthrough_devices_address(&mut vm_cfg, &cfg, &bytes).unwrap();
+        assert!(vm_cfg.pass_through_devices().is_empty());
+        fdt.node_mut(region)
+            .unwrap()
+            .set_property(prop_u32_list("reg", &[u32::MAX, u32::MAX, 0, 1]));
+        assert!(super::parse_reserved_memory_regions(&cfg, fdt.encode().as_ref()).is_err());
+    }
+
+    #[test]
+    fn provided_fdt_removes_disabled_device_subtrees() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let disabled = fdt.add_node(root, Node::new("interrupt-controller@1000"));
+        fdt.add_node(disabled, Node::new("child"));
+        fdt.node_mut(disabled)
+            .unwrap()
+            .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
+        fdt.node_mut(disabled)
+            .unwrap()
+            .set_property(super::super::tree::prop_string(
+                "compatible",
+                "brcm,bcm2711-l2-intc",
+            ));
+        let consumer = fdt.add_node(root, Node::new("interrupt-controller@1000-other"));
+        fdt.node_mut(disabled)
+            .unwrap()
+            .set_property(prop_u32("phandle", 1));
+        fdt.node_mut(disabled)
+            .unwrap()
+            .set_property(prop_u32("#clock-cells", 0));
+        let aliases = fdt.add_node(root, Node::new("aliases"));
+        fdt.node_mut(aliases)
+            .unwrap()
+            .set_property(super::super::tree::prop_string(
+                "serial0",
+                "/interrupt-controller@1000",
+            ));
+        let mut cfg = GuestConfig::default();
+        cfg.devices.disabled.push(PhysicalDeviceRef {
+            path: "/interrupt-controller@1000".into(),
+        });
+        let bytes = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap();
+        let guest = Fdt::from_bytes(&bytes).unwrap();
+        assert!(guest.get_by_path_id("/interrupt-controller@1000").is_none());
+        assert!(
+            guest
+                .get_by_path_id("/interrupt-controller@1000-other")
+                .is_some()
+        );
+        assert!(
+            guest
+                .node(guest.get_by_path_id("/aliases").unwrap())
+                .unwrap()
+                .get_property("serial0")
+                .is_none()
+        );
+        fdt.node_mut(consumer)
+            .unwrap()
+            .set_property(prop_u32("clocks", 1));
+        let error = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("disabled provider /interrupt-controller@1000")
+        );
+    }
 
     fn prop_u32(name: &str, value: u32) -> fdt_edit::Property {
         let mut prop = fdt_edit::Property::new(name, std::vec![]);
@@ -861,7 +983,27 @@ mod tests {
         fdt.encode().as_ref().to_vec()
     }
 
-    fn fdt_with_pci_host_and_endpoint() -> Vec<u8> {
+    fn set_test_interrupt_controller(node: &mut Node) {
+        let (compatible, cells) = if cfg!(target_arch = "aarch64") {
+            ("arm,gic-v3", 3)
+        } else {
+            ("riscv,plic0", 1)
+        };
+        node.set_property(super::super::tree::prop_string("compatible", compatible));
+        node.set_property(prop_u32("#interrupt-cells", cells));
+        #[cfg(target_arch = "riscv64")]
+        node.set_property(prop_u32("riscv,ndev", 1023));
+    }
+
+    fn test_external_interrupt(source: u32) -> Vec<u32> {
+        if cfg!(target_arch = "aarch64") {
+            vec![0, source, 4]
+        } else {
+            vec![source]
+        }
+    }
+
+    fn fdt_with_pci_hosts_and_endpoint() -> Vec<u8> {
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         fdt.node_mut(root)
@@ -870,20 +1012,36 @@ mod tests {
         fdt.node_mut(root)
             .unwrap()
             .set_property(prop_u32("#size-cells", 2));
+        // A host FDT advertises its CPUs, and the guest keeps one
+        // `/cpus/cpu@<id>` node per configured vCPU id, so the fixture carries
+        // the CPU node the `phys_cpu_ids: [0]` configs below refer to.
+        let cpus = fdt.add_node(root, Node::new("cpus"));
+        fdt.node_mut(cpus)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 1));
+        fdt.node_mut(cpus)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 0));
+        let cpu0 = fdt.add_node(cpus, Node::new("cpu@0"));
+        fdt.node_mut(cpu0)
+            .unwrap()
+            .set_property(super::super::tree::prop_string("device_type", "cpu"));
+        fdt.view_typed_mut(cpu0)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0, None)]);
         let intc = fdt.add_node(root, Node::new("interrupt-controller@0"));
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(super::super::tree::prop_string("compatible", "riscv,plic0"));
+
         let soc = fdt.add_node(root, Node::new("soc"));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32_list("ranges", &[]));
         let pci = fdt.add_node(soc, Node::new("pci@30000000"));
         fdt.node_mut(pci)
             .unwrap()
@@ -897,7 +1055,26 @@ mod tests {
             .set_property(prop_u32("interrupt-parent", 1));
         fdt.node_mut(nvme)
             .unwrap()
-            .set_property(prop_u32_list("interrupts", &[11]));
+            .set_property(prop_u32_list("interrupts", &test_external_interrupt(11)));
+        // A second host bridge on a window that does not touch the first one:
+        // the baseline strip has to remove every bridge the guest does not name,
+        // and touching windows would merge into a single reserved range. Its
+        // endpoint lets a test reject a selector under a bridge that is
+        // enumerated after another strippable bridge.
+        let second = fdt.add_node(soc, Node::new("pci@60000000"));
+        fdt.node_mut(second)
+            .unwrap()
+            .set_property(super::super::tree::prop_string("device_type", "pci"));
+        fdt.view_typed_mut(second)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x6000_0000, Some(0x1000_0000))]);
+        let ethernet = fdt.add_node(second, Node::new("ethernet@0"));
+        fdt.node_mut(ethernet)
+            .unwrap()
+            .set_property(prop_u32("interrupt-parent", 1));
+        fdt.node_mut(ethernet)
+            .unwrap()
+            .set_property(prop_u32_list("interrupts", &test_external_interrupt(12)));
         let virtio = fdt.add_node(soc, Node::new("virtio_mmio@10001000"));
         fdt.node_mut(virtio)
             .unwrap()
@@ -907,7 +1084,7 @@ mod tests {
             .set_property(prop_u32("interrupt-parent", 1));
         fdt.node_mut(virtio)
             .unwrap()
-            .set_property(prop_u32_list("interrupts", &[11]));
+            .set_property(prop_u32_list("interrupts", &test_external_interrupt(11)));
         fdt.view_typed_mut(virtio)
             .unwrap()
             .set_regs(&[RegInfo::new(0x1000_1000, Some(0x1000))]);
@@ -921,9 +1098,7 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
@@ -941,7 +1116,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &test_external_interrupt(irq)));
         }
 
         fdt.encode().as_ref().to_vec()
@@ -965,9 +1140,7 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
@@ -985,7 +1158,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &test_external_interrupt(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x100))]);
@@ -1015,9 +1188,7 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
@@ -1032,6 +1203,9 @@ mod tests {
             fdt.node_mut(bus)
                 .unwrap()
                 .set_property(prop_u32("#size-cells", 2));
+            fdt.node_mut(bus)
+                .unwrap()
+                .set_property(prop_u32_list("ranges", &[]));
         }
 
         for (parent, name, base, irq) in [
@@ -1048,7 +1222,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &test_external_interrupt(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x100))]);
@@ -1078,9 +1252,7 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
@@ -1099,7 +1271,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &test_external_interrupt(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x1000))]);
@@ -1165,7 +1337,7 @@ mod tests {
 
     #[test]
     fn phys_cpu_set_uses_runtime_logical_index_instead_of_fdt_order() {
-        let cpu_nodes = [(0, 0), (1, 1), (2, 2), (3, 3)];
+        let cpu_nodes = [0, 1, 2, 3];
         let runtime_indices_by_hardware_id = [1, 2, 3, 0];
 
         let (cpu_sets, guest_cpu_ids) =
@@ -1180,7 +1352,7 @@ mod tests {
 
     #[test]
     fn phys_cpu_set_rejects_cpu_missing_from_runtime_topology() {
-        let error = resolve_phys_cpu_sets(&[3], &[(3, 3)], 4, |_| None).unwrap_err();
+        let error = resolve_phys_cpu_sets(&[3], &[3], 4, |_| None).unwrap_err();
 
         assert!(
             error
@@ -1191,9 +1363,8 @@ mod tests {
 
     #[test]
     fn phys_cpu_set_rejects_logical_index_outside_affinity_mask() {
-        let error =
-            resolve_phys_cpu_sets(&[3], &[(3, 3)], usize::MAX, |_| Some(usize::BITS as usize))
-                .unwrap_err();
+        let error = resolve_phys_cpu_sets(&[3], &[3], usize::MAX, |_| Some(usize::BITS as usize))
+            .unwrap_err();
 
         assert!(
             error
@@ -1204,51 +1375,32 @@ mod tests {
 
     #[test]
     fn phys_cpu_set_rejects_logical_index_outside_usable_host_cpus() {
-        let error = resolve_phys_cpu_sets(&[3], &[(3, 3)], 4, |_| Some(4)).unwrap_err();
+        let error = resolve_phys_cpu_sets(&[3], &[3], 4, |_| Some(4)).unwrap_err();
 
         assert!(error.to_string().contains("outside the 4 usable host CPUs"));
     }
 
     #[test]
-    fn subtract_memory_region_overlap_keeps_non_overlapping_range() {
-        let existing = vec![VmMemConfig {
-            gpa: 0x4000,
-            size: 0x1000,
-            flags: 0,
-            map_type: VmMemMappingType::MapReserved,
-        }];
-
-        assert_eq!(
-            super::subtract_memory_region_overlap(0x1000, 0x1000, &existing),
-            vec![(0x1000, 0x1000)]
-        );
+    fn host_affinity_mask_covers_every_host_cpu_up_to_the_mask_width() {
+        assert_eq!(host_affinity_mask(0), Some(0));
+        assert_eq!(host_affinity_mask(1), Some(0b1));
+        assert_eq!(host_affinity_mask(4), Some(0b1111));
+        // A host CPU count equal to the mask width is legal: usize::MAX selects
+        // exactly those CPUs, so it must not be rejected as out of range.
+        assert_eq!(host_affinity_mask(usize::BITS as usize), Some(usize::MAX));
+        assert_eq!(host_affinity_mask(usize::BITS as usize + 1), None);
     }
 
     #[test]
-    fn subtract_memory_region_overlap_splits_range_around_overlap() {
-        let existing = vec![VmMemConfig {
-            gpa: 0x3000,
-            size: 0x2000,
-            flags: 0,
-            map_type: VmMemMappingType::MapReserved,
-        }];
-
-        assert_eq!(
-            super::subtract_memory_region_overlap(0x1000, 0x6000, &existing),
-            vec![(0x1000, 0x2000), (0x5000, 0x2000)]
+    fn explicit_fdt_affinity_rejects_multi_cpu_masks() {
+        let mask = 0b0011usize;
+        let valid_masks = host_affinity_mask(4).unwrap();
+        let error = super::validate_phys_cpu_set(mask, valid_masks, 4).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must select exactly one host CPU")
         );
-    }
-
-    #[test]
-    fn subtract_memory_region_overlap_drops_fully_covered_range() {
-        let existing = vec![VmMemConfig {
-            gpa: 0x1000,
-            size: 0x4000,
-            flags: 0,
-            map_type: VmMemMappingType::MapReserved,
-        }];
-
-        assert!(super::subtract_memory_region_overlap(0x2000, 0x1000, &existing).is_empty());
     }
 
     #[test]
@@ -1307,7 +1459,7 @@ mod tests {
 
     #[test]
     fn implicit_root_passthrough_excludes_unassigned_pci_resources() {
-        let dtb = fdt_with_pci_host_and_endpoint();
+        let dtb = fdt_with_pci_hosts_and_endpoint();
         let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
             id: 0,
             name: "test".to_string(),
@@ -1354,8 +1506,179 @@ mod tests {
     }
 
     #[test]
+    fn root_passthrough_keeps_named_pci_host_bridge_and_strips_the_others() {
+        let dtb = fdt_with_pci_hosts_and_endpoint();
+        // Naming the bridge alone already includes its endpoint; naming the
+        // bridge together with one of its endpoints must be accepted the same
+        // way, keeping the bridge and endpoint while the unnamed bridge stays
+        // stripped.
+        let bridge_only: &[&str] = &["/", "/soc/pci@30000000"];
+        let bridge_with_endpoint: &[&str] = &["/", "/soc/pci@30000000", "/soc/pci@30000000/nvme@0"];
+        for selectors in [bridge_only, bridge_with_endpoint] {
+            let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
+                id: 0,
+                name: "test".to_string(),
+                phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), None),
+                pass_through_devices: selectors
+                    .iter()
+                    .map(|name| HostDeviceAssignment {
+                        name: (*name).to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let crate_cfg = GuestConfig {
+                base: axvmconfig::VMBaseConfig {
+                    phys_cpu_ids: Some(vec![0]),
+                    guest_type: GuestType::Passthrough,
+                    ..Default::default()
+                },
+                devices: GuestDevices {
+                    passthrough: selectors
+                        .iter()
+                        .map(|path| PhysicalDeviceRef {
+                            path: (*path).to_string(),
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let guest_dtb = setup_guest_fdt_from_vmm(&dtb, &mut vm_cfg, &crate_cfg).unwrap();
+            let guest = Fdt::from_bytes(&guest_dtb).unwrap();
+
+            assert!(
+                guest.get_by_path_id("/soc/pci@30000000").is_some(),
+                "selectors {selectors:?} dropped the named bridge"
+            );
+            assert!(
+                guest.get_by_path_id("/soc/pci@30000000/nvme@0").is_some(),
+                "selectors {selectors:?} dropped the endpoint of the named bridge"
+            );
+            assert!(guest.get_by_path_id("/soc/virtio_mmio@10001000").is_some());
+            assert!(
+                guest.get_by_path_id("/soc/pci@60000000").is_none(),
+                "selectors {selectors:?} kept an unnamed bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn root_passthrough_rejects_endpoint_below_an_unnamed_pci_host_bridge() {
+        let dtb = fdt_with_pci_hosts_and_endpoint();
+        // The selector is under the second bridge so the first bridge is queued
+        // for stripping before the rejection fires.
+        let selectors = ["/", "/soc/pci@60000000/ethernet@0"];
+        let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
+            id: 0,
+            name: "test".to_string(),
+            phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), None),
+            pass_through_devices: selectors
+                .iter()
+                .map(|name| HostDeviceAssignment {
+                    name: (*name).to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let crate_cfg = GuestConfig {
+            base: axvmconfig::VMBaseConfig {
+                phys_cpu_ids: Some(vec![0]),
+                guest_type: GuestType::Passthrough,
+                ..Default::default()
+            },
+            devices: GuestDevices {
+                passthrough: selectors
+                    .iter()
+                    .map(|path| PhysicalDeviceRef {
+                        path: (*path).to_string(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // An endpoint selector under a host bridge the baseline strips is
+        // ambiguous: the guest could only reach it by keeping the whole bridge,
+        // which would also expose the bridge's other endpoints. The config has
+        // to name the bridge explicitly, so reject the selector instead of
+        // silently widening the passthrough set.
+        let endpoint = "/soc/pci@60000000/ethernet@0";
+        let bridge = "/soc/pci@60000000";
+        let exclusions_before = vm_cfg.excluded_devices().to_vec();
+        let error = setup_guest_fdt_from_vmm(&dtb, &mut vm_cfg, &crate_cfg).unwrap_err();
+        assert_eq!(
+            error,
+            crate::AxVmError::InvalidConfig {
+                detail: format!(
+                    "passthrough selector {endpoint} is below PCI host bridge {bridge}, which the \
+                     root baseline strips: list {bridge} explicitly so the endpoint and its \
+                     bridge stay assigned, or drop the selector"
+                ),
+            }
+        );
+        // The rejected configuration must not leave the first bridge stripped
+        // behind: the failure happens before any exclusion is applied.
+        assert_eq!(vm_cfg.excluded_devices(), exclusions_before.as_slice());
+    }
+
+    #[test]
+    fn virtualized_guest_maps_no_physical_device_for_an_empty_or_root_selector() {
+        let dtb = fdt_with_pci_hosts_and_endpoint();
+        let base = axvmconfig::VMBaseConfig {
+            phys_cpu_ids: Some(vec![0]),
+            guest_type: GuestType::Virtualized,
+            ..Default::default()
+        };
+
+        // A virtualized guest starts from no physical devices, so neither an
+        // empty selector list nor a runtime root selector may widen it. The
+        // axvmconfig boundary rejects "/" for a virtualized guest in TOML, but
+        // GuestConfig can also be built directly, so the parser keeps its own
+        // guard: only a passthrough guest carries the root baseline.
+        for selectors in [
+            Vec::new(),
+            vec![PhysicalDeviceRef {
+                path: "/".to_string(),
+            }],
+        ] {
+            let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
+                id: 0,
+                name: "test".to_string(),
+                phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), None),
+                pass_through_devices: selectors
+                    .iter()
+                    .map(PhysicalDeviceRef::unresolved_assignment)
+                    .collect(),
+                ..Default::default()
+            });
+            let crate_cfg = GuestConfig {
+                base: base.clone(),
+                devices: GuestDevices {
+                    passthrough: selectors.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let guest_dtb = setup_guest_fdt_from_vmm(&dtb, &mut vm_cfg, &crate_cfg).unwrap();
+            let guest = Fdt::from_bytes(&guest_dtb).unwrap();
+
+            assert!(
+                guest.get_by_path_id("/soc/virtio_mmio@10001000").is_none(),
+                "selector list {selectors:?} handed a physical device to a virtualized guest"
+            );
+            assert!(guest.get_by_path_id("/soc/pci@30000000").is_none());
+        }
+    }
+
+    #[test]
     fn explicit_pci_passthrough_is_published() {
-        let dtb = fdt_with_pci_host_and_endpoint();
+        let dtb = fdt_with_pci_hosts_and_endpoint();
         let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
             id: 0,
             name: "test".to_string(),
@@ -1803,5 +2126,72 @@ mod tests {
                 .iter()
                 .any(|interrupt| interrupt.source == 13)
         );
+    }
+
+    #[test]
+    fn root_baseline_matches_an_empty_passthrough_list() {
+        let dtb = fdt_with_pci_hosts_and_endpoint();
+
+        // An empty passthrough list takes the baseline implicitly, and the host
+        // resolves that to the same runtime root selector "/" it installs for an
+        // explicit "/". Both spellings therefore reach the parser with the root
+        // selector already on the AxVM config, and must produce the same guest
+        // tree.
+        let empty_cfg = GuestConfig {
+            base: axvmconfig::VMBaseConfig {
+                phys_cpu_ids: Some(vec![0]),
+                guest_type: GuestType::Passthrough,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let root_cfg = GuestConfig {
+            base: axvmconfig::VMBaseConfig {
+                phys_cpu_ids: Some(vec![0]),
+                guest_type: GuestType::Passthrough,
+                ..Default::default()
+            },
+            devices: GuestDevices {
+                passthrough: vec![PhysicalDeviceRef {
+                    path: "/".to_string(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut empty_vm = AxVMConfig::new(AxVMConfigParams {
+            id: 0,
+            name: "empty".to_string(),
+            phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), None),
+            pass_through_devices: vec![HostDeviceAssignment {
+                name: "/".to_string(),
+                ..Default::default()
+            }],
+            address_space_policy: AddressSpacePolicy::Passthrough,
+            ..Default::default()
+        });
+        let mut root_vm = AxVMConfig::new(AxVMConfigParams {
+            id: 0,
+            name: "root".to_string(),
+            phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), None),
+            pass_through_devices: vec![HostDeviceAssignment {
+                name: "/".to_string(),
+                ..Default::default()
+            }],
+            address_space_policy: AddressSpacePolicy::Passthrough,
+            ..Default::default()
+        });
+
+        let empty_dtb = setup_guest_fdt_from_vmm(&dtb, &mut empty_vm, &empty_cfg).unwrap();
+        let root_dtb = setup_guest_fdt_from_vmm(&dtb, &mut root_vm, &root_cfg).unwrap();
+        assert_eq!(empty_dtb, root_dtb);
+
+        let guest = Fdt::from_bytes(&root_dtb).unwrap();
+        // Both spellings keep the guest-assignable devices and strip the PCI
+        // host bridges the baseline never keeps.
+        assert!(guest.get_by_path_id("/soc/virtio_mmio@10001000").is_some());
+        assert!(guest.get_by_path_id("/soc/pci@30000000").is_none());
+        assert!(guest.get_by_path_id("/soc/pci@60000000").is_none());
     }
 }

@@ -2,8 +2,9 @@ extern crate alloc;
 
 use alloc::{format, vec::Vec};
 
-use fdt_edit::{Fdt, NodeType, PciInterruptMap, PciRange, PciSpace};
+use fdt_edit::{Fdt, NodeType, PciInterruptMap, PciRange, PciSpace, Phandle};
 use log::{debug, trace, warn};
+use rdif_pcie::{PciIommuMap, PciIommuMapEntry};
 use rdrive::{
     probe::{
         OnProbeError,
@@ -54,6 +55,9 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         dma_coherency_from_fdt(&info),
         dma_api::DmaCoherency::Coherent
     ));
+    if let Some(map) = pci_iommu_map(&info)? {
+        drv.set_iommu_map(map);
+    }
 
     for range in node.ranges().unwrap_or_default() {
         debug!("pcie range {range:?}");
@@ -69,6 +73,70 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     plat_dev.register_pcie(drv);
 
     Ok(())
+}
+
+fn pci_iommu_map(info: &FdtInfo<'_>) -> Result<Option<PciIommuMap>, OnProbeError> {
+    let node = info.node.as_node();
+    let Some(property) = node.get_property("iommu-map") else {
+        if node.get_property("iommu-map-mask").is_some() {
+            return Err(OnProbeError::other(
+                "PCIe iommu-map-mask is present without iommu-map",
+            ));
+        }
+        return Ok(None);
+    };
+
+    if property.data.is_empty() || property.data.len() % 16 != 0 {
+        return Err(OnProbeError::other("invalid PCIe iommu-map length"));
+    }
+    let mask = match node.get_property("iommu-map-mask") {
+        Some(property) => property
+            .get_u32()
+            .ok_or_else(|| OnProbeError::other("invalid PCIe iommu-map-mask length"))?,
+        None => u32::MAX,
+    };
+
+    let mut entries = Vec::with_capacity(property.data.len() / 16);
+    for cells in property.data.as_chunks::<16>().0 {
+        let read_cell = |offset: usize| {
+            u32::from_be_bytes([
+                cells[offset],
+                cells[offset + 1],
+                cells[offset + 2],
+                cells[offset + 3],
+            ])
+        };
+        let rid_base = read_cell(0);
+        let provider_phandle = read_cell(4);
+        let stream_base = read_cell(8);
+        let length = read_cell(12);
+        let provider = info
+            .get_by_phandle(Phandle::from(provider_phandle))
+            .ok_or_else(|| {
+                OnProbeError::other(format!(
+                    "PCIe iommu-map references unknown phandle {provider_phandle:#x}"
+                ))
+            })?;
+        if provider
+            .as_node()
+            .get_property("#iommu-cells")
+            .and_then(|prop| prop.get_u32())
+            != Some(1)
+        {
+            return Err(OnProbeError::other(format!(
+                "PCIe iommu-map provider {provider_phandle:#x} must have #iommu-cells = 1"
+            )));
+        }
+        entries.push(PciIommuMapEntry {
+            rid_base,
+            iommu_phandle: provider_phandle,
+            stream_base,
+            length,
+        });
+    }
+    PciIommuMap::new(mask, entries)
+        .map(Some)
+        .map_err(|error| OnProbeError::other(format!("invalid PCIe iommu-map: {error:?}")))
 }
 
 pub(super) fn set_pcie_mem_range(drv: &mut PcieController, range: &PciRange) {
@@ -145,22 +213,24 @@ pub fn fdt_irq_for_endpoint(info: PciInfo) -> Result<Option<BindingIrq>, OnProbe
     result.map(Some)
 }
 
-fn resolve_pci_irq_from_fdt(fdt: &Fdt, info: PciInfo) -> Result<BindingIrq, OnProbeError> {
-    let route = info.intx_route.ok_or_else(|| {
-        OnProbeError::other(format!("PCI endpoint {} has no INTx route", info.address))
-    })?;
-
-    let bus = info.address.bus();
+pub(super) fn pci_host_for_endpoint(
+    fdt: &Fdt,
+    info: PciInfo,
+) -> Result<fdt_edit::PciNodeView<'_>, OnProbeError> {
+    let bus = u32::from(info.address.bus());
     let mut candidates = Vec::new();
-    let mut exact_range_matches = Vec::new();
+    let mut range_matches = Vec::new();
+
     for node in fdt.all_nodes() {
         let NodeType::Pci(pci) = node else {
             continue;
         };
-
         match pci.bus_range() {
-            Some(range) if range.contains(&(bus as u32)) => {
-                exact_range_matches.push(pci);
+            // fdt-edit preserves the two firmware cells as `start..end`, but
+            // the DT bus-range upper cell is inclusive. Do not use
+            // `Range::contains` or add one to `end`, which can overflow.
+            Some(range) if range.start <= bus && bus <= range.end => {
+                range_matches.push(pci);
                 candidates.push(pci);
             }
             Some(_) => {}
@@ -168,26 +238,34 @@ fn resolve_pci_irq_from_fdt(fdt: &Fdt, info: PciInfo) -> Result<BindingIrq, OnPr
         }
     }
 
-    let pci_host = if exact_range_matches.len() == 1 {
-        exact_range_matches[0]
-    } else if exact_range_matches.len() > 1 {
-        return Err(OnProbeError::other(format!(
+    if range_matches.len() == 1 {
+        Ok(range_matches[0])
+    } else if range_matches.len() > 1 {
+        Err(OnProbeError::other(format!(
             "multiple PCI host nodes in FDT match endpoint {} with the same bus-range",
             info.address
-        )));
+        )))
     } else if candidates.len() == 1 {
-        candidates[0]
+        Ok(candidates[0])
     } else if candidates.is_empty() {
-        return Err(OnProbeError::other(format!(
+        Err(OnProbeError::other(format!(
             "no PCI host node in FDT matches endpoint {}",
             info.address
-        )));
+        )))
     } else {
-        return Err(OnProbeError::other(format!(
+        Err(OnProbeError::other(format!(
             "multiple PCI host nodes in FDT match endpoint {} without a unique bus-range match",
             info.address
-        )));
-    };
+        )))
+    }
+}
+
+fn resolve_pci_irq_from_fdt(fdt: &Fdt, info: PciInfo) -> Result<BindingIrq, OnProbeError> {
+    let route = info.intx_route.ok_or_else(|| {
+        OnProbeError::other(format!("PCI endpoint {} has no INTx route", info.address))
+    })?;
+
+    let pci_host = pci_host_for_endpoint(fdt, info)?;
 
     let bus = pci_host
         .bus_range()
@@ -266,7 +344,8 @@ mod pci_list_devices {
 
     fn probe(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         let endpoint = probe.endpoint();
-        info!("PCIe endpoint: {} bars={:?}", endpoint, endpoint.bars());
+        let bars: [u32; 6] = core::array::from_fn(|slot| endpoint.read(0x10 + 4 * slot as u16));
+        info!("PCIe endpoint: {} BAR registers={bars:#010x?}", endpoint);
         Err(OnProbeError::NotMatch)
     }
 }

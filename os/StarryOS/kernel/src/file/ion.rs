@@ -8,11 +8,8 @@ use ax_memory_addr::PhysAddrRange;
 use axpoll::{IoEvents, Pollable};
 use sg2002_tpu::ion::IonBuffer;
 
-use super::{FileLike, Kstat};
-use crate::{
-    StarryError, StarryResult,
-    pseudofs::{DeviceMmap, dev::ION_DEVICE},
-};
+use super::{FileLike, Kstat, StatfsIdentity};
+use crate::{StarryError, StarryResult, mm::SharedMapping, pseudofs::dev::ION_DEVICE};
 
 /// Ion Buffer 文件
 ///
@@ -58,6 +55,16 @@ impl Pollable for IonBufferFile {
 }
 
 impl FileLike for IonBufferFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::DMA_BUF_MAGIC,
+        ))
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn read(&self, _dst: &mut super::IoDst) -> StarryResult<usize> {
         // Ion buffer 不支持直接读取
         Err(StarryError::InvalidInput)
@@ -79,8 +86,13 @@ impl FileLike for IonBufferFile {
         Cow::Borrowed("/dev/ion_buffer")
     }
 
-    fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
-        Ok(DeviceMmap::Physical(self.phys_range(), None))
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
+        Ok(Some(SharedMapping::linear(
+            self.phys_range(),
+            None,
+            crate::mm::OffsetMode::Bytes,
+            true,
+        )))
     }
 }
 

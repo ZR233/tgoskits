@@ -2,23 +2,28 @@
 
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 
 use anyhow::{Result, bail};
-use ax_std::os::arceos::sync::{NoPreemptMutex, NoPreemptMutexGuard};
-use axvm::{SerialBackend, SerialBackendFactory, VMId, VmStatus};
-use core::ops::Bound::{Excluded, Unbounded};
+use ax_std::os::arceos::{modules::ax_runtime::RuntimeResult, sync::RawSpinLock};
+use axvm::{PollableDeviceOps, SerialBackend, SerialBackendFactory, VMId, VmStatus};
+use core::{
+    ops::Bound::{Excluded, Unbounded},
+    sync::atomic::{AtomicBool, Ordering},
+};
 use log::warn;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::host::{submit_host_bytes, submit_host_transaction};
+use super::host::{notify_serial_worker, submit_host_bytes};
 
 use axvisor::console_mux::{GuestOutputMux, HostLogBacklog};
 
 const CTRL_X: u8 = 0x18;
 const INPUT_QUEUE_CAPACITY: usize = 4096;
+const OUTPUT_QUEUE_CAPACITY: usize = 4096;
+const SERIAL_BATCH: usize = 128;
 
 static GUEST_CONSOLE_MUX: LazyLock<GuestConsoleMux> = LazyLock::new(GuestConsoleMux::new);
 
@@ -37,6 +42,15 @@ pub enum ConsoleInputEvent {
     Detached(VMId),
     /// No running guest is available for attachment.
     NoRunningGuest,
+}
+
+/// Result of opening a guest console from the management shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleAttachment {
+    /// The running guest now owns interactive console input and output.
+    Interactive,
+    /// A stopped guest's buffered output was replayed without taking console input.
+    Replayed,
 }
 
 #[derive(Debug)]
@@ -59,21 +73,20 @@ pub struct GuestConsoleMux {
 
 #[derive(Debug)]
 struct ConsoleCore {
-    /// Task and vCPU callbacks use this lock; hard IRQ handlers never do.
-    /// No caller may enter a sleepable API while it is held.
-    state: NoPreemptMutex<ConsoleState>,
+    /// Console control and the output worker own formatting and routing.
+    state: Mutex<ConsoleState>,
     /// Serializes host writes with backend replacement and invalidation.
     ///
     /// Code that needs both locks must acquire `output_lock` before `state`.
-    /// The guest callback additionally acquires the fixed host transport before
-    /// `state`, so no physical output or sleepable lock is reachable here.
-    output_lock: NoPreemptMutex<()>,
+    /// UART producers only use their individual transport.
+    output_lock: Mutex<()>,
 }
 
 #[derive(Debug, Default)]
 struct ConsoleState {
     guests: BTreeMap<VMId, GuestState>,
     running: BTreeSet<VMId>,
+    output_active: BTreeMap<VMId, BackendGeneration>,
     attached: Option<VMId>,
     last_attached: Option<VMId>,
     shortcut_prefix_pending: bool,
@@ -85,18 +98,92 @@ struct ConsoleState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct BackendGeneration(u64);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GuestBackendIdentity {
+    vm_id: VMId,
+    generation: BackendGeneration,
+}
+
 #[derive(Debug, Default)]
 struct GuestState {
+    /// Stable identity of this VM incarnation, retained after output closes.
+    backend_identity: Option<BackendGeneration>,
+    /// Generation currently admitted for guest input and output.
     backend_generation: Option<BackendGeneration>,
-    input: VecDeque<u8>,
+    transport: Arc<GuestSerialTransport>,
     input_overflow_reported: bool,
+}
+
+impl GuestState {
+    fn invalidate_backend(&mut self) {
+        self.backend_generation = None;
+        let mut queues = self.transport.queues.lock_irqsave();
+        queues.alive = false;
+        queues.rx.clear();
+        self.input_overflow_reported = false;
+    }
+
+    fn invalidate_backend_generation(&mut self, generation: BackendGeneration) {
+        if self.backend_generation == Some(generation) {
+            self.invalidate_backend();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GuestSerialQueues {
+    alive: bool,
+    rx: VecDeque<u8>,
+    tx: VecDeque<u8>,
+}
+
+struct GuestSerialTransport {
+    queues: RawSpinLock<GuestSerialQueues>,
+    poller: OnceLock<Weak<dyn PollableDeviceOps>>,
+    pending: AtomicBool,
+}
+
+impl core::fmt::Debug for GuestSerialTransport {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("GuestSerialTransport")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for GuestSerialTransport {
+    fn default() -> Self {
+        Self {
+            queues: RawSpinLock::new(GuestSerialQueues {
+                alive: true,
+                rx: VecDeque::with_capacity(INPUT_QUEUE_CAPACITY),
+                tx: VecDeque::with_capacity(OUTPUT_QUEUE_CAPACITY),
+            }),
+            poller: OnceLock::new(),
+            pending: AtomicBool::new(false),
+        }
+    }
+}
+
+impl GuestSerialTransport {
+    fn notify(&self) {
+        // The worker clears pending before polling. A producer racing with
+        // the poll therefore either joins that batch or rings the next one.
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            notify_serial_worker();
+        }
+    }
+
+    fn has_output(&self) -> bool {
+        !self.queues.lock_irqsave().tx.is_empty()
+    }
 }
 
 #[derive(Debug)]
 struct GuestSerialBackend {
-    vm_id: VMId,
+    transport: Arc<GuestSerialTransport>,
+    #[cfg(any(test, axtest))]
     generation: BackendGeneration,
-    core: Arc<ConsoleCore>,
 }
 
 #[derive(Debug)]
@@ -109,25 +196,93 @@ impl GuestConsoleMux {
     fn new() -> Self {
         Self {
             core: Arc::new(ConsoleCore {
-                state: NoPreemptMutex::new(ConsoleState::default()),
-                output_lock: NoPreemptMutex::new(()),
+                state: Mutex::new(ConsoleState::default()),
+                output_lock: Mutex::new(()),
             }),
         }
     }
 
+    #[cfg(any(test, axtest))]
     fn set_running(&self, running: impl IntoIterator<Item = VMId>) -> Option<VMId> {
+        let generations = self.core.backend_generations();
+        let running = running
+            .into_iter()
+            .filter_map(|vm_id| {
+                generations
+                    .get(&vm_id)
+                    .map(|generation| (vm_id, *generation))
+            })
+            .collect::<Vec<_>>();
+        self.set_vm_states(running.clone(), running, [])
+    }
+
+    fn set_vm_states(
+        &self,
+        running: impl IntoIterator<Item = (VMId, BackendGeneration)>,
+        output_active: impl IntoIterator<Item = (VMId, BackendGeneration)>,
+        terminal: impl IntoIterator<Item = (VMId, BackendGeneration)>,
+    ) -> Option<VMId> {
+        let running = running.into_iter().collect::<BTreeMap<_, _>>();
+        let mut output_active = output_active.into_iter().collect::<BTreeMap<_, _>>();
+        output_active.extend(
+            running
+                .iter()
+                .map(|(vm_id, generation)| (*vm_id, *generation)),
+        );
+        let terminal = terminal.into_iter().collect::<BTreeMap<_, _>>();
+
         let _output_guard = self.core.lock_output();
         let mut state = self.core.lock_state();
-        state.running.clear();
-        for vm_id in running {
-            state.running.insert(vm_id);
+        let generation_is_current = |vm_id: &VMId, generation: &BackendGeneration| {
+            state
+                .guests
+                .get(vm_id)
+                .is_some_and(|guest| guest.backend_generation == Some(*generation))
+        };
+        let running = running
+            .into_iter()
+            .filter(|(vm_id, generation)| generation_is_current(vm_id, generation))
+            .map(|(vm_id, _)| vm_id)
+            .collect::<BTreeSet<_>>();
+        let output_active = output_active
+            .into_iter()
+            .filter(|(vm_id, generation)| generation_is_current(vm_id, generation))
+            .collect::<BTreeMap<_, _>>();
+
+        let inactive = state
+            .output_active
+            .iter()
+            .filter(|(vm_id, generation)| output_active.get(vm_id) != Some(generation))
+            .map(|(vm_id, generation)| (*vm_id, *generation))
+            .collect::<Vec<_>>();
+        for (vm_id, generation) in inactive {
+            if let Some(guest) = state.guests.get_mut(&vm_id) {
+                guest.invalidate_backend_generation(generation);
+            }
+        }
+        for (vm_id, generation) in terminal {
+            if let Some(guest) = state.guests.get_mut(&vm_id) {
+                guest.invalidate_backend_generation(generation);
+            }
+        }
+        state.running = running;
+        state.output_active = output_active;
+        for vm_id in state.output_active.keys().copied().collect::<Vec<_>>() {
             state.guests.entry(vm_id).or_default();
             state.output.register_guest(vm_id);
         }
 
+        // A stopped guest may still own accepted records in the ordered queue.
+        // Keep its physical line until the shell replays the last such byte.
+        let draining_attached = state.attached.filter(|vm_id| {
+            state
+                .guests
+                .get(vm_id)
+                .is_some_and(|guest| guest.transport.has_output())
+        });
         let detached = state
             .attached
-            .filter(|vm_id| !state.running.contains(vm_id));
+            .filter(|vm_id| !state.running.contains(vm_id) && draining_attached != Some(*vm_id));
         let host_output = if detached.is_some() {
             state.attached = None;
             state.shortcut_prefix_pending = false;
@@ -137,12 +292,14 @@ impl GuestConsoleMux {
         } else {
             Vec::new()
         };
-        let ConsoleState {
-            running, output, ..
-        } = &mut *state;
-        output.reconcile_running(running);
+        let mut output_active = state.output_active.keys().copied().collect::<BTreeSet<_>>();
+        if let Some(vm_id) = draining_attached {
+            output_active.insert(vm_id);
+        }
+        state.output.reconcile_running(&output_active);
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         detached
     }
 
@@ -150,6 +307,9 @@ impl GuestConsoleMux {
         let mut state = self.core.lock_state();
         state.running.insert(vm_id);
         state.guests.entry(vm_id).or_default();
+        if let Some(generation) = state.guests[&vm_id].backend_generation {
+            state.output_active.insert(vm_id, generation);
+        }
         state.output.register_guest(vm_id);
     }
 
@@ -157,12 +317,10 @@ impl GuestConsoleMux {
         let _output_guard = self.core.lock_output();
         let mut state = self.core.lock_state();
         state.running.remove(&vm_id);
+        state.output_active.remove(&vm_id);
         if let Some(guest) = state.guests.get_mut(&vm_id) {
-            guest.backend_generation = None;
-            guest.input.clear();
-            guest.input_overflow_reported = false;
+            guest.invalidate_backend();
         }
-        state.output.reset_guest(vm_id);
         let detached = state.attached == Some(vm_id);
         let host_output = if detached {
             state.attached = None;
@@ -175,44 +333,45 @@ impl GuestConsoleMux {
         };
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         detached
     }
 
+    #[cfg(any(test, axtest))]
     fn remove(&self, vm_id: VMId) -> bool {
         let _output_guard = self.core.lock_output();
         let mut state = self.core.lock_state();
-        state.running.remove(&vm_id);
-        state.guests.remove(&vm_id);
-        state.output.reset_guest(vm_id);
-        if state.last_attached == Some(vm_id) {
-            state.last_attached = None;
-        }
-        let detached = state.attached == Some(vm_id);
-        let host_output = if detached {
-            state.attached = None;
-            state.shortcut_prefix_pending = false;
-            let mut output = state.output.buffer_all();
-            append_host_log_replay(&mut state, &mut output);
-            output
-        } else {
-            Vec::new()
-        };
+        let (detached, host_output) = remove_guest_state(&mut state, vm_id);
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         detached
     }
 
-    fn attach_default(&self, running: impl IntoIterator<Item = VMId>) -> Option<VMId> {
-        self.set_running(running);
+    fn backend_identity(&self, vm_id: VMId) -> Option<GuestBackendIdentity> {
+        self.core
+            .lock_state()
+            .guests
+            .get(&vm_id)
+            .and_then(|guest| guest.backend_identity)
+            .map(|generation| GuestBackendIdentity { vm_id, generation })
+    }
+
+    fn remove_if_backend(&self, identity: GuestBackendIdentity) -> bool {
         let _output_guard = self.core.lock_output();
         let mut state = self.core.lock_state();
-        let vm_id = state.running.first().copied()?;
-        state.attached = Some(vm_id);
-        state.last_attached = Some(vm_id);
-        state.shortcut_prefix_pending = false;
-        state.output.start_boot_multiplex();
-        state.output.request_preemption(vm_id);
-        Some(vm_id)
+        if !state
+            .guests
+            .get(&identity.vm_id)
+            .is_some_and(|guest| guest.backend_identity == Some(identity.generation))
+        {
+            return false;
+        }
+        let (_, host_output) = remove_guest_state(&mut state, identity.vm_id);
+        drop(state);
+        submit_host_bytes(&host_output);
+        notify_serial_worker();
+        true
     }
 
     fn attach(&self, vm_id: VMId) -> bool {
@@ -227,6 +386,22 @@ impl GuestConsoleMux {
         let host_output = state.output.buffer_all();
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
+        true
+    }
+
+    fn replay_stopped(&self, vm_id: VMId) -> bool {
+        let _output_guard = self.core.lock_output();
+        let mut state = self.core.lock_state();
+        if state.running.contains(&vm_id) || !state.guests.contains_key(&vm_id) {
+            return false;
+        }
+        let Some(host_output) = state.output.replay_buffered(vm_id) else {
+            return false;
+        };
+        drop(state);
+        submit_host_bytes(&host_output);
+        notify_serial_worker();
         true
     }
 
@@ -323,6 +498,29 @@ impl GuestConsoleMux {
     }
 }
 
+fn remove_guest_state(state: &mut ConsoleState, vm_id: VMId) -> (bool, Vec<u8>) {
+    state.running.remove(&vm_id);
+    state.output_active.remove(&vm_id);
+    if let Some(mut guest) = state.guests.remove(&vm_id) {
+        guest.invalidate_backend();
+    }
+    state.output.reset_guest(vm_id);
+    if state.last_attached == Some(vm_id) {
+        state.last_attached = None;
+    }
+    let detached = state.attached == Some(vm_id);
+    let host_output = if detached {
+        state.attached = None;
+        state.shortcut_prefix_pending = false;
+        let mut output = state.output.buffer_all();
+        append_host_log_replay(state, &mut output);
+        output
+    } else {
+        Vec::new()
+    };
+    (detached, host_output)
+}
+
 fn append_host_log_replay(state: &mut ConsoleState, output: &mut Vec<u8>) {
     for record in state.host_logs.drain() {
         output.extend(state.output.format_host_record(&record));
@@ -397,7 +595,7 @@ fn switch_guest(state: &mut ConsoleState, direction: GuestSwitchDirection) -> Ro
     }
 }
 
-#[cfg(any(feature = "browser-console", test, axtest))]
+#[cfg(any(feature = "web", test, axtest))]
 impl GuestConsoleMux {
     fn route_network_input(&self, vm_id: VMId, bytes: &[u8]) -> Option<bool> {
         self.core.route_network_input(vm_id, bytes)
@@ -405,17 +603,32 @@ impl GuestConsoleMux {
 }
 
 impl ConsoleCore {
-    fn lock_state(&self) -> NoPreemptMutexGuard<'_, ConsoleState> {
-        self.state.lock()
+    fn lock_state(&self) -> MutexGuard<'_, ConsoleState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_output(&self) -> NoPreemptMutexGuard<'_, ()> {
-        self.output_lock.lock()
+    fn lock_output(&self) -> MutexGuard<'_, ()> {
+        self.output_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn backend_generations(&self) -> BTreeMap<VMId, BackendGeneration> {
+        self.lock_state()
+            .guests
+            .iter()
+            .filter_map(|(vm_id, guest)| {
+                guest
+                    .backend_generation
+                    .map(|generation| (*vm_id, generation))
+            })
+            .collect()
     }
 
     fn create_serial_backend(self: &Arc<Self>, vm_id: VMId) -> Arc<GuestSerialBackend> {
         let _output_guard = self.lock_output();
-        let generation = {
+        let transport = Arc::new(GuestSerialTransport::default());
+        let _generation = {
             let mut state = self.lock_state();
             state.next_backend_generation = state
                 .next_backend_generation
@@ -423,46 +636,24 @@ impl ConsoleCore {
                 .expect("guest serial backend generation exhausted");
             let generation = BackendGeneration(state.next_backend_generation);
             let guest = GuestState {
+                backend_identity: Some(generation),
                 backend_generation: Some(generation),
-                ..GuestState::default()
+                transport: transport.clone(),
+                input_overflow_reported: false,
             };
-            state.guests.insert(vm_id, guest);
+            if let Some(mut replaced) = state.guests.insert(vm_id, guest) {
+                replaced.invalidate_backend();
+            }
+            state.output_active.remove(&vm_id);
             state.output.reset_guest(vm_id);
             state.output.register_guest(vm_id);
             generation
         };
         Arc::new(GuestSerialBackend {
-            vm_id,
-            generation,
-            core: self.clone(),
+            transport,
+            #[cfg(any(test, axtest))]
+            generation: _generation,
         })
-    }
-
-    fn read_guest_input(
-        &self,
-        vm_id: VMId,
-        generation: BackendGeneration,
-        buffer: &mut [u8],
-    ) -> usize {
-        let mut state = self.lock_state();
-        let Some(guest) = state
-            .guests
-            .get_mut(&vm_id)
-            .filter(|guest| guest.backend_generation == Some(generation))
-        else {
-            return 0;
-        };
-        let read_len = buffer.len().min(guest.input.len());
-        for byte in &mut buffer[..read_len] {
-            *byte = guest
-                .input
-                .pop_front()
-                .expect("guest input queue length was checked");
-        }
-        if read_len != 0 {
-            guest.input_overflow_reported = false;
-        }
-        read_len
     }
 
     #[cfg(any(test, axtest))]
@@ -481,34 +672,34 @@ impl ConsoleCore {
         Some(state.output.format(vm_id, multiple_running, bytes))
     }
 
-    fn write_guest_output(&self, vm_id: VMId, generation: BackendGeneration, bytes: &[u8]) -> bool {
-        if bytes.is_empty() {
+    /// Replay storage is a bounded history, not a live output consumer.
+    /// Its overwrite accounting must never block another sink or the UART.
+    fn format_output(
+        &self,
+        vm_id: VMId,
+        generation: BackendGeneration,
+        bytes: &[u8],
+        output: &mut Vec<u8>,
+    ) -> bool {
+        let mut state = self.lock_state();
+        if state
+            .guests
+            .get(&vm_id)
+            .and_then(|guest| guest.backend_identity)
+            != Some(generation)
+        {
             return false;
         }
-
-        let mut accepted = false;
-        let _output_guard = self.lock_output();
-        submit_host_transaction(|emit| {
-            let mut state = self.lock_state();
-            let multiple_running = state.running.len() > 1;
-            let Some(guest) = state.guests.get(&vm_id) else {
-                return;
-            };
-            if guest.backend_generation != Some(generation) {
-                return;
-            }
-            accepted = true;
-            let formatted =
-                state
-                    .output
-                    .format_registered_into(vm_id, multiple_running, bytes, emit);
-            debug_assert!(formatted, "active backend output state must be registered");
-        });
-        drop(_output_guard);
-        accepted
+        let multiple_running = state.running.len() > 1;
+        state.output.register_guest(vm_id);
+        state
+            .output
+            .format_registered_into(vm_id, multiple_running, bytes, &mut |chunk| {
+                output.extend_from_slice(chunk)
+            })
     }
 
-    #[cfg(any(feature = "browser-console", test, axtest))]
+    #[cfg(any(feature = "web", test, axtest))]
     fn route_network_input(&self, vm_id: VMId, bytes: &[u8]) -> Option<bool> {
         let mut state = self.lock_state();
         if !state.running.contains(&vm_id)
@@ -524,22 +715,120 @@ impl ConsoleCore {
 }
 
 impl SerialBackend for GuestSerialBackend {
-    fn write(&self, bytes: &[u8]) {
-        if !self
-            .core
-            .write_guest_output(self.vm_id, self.generation, bytes)
-        {
-            return;
+    fn try_write(&self, bytes: &[u8]) -> usize {
+        let mut queues = self.transport.queues.lock_irqsave();
+        if !queues.alive {
+            return 0;
         }
-        #[cfg(any(feature = "browser-console", all(test, axtest)))]
-        if crate::network_console::guest_output_connected(self.vm_id) {
-            crate::network_console::submit_guest_output(self.vm_id, bytes);
-        }
+        let accepted = bytes
+            .len()
+            .min(SERIAL_BATCH)
+            .min(OUTPUT_QUEUE_CAPACITY - queues.tx.len());
+        queues.tx.extend(bytes[..accepted].iter().copied());
+        accepted
     }
 
-    fn read(&self, buffer: &mut [u8]) -> usize {
-        self.core
-            .read_guest_input(self.vm_id, self.generation, buffer)
+    fn try_read(&self, buffer: &mut [u8]) -> usize {
+        let mut queues = self.transport.queues.lock_irqsave();
+        let count = buffer.len().min(SERIAL_BATCH).min(queues.rx.len());
+        for byte in &mut buffer[..count] {
+            *byte = queues
+                .rx
+                .pop_front()
+                .expect("reserved guest serial RX byte");
+        }
+        count
+    }
+
+    fn bind_poller(&self, poller: Weak<dyn PollableDeviceOps>) -> bool {
+        self.transport.poller.set(poller).is_ok()
+    }
+
+    fn notify_poller(&self) -> bool {
+        if self.transport.poller.get().is_none() {
+            return false;
+        }
+        #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+        {
+            use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+            record(Event::UartMmio, 0, 0);
+        }
+        self.transport.notify();
+        true
+    }
+}
+
+/// Scratch storage stays with the sole output worker. A sweep owns the
+/// transport references only until it finishes, including on write error.
+#[derive(Default)]
+pub(super) struct SerialOutputWorker {
+    streams: Vec<(VMId, BackendGeneration, Arc<GuestSerialTransport>)>,
+    formatted: Vec<u8>,
+}
+
+impl SerialOutputWorker {
+    /// Drains at most one batch from each UART per worker sweep.
+    pub(super) fn service(
+        &mut self,
+        queued_bytes: impl Fn() -> usize,
+        mut emit: impl FnMut(usize, &[u8]) -> RuntimeResult,
+    ) -> RuntimeResult<bool> {
+        let core = &GUEST_CONSOLE_MUX.core;
+        self.streams
+            .extend(core.lock_state().guests.iter().filter_map(|(&id, guest)| {
+                Some((id, guest.backend_identity?, guest.transport.clone()))
+            }));
+        let mut progress = false;
+        let mut bytes = [0u8; SERIAL_BATCH];
+        let formatted = &mut self.formatted;
+        for (vm_id, generation, transport) in self.streams.drain(..) {
+            if transport.pending.swap(false, Ordering::AcqRel)
+                && let Some(poller) = transport.poller.get().and_then(Weak::upgrade)
+                && let Err(error) = poller.poll(0)
+            {
+                warn!("failed to service virtual serial device for VM[{vm_id}]: {error}");
+            }
+            let count = {
+                let queues = transport.queues.lock_irqsave();
+                let count = queues.tx.len().min(bytes.len());
+                for (byte, queued) in bytes[..count].iter_mut().zip(&queues.tx) {
+                    *byte = *queued;
+                }
+                count
+            };
+            if count == 0 {
+                continue;
+            }
+            formatted.clear();
+            // Activation queues replay under the same lock. Snapshot only the
+            // bytes ahead of this live chunk so later host traffic cannot
+            // overtake it or keep the worker draining indefinitely.
+            let prior = {
+                let _output_guard = core.lock_output();
+                if !core.format_output(vm_id, generation, &bytes[..count], formatted) {
+                    continue;
+                }
+                if formatted.is_empty() {
+                    0
+                } else {
+                    queued_bytes()
+                }
+            };
+            #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+            {
+                use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+                record(Event::UartBatch, vm_id as u64, count as u64);
+            }
+            if !formatted.is_empty() {
+                emit(prior, formatted)?;
+            }
+            #[cfg(any(feature = "web", all(test, axtest)))]
+            crate::control::network_console::submit_guest_output(vm_id, &bytes[..count]);
+            transport.queues.lock_irqsave().tx.drain(..count);
+            transport.pending.store(true, Ordering::Release);
+            progress = true;
+        }
+        Ok(progress)
     }
 }
 
@@ -551,9 +840,22 @@ impl SerialBackendFactory for GuestSerialBackendFactory {
 
 fn enqueue_guest_input(state: &mut ConsoleState, vm_id: VMId, bytes: &[u8]) -> bool {
     let guest = state.guests.entry(vm_id).or_default();
-    let available = INPUT_QUEUE_CAPACITY.saturating_sub(guest.input.len());
-    let accepted = bytes.len().min(available);
-    guest.input.extend(bytes.iter().copied().take(accepted));
+    let (accepted, had_capacity) = {
+        let mut queues = guest.transport.queues.lock_irqsave();
+        if !queues.alive {
+            return false;
+        }
+        let available = INPUT_QUEUE_CAPACITY - queues.rx.len();
+        let accepted = bytes.len().min(available);
+        queues.rx.extend(bytes[..accepted].iter().copied());
+        (accepted, available != 0)
+    };
+    if had_capacity {
+        guest.input_overflow_reported = false;
+    }
+    if accepted != 0 {
+        guest.transport.notify();
+    }
     if accepted == bytes.len() || guest.input_overflow_reported {
         return false;
     }
@@ -573,7 +875,7 @@ pub fn serial_backend_factory(vm_id: VMId) -> Arc<dyn SerialBackendFactory> {
 pub fn route_host_byte(byte: u8) -> ConsoleInputEvent {
     let routed = GUEST_CONSOLE_MUX.route_host_byte(byte);
     if let Some(vm_id) = routed.wake_vm
-        && let Err(error) = crate::manager::AxvmManager::notify_vm(vm_id)
+        && let Err(error) = crate::manager::manager().notify_vm(vm_id)
     {
         warn!("failed to wake VM[{vm_id}] for console input: {error:#}");
     }
@@ -582,7 +884,7 @@ pub fn route_host_byte(byte: u8) -> ConsoleInputEvent {
 
 /// Routes bytes from a VM-specific network endpoint without changing the
 /// physical console foreground.
-#[cfg(feature = "browser-console")]
+#[cfg(feature = "web")]
 pub(crate) fn route_network_input(vm_id: VMId, bytes: &[u8]) -> bool {
     let Some(overflowed) = GUEST_CONSOLE_MUX.route_network_input(vm_id, bytes) else {
         return false;
@@ -591,7 +893,7 @@ pub(crate) fn route_network_input(vm_id: VMId, bytes: &[u8]) -> bool {
         warn!("VM[{vm_id}] network console input queue overflowed; dropping bytes");
     }
     if !bytes.is_empty()
-        && let Err(error) = crate::manager::AxvmManager::notify_vm(vm_id)
+        && let Err(error) = crate::manager::manager().notify_vm(vm_id)
     {
         warn!("failed to wake VM[{vm_id}] for network console input: {error:#}");
     }
@@ -610,31 +912,27 @@ pub fn route_host_log(
     GUEST_CONSOLE_MUX.route_host_log(record, dropped_records, dropped_bytes)
 }
 
-/// Attach the lowest-ID member of the default running VM set.
-#[cfg_attr(
-    feature = "no-auto-start",
-    expect(
-        dead_code,
-        reason = "only the auto-start boot path attaches the console to a default running VM"
-    )
-)]
-pub fn attach_default(running: impl IntoIterator<Item = VMId>) -> Option<VMId> {
-    GUEST_CONSOLE_MUX.attach_default(running)
-}
-
-/// Attach one running VM to the host console.
-pub fn attach(vm_id: VMId) -> Result<()> {
-    let Some(vm) = crate::manager::AxvmManager::vm_by_id(vm_id) else {
+/// Opens a running VM interactively or replays a stopped VM's buffered output.
+pub fn attach(vm_id: VMId) -> Result<ConsoleAttachment> {
+    let Some(vm) = crate::manager::manager().get(vm_id) else {
         bail!("VM[{vm_id}] not found");
     };
-    if vm.status() != VmStatus::Running {
-        bail!("VM[{vm_id}] is not running");
+    match vm.snapshot().state {
+        VmStatus::Running => {
+            GUEST_CONSOLE_MUX.mark_running(vm_id);
+            if !GUEST_CONSOLE_MUX.attach(vm_id) {
+                bail!("VM[{vm_id}] is not available for console attachment");
+            }
+            Ok(ConsoleAttachment::Interactive)
+        }
+        VmStatus::Stopped => {
+            if !GUEST_CONSOLE_MUX.replay_stopped(vm_id) {
+                bail!("VM[{vm_id}] has no buffered console output");
+            }
+            Ok(ConsoleAttachment::Replayed)
+        }
+        status => bail!("VM[{vm_id}] console is unavailable while the VM is {status:?}"),
     }
-    GUEST_CONSOLE_MUX.mark_running(vm_id);
-    if !GUEST_CONSOLE_MUX.attach(vm_id) {
-        bail!("VM[{vm_id}] is not available for console attachment");
-    }
-    Ok(())
 }
 
 /// Activates direct output after the shell has announced an attachment.
@@ -652,18 +950,69 @@ pub fn mark_stopped(vm_id: VMId) -> bool {
     GUEST_CONSOLE_MUX.mark_stopped(vm_id)
 }
 
-/// Remove all console state associated with a deleted VM.
-pub fn remove(vm_id: VMId) -> bool {
-    GUEST_CONSOLE_MUX.remove(vm_id)
+/// Capture the backend identity that belongs to the current VM incarnation.
+pub(crate) fn backend_identity(vm_id: VMId) -> Option<GuestBackendIdentity> {
+    GUEST_CONSOLE_MUX.backend_identity(vm_id)
+}
+
+/// Remove console state only if it still belongs to the captured backend.
+pub(crate) fn remove_if_backend(identity: GuestBackendIdentity) -> bool {
+    GUEST_CONSOLE_MUX.remove_if_backend(identity)
 }
 
 /// Reconcile console attachment and prefixing against the actual VM registry.
 pub fn reconcile_vm_states() -> Option<VMId> {
-    let running = crate::manager::AxvmManager::vm_list()
+    // Capture backend identity first so a stale VM-registry snapshot cannot
+    // invalidate a newer backend created with the same VM ID.
+    let generations = GUEST_CONSOLE_MUX.core.backend_generations();
+    let vm_states = crate::manager::manager()
+        .list()
         .into_iter()
-        .filter(|vm| vm.status() == VmStatus::Running)
-        .map(|vm| vm.id());
-    GUEST_CONSOLE_MUX.set_running(running)
+        .map(|vm| (vm.key().vm_id(), vm.snapshot().state))
+        .collect::<Vec<_>>();
+    let running = vm_states
+        .iter()
+        // A lifecycle owner may briefly pause a running guest while it
+        // publishes a new translation root. Keep an attached console active
+        // across that transaction; only terminal states detach it.
+        .filter(|(_, status)| {
+            matches!(
+                status,
+                VmStatus::Running | VmStatus::Pausing | VmStatus::Paused
+            )
+        })
+        .filter_map(|(vm_id, _)| {
+            generations
+                .get(vm_id)
+                .map(|generation| (*vm_id, *generation))
+        });
+    let output_active = vm_states
+        .iter()
+        .filter(|(_, status)| {
+            matches!(
+                status,
+                VmStatus::Running | VmStatus::Pausing | VmStatus::Paused | VmStatus::Stopping
+            )
+        })
+        .filter_map(|(vm_id, _)| {
+            generations
+                .get(vm_id)
+                .map(|generation| (*vm_id, *generation))
+        });
+    let terminal = vm_states
+        .iter()
+        .filter(|(_, status)| {
+            matches!(
+                status,
+                VmStatus::Stopped | VmStatus::Destroying | VmStatus::Destroyed | VmStatus::Failed
+            )
+        })
+        .filter_map(|(vm_id, _)| {
+            generations
+                .get(vm_id)
+                .map(|generation| (*vm_id, *generation))
+        });
+    GUEST_CONSOLE_MUX.set_vm_states(running, output_active, terminal)
 }
 
 /// Return the currently attached guest, if any.

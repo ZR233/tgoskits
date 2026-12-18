@@ -1,0 +1,7 @@
+board_type = "BallPick-Robot"
+timeout = 3600
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=129"
+fail_regex = ['(?i)\bpanic(?:ked)?\b', 'failed to initialize default VMs', '(?m)^SCALE_[A-Z_]*FAILED\r?$', 'Failed to stop VM', 'Failed to remove VM', 'Batch delete stopped', 'failed to start']
+
+[axbuild]
+checks = ["checks/start-128.toml", "checks/delete-128.toml"]

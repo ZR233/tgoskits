@@ -1,10 +1,13 @@
 # Starry Wayland/Weston App
 
 This app case runs Weston, the reference Wayland compositor, on StarryOS with
-QEMU virtio GPU and input devices. The automated test proves the compositor can
-start on the DRM backend and accept a Wayland client connection. The manual
-flow below starts the same stack with a VNC display so `gtk4-demo` can be used
-interactively.
+QEMU virtio GPU and input devices. The automated suite starts the compositor
+on the DRM/pixman backend, enumerates the advertised Wayland globals, runs
+real Wayland clients (SHM, subsurfaces, damage, concurrent clients and client
+reconnect), checks the guest DRM/evdev prerequisites, and verifies clean
+shutdown and restart. The same script runs on a Linux host with the headless
+backend as a reference. The manual flow below starts the same stack with a VNC
+display so `gtk4-demo` can be used interactively.
 
 ## Host Prerequisites
 
@@ -17,7 +20,34 @@ brew install e2fsprogs
 export PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH"
 ```
 
+For the Linux host reference run, install Weston and its demo clients plus
+`wayland-info`:
+
+```bash
+# Debian/Ubuntu
+sudo apt-get install -y weston wayland-utils
+# Alpine
+sudo apk add weston weston-backend-headless weston-shell-desktop \
+             weston-clients wayland-utils
+```
+
 Run all commands from the repository root.
+
+## Linux Host Reference
+
+The test script keeps its scenarios separate from the backend and client
+startup. On a host without `/dev/dri/card0` it uses the headless backend when
+explicitly allowed, so the same assertions run on the host kernel first:
+
+```bash
+WAYLAND_TEST_ALLOW_HEADLESS=1 sh apps/starry/wayland/wayland-test.sh
+```
+
+The host run prints the same `CASE PASS`, `SUMMARY`, and `WAYLAND_TEST_PASSED`
+markers as the StarryOS run. The DRM and evdev scenarios are reported as
+`CASE SKIP` on a headless host; every protocol and client scenario must pass
+on both sides. See the `apps/starry/openssh` app for the same host/guest
+shared-script pattern.
 
 ## Automated Test
 
@@ -37,15 +67,45 @@ WAYLAND_TEST_RESULT PASSED
 WAYLAND_TEST_PASSED
 ```
 
-The app prebuild step downloads the heavy `llvm21-libs` APK dependency closure
-on the host and injects those APKs into the rootfs overlay. The guest script is
-[`wayland-test.sh`](wayland-test.sh). It installs any prefetched APKs first,
-then installs `weston`, `weston-backend-drm`, and `weston-shell-desktop` from
-Alpine apk with bounded HTTP mirror fallback, checks that `/dev/dri/card0` is
-present, checks for `/dev/input/event*`, starts Weston with the DRM/pixman
-backend, waits for `/tmp/wayland-*`, connects a client when `weston-info` is
-available, scans the Weston log for obvious startup errors, and shuts the
-compositor down cleanly.
+The app prebuild step downloads the Weston dependency closure (including the
+client demos and `wayland-info`, plus the LLVM libraries used by the DRM
+backend) on the host and injects those APKs into the rootfs overlay. The guest
+script is [`wayland-test.sh`](wayland-test.sh). It installs any prefetched APKs
+first, then installs `weston`, `weston-backend-drm`, `weston-shell-desktop`,
+`weston-clients`, and `wayland-utils` from Alpine apk with bounded HTTP mirror
+fallback. It uses an isolated `XDG_RUNTIME_DIR` under
+`/tmp/wayland-test-$$/runtime`, so it never depends on or disturbs a
+pre-existing `/tmp/wayland-*` socket.
+
+Scenario results are printed individually and then summarized:
+
+```text
+CASE PASS compositor_socket
+...
+SUMMARY: PASS=11 FAIL=0 SKIP=0
+WAYLAND_TEST_RESULT PASSED
+WAYLAND_TEST_PASSED
+```
+
+The scenarios are:
+
+| Case | What it proves |
+|------|----------------|
+| `compositor_socket` | Weston creates a readable/writable `wayland-*` socket |
+| `compositor_globals` | `wayland-info` connects and sees `wl_compositor`, `wl_shm`, `wl_subcompositor`, and `xdg_wm_base` (plus `wl_seat`/`wl_output` on DRM) |
+| `shm_client` | `weston-simple-shm` stays alive and keeps committing SHM buffers |
+| `subsurface_client` | `weston-subsurfaces` creates and commits subsurfaces |
+| `damage_client` | `weston-simple-damage` damages and commits SHM surfaces |
+| `multiple_clients` | Three different client binaries share one compositor |
+| `client_reconnect` | Killing a client does not kill the compositor; a new client can connect |
+| `drm_device` | Guest `/dev/dri/card0` exists (DRM backend only) |
+| `input_devices` | Guest `/dev/input/event*` exists (DRM backend only) |
+| `clean_shutdown` | SIGTERM stops Weston and removes its socket |
+| `compositor_restart` | A fresh Weston instance starts and accepts a client |
+
+The DRM and input cases are skipped only when the script runs on a headless
+host. On StarryOS, a missing `/dev/dri/card0` is a hard failure because the app
+is a DRM-backend compositor test.
 
 The automated test exercises these kernel paths:
 
@@ -59,7 +119,7 @@ The automated test exercises these kernel paths:
 
 ## Manual Reproduction with VNC
 
-The manual flow intentionally avoids the app test's `shell_init_cmd`; it boots
+The manual flow intentionally avoids the app test's `shell_cmd`; it boots
 the same kernel and Alpine rootfs directly so you can type commands at the
 StarryOS shell and interact with GTK through VNC. The guest-side Weston and GTK
 commands are the same for the direct riscv64 and x86_64 flows. Only the
@@ -86,7 +146,7 @@ rootfs used by the app runner.
 
 ```bash
 mkdir -p tmp/wayland-manual
-cp "tmp/axbuild/rootfs/rootfs-${ARCH}-alpine.img" "tmp/wayland-manual/${ARCH}.img"
+cp "target/axbuild/rootfs/rootfs-${ARCH}-alpine.img" "tmp/wayland-manual/${ARCH}.img"
 ```
 
 ### Step 3: Start QEMU with a VNC Display
@@ -252,7 +312,8 @@ tail -100 /tmp/weston.log
 
 ### Step 8: Optional SHM Client Check
 
-If `weston-simple-shm` is present in the image, it can be used as a small SHM
+If `weston-simple-shm` is present in the image (the `weston-clients` package is
+now provisioned by the automated flow), it can be used as a small SHM
 rendering client:
 
 ```sh
@@ -286,7 +347,7 @@ STARRY_VNC=9 ./apps/starry/wayland/run-hvf.sh --no-build --vnc-only
 ```
 
 Use `--reprovision` to discard and recreate
-`tmp/axbuild/rootfs/rootfs-aarch64-wayland.img`. Set
+`target/axbuild/rootfs/rootfs-aarch64-wayland.img`. Set
 `STARRY_WAYLAND_ROOTFS_MB` if the default 4096 MiB manual image is not suitable.
 The helper requires host `debugfs`, `e2fsck`, `resize2fs`, `python3`, and
 `qemu-system-aarch64`; on macOS with Homebrew, the script adds the usual
@@ -307,7 +368,7 @@ This app requires:
 - `memfd_create` and file-descriptor passing over Unix sockets for Wayland SHM.
 - `eventfd` for the compositor event loop.
 - udev seed data under `/run/udev/data/` for libinput device discovery.
-- `starry-kernel/input` and `ax-runtime/display` in the app build config.
+- `ax-runtime/display` in the app build config.
 
 The optional manual package-install flow additionally needs a kernel/QEMU launch
 with working guest networking if the packages are not already present in the

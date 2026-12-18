@@ -1,13 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-pub(super) fn supports_platform_dynamic(target: &str) -> bool {
-    target.starts_with("aarch64-")
-        || target.starts_with("loongarch64-")
-        || target.starts_with("riscv64")
-        || target.starts_with("x86_64-")
-}
-
 pub(super) fn normalize_std_feature(feature: &str) -> String {
     match feature {
         "ax-std" => feature.to_string(),
@@ -36,6 +28,26 @@ pub(super) fn is_removed_dynamic_platform_feature(feature: &str) -> bool {
             | "ax-std/plat-dyn"
             | "axvm/plat-dyn"
             | "ax-driver/plat-dyn"
+    )
+}
+
+pub(super) fn is_removed_stack_hardening_feature(feature: &str) -> bool {
+    matches!(
+        feature,
+        "stack-guard-page"
+            | "stack-protector"
+            | "ax-std/stack-guard-page"
+            | "ax-std/stack-protector"
+            | "ax-runtime/stack-guard-page"
+            | "ax-runtime/stack-protector"
+            | "ax-hal/stack-guard-page"
+            | "ax-hal/stack-protector"
+            | "ax-libc/stack-guard-page"
+            | "ax-libc/stack-protector"
+            | "axlibc/stack-guard-page"
+            | "axlibc/stack-protector"
+            | "starry-kernel/stack-guard-page"
+            | "starry-kernel/stack-protector"
     )
 }
 
@@ -73,8 +85,6 @@ pub(super) fn is_known_axstd_feature(feature: &str) -> bool {
             | "tracepoint-hooks"
             | "sched-rr"
             | "sched-cfs"
-            | "stack-guard-page"
-            | "stack-protector"
             | "fs"
             | "ext4fs"
             | "fatfs"
@@ -86,7 +96,6 @@ pub(super) fn is_known_axstd_feature(feature: &str) -> bool {
             | "usb"
             | "rtc"
             | "backtrace"
-            | "dwarf"
             | "ext-ld"
             | "wake-ipi"
             | "std-compat"
@@ -124,11 +133,11 @@ pub(crate) fn makefile_features_from_env() -> Vec<String> {
 }
 
 pub(crate) fn apply_makefile_features(
-    build_info: &mut BuildInfo,
+    build_info: &mut CommonConfig,
     makefile_features: &[String],
 ) -> anyhow::Result<()> {
     for feature in makefile_features {
-        build_info.validate_feature(feature)?;
+        validate_feature(feature)?;
         let mapped = normalize_std_feature(feature);
         if !build_info
             .features
@@ -152,23 +161,10 @@ pub(crate) fn default_build_info_path_in_workspace(
         .join(format!("build-{target}.toml"))
 }
 
+#[cfg(test)]
 pub(crate) fn workspace_metadata() -> anyhow::Result<Metadata> {
     let manifest_path = workspace_manifest_path()?;
     workspace_metadata_root_manifest(&manifest_path)
-}
-
-pub(crate) fn cached_workspace_metadata() -> anyhow::Result<&'static Metadata> {
-    static METADATA: OnceLock<anyhow::Result<Metadata, String>> = OnceLock::new();
-
-    cached_metadata_result(
-        METADATA.get_or_init(|| workspace_metadata().map_err(|err| format!("{err:#}"))),
-    )
-}
-
-pub(super) fn cached_metadata_result(
-    result: &'static anyhow::Result<Metadata, String>,
-) -> anyhow::Result<&'static Metadata> {
-    result.as_ref().map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 pub(super) fn workspace_package<'a>(
@@ -180,76 +176,4 @@ pub(super) fn workspace_package<'a>(
         .iter()
         .find(|pkg| metadata.workspace_members.contains(&pkg.id) && pkg.name == package)
         .ok_or_else(|| anyhow::anyhow!("workspace package `{package}` not found"))
-}
-
-#[cfg(test)]
-pub(super) fn ax_hal_platform_feature_name<'a>(
-    feature: &'a str,
-    metadata: Option<&Metadata>,
-) -> Option<&'a str> {
-    let platform = feature.strip_prefix("ax-hal/")?;
-    match platform {
-        _ if metadata
-            .map(|metadata| platform_package_by_name(metadata, platform).is_some())
-            .unwrap_or_else(|| is_known_ax_hal_platform_feature(platform)) =>
-        {
-            Some(platform)
-        }
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-pub(super) fn is_known_ax_hal_platform_feature(_platform: &str) -> bool {
-    false
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-pub(super) struct AxplatMetadata {
-    platform: String,
-    arch: String,
-    default_for_arch: bool,
-    dynamic: bool,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub(super) struct PlatformPackage {
-    package: String,
-    metadata: AxplatMetadata,
-}
-
-#[cfg(test)]
-pub(super) fn platform_metadata(package: &Package) -> Option<AxplatMetadata> {
-    package
-        .metadata
-        .get("axplat")
-        .cloned()
-        .and_then(|metadata| serde_json::from_value(metadata).ok())
-}
-
-#[cfg(test)]
-pub(super) fn platform_packages(metadata: &Metadata) -> Vec<PlatformPackage> {
-    metadata
-        .packages
-        .iter()
-        .filter_map(|package| {
-            let metadata = platform_metadata(package)?;
-            Some(PlatformPackage {
-                package: package.name.to_string(),
-                metadata,
-            })
-        })
-        .collect()
-}
-
-#[cfg(test)]
-pub(super) fn platform_package_by_name(metadata: &Metadata, platform_name: &str) -> Option<String> {
-    platform_packages(metadata)
-        .into_iter()
-        .find(|platform| platform.metadata.platform == platform_name)
-        .map(|platform| platform.package)
 }

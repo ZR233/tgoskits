@@ -7,6 +7,19 @@ some x86_64 QEMU demos provide their own `cargo xtask starry qemu` commands.
 Cases are intentionally separate from `test-suit/starryos`: apps are
 operator-facing workflows, while the test suit remains CI-oriented coverage.
 
+Nightly performance applications live under `benchmarks/starry` and are
+selected as `-t benchmark/<case>`. They stay out of `cargo xtask starry app
+qemu --all`; the equally named QEMU smoke cases that remain in this directory
+keep their original names.
+
+## Harness contributions
+
+StarryOS maintains DeepSeek Harness (DSH), Claude Code and Codex CLI.
+We do not accept other agent harnesses or changes specific to them.
+If another harness exposes a system bug or missing feature, please describe
+the failing system operation in the issue and submit a standalone fix with
+a minimal regression test. See [#3408](https://github.com/rcore-os/tgoskits/issues/3408).
+
 ## Case Layout
 
 ```text
@@ -30,21 +43,36 @@ apps/starry/<case>/
 Example:
 
 ```bash
-cargo xtask starry app board -t orangepi-5-plus-uvc
+cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc
 ```
 
-## iperf3
+## Network throughput
 
-The `iperf3` board app provides a repeatable Orange Pi 5 Plus TCP performance
-matrix. Run the app through xtask; the board session supplies the address of the
-persistent iperf3 server. The app prints three samples plus a median for each
-scenario:
+网络吞吐基准位于 `benchmarks/starry/network-throughput`，通过 ostool-server 的
+网络测试端口 3000 测量 HTTP 流式吞吐。它覆盖单流、双向和多流，每场景打印三轮样本和中位数：
 
 ```bash
-cargo xtask starry app board -t iperf3 -b OrangePi-5-Plus
+cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
+  --board-config board-orangepi-5-plus.toml
 ```
 
-See `iperf3/README.md` for the fixed T01--T07 profile.
+固定 T01--T07 档位及板卡配置见
+[`network-throughput/README.md`](../../benchmarks/starry/network-throughput/README.md)。
+
+## AArch64 Linux perf
+
+`linux-perf` 应用在 AArch64 QEMU 和 OrangePi 5 Plus 的 StarryOS 客户机内运行
+Alpine 上游 `perf 6.19.14`，验证 `perf_event_open`、采样 ring、用户 FP 调用链、
+system-wide record，以及实体板卡的 PMUv3 事件。宿主机的 `tools/qperf` 则分析
+QEMU translation blocks，两者的计数来源和验收目标不同。
+
+```bash
+cargo xtask starry app qemu -t linux-perf --arch aarch64
+cargo xtask starry app board -t linux-perf -b OrangePi-5-Plus
+```
+
+锁定的 Alpine 依赖闭包及 QEMU、实体板卡各自的验收边界见
+`linux-perf/README.md`。
 
 ## Resource Monitor
 
@@ -60,25 +88,6 @@ python3 -m http.server 8000
 ```
 
 See `resource-monitor/README.md` for the demo usage, log export flow, and file format.
-
-## PicoClaw CLI
-
-The `picoclaw-cli` case is an opt-in StarryOS x86_64 QEMU workflow for checking
-PicoClaw compatibility in three stages: offline CLI smoke, online agent request,
-and gateway service smoke. It also provides an interactive StarryOS shell for
-manual PicoClaw use. It prepares local-only release assets and rootfs images
-under `target/picoclaw/` and `tmp/axbuild/rootfs/`.
-
-```bash
-apps/starry/picoclaw-cli/prepare_picoclaw_rootfs.sh
-cargo xtask starry qemu \
-  --arch x86_64 \
-  --qemu-config apps/starry/picoclaw-cli/qemu-x86_64-picoclaw-offline.toml \
-  --rootfs tmp/axbuild/rootfs/rootfs-x86_64-picoclaw.img
-```
-
-See `picoclaw-cli/README.md` for the online agent, gateway, and interactive
-flows.
 
 ## K230 KPU NNCase
 
@@ -115,7 +124,7 @@ qemu-system-aarch64 \
   -m 512M \
   -smp 1 \
   -device nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65 \
-  -drive id=disk0,if=none,format=raw,file=tmp/axbuild/rootfs/rootfs-aarch64-alpine.img,file.locking=off \
+  -drive id=disk0,if=none,format=raw,file=target/axbuild/rootfs/rootfs-aarch64-alpine.img,file.locking=off \
   -kernel target/starry-macos-selfbuild/uploaded/starryos-aarch64-unknown-none-softfloat.bin \
   -netdev user,id=net0
 ```
@@ -192,22 +201,25 @@ cargo xtask starry app run -t mariadb --arch x86_64
 cargo xtask starry app run -t mariadb --arch riscv64
 ```
 
-## jcode
+## SBCL
 
-The `jcode` case is an x86_64 QEMU app workflow that downloads the jcode AI coding
-agent from GitHub releases, patches the glibc-linked binary for musl compatibility
-using `patchelf`, builds a glibc stub shared library, and injects everything into
-the app rootfs overlay.
+`sbcl` 在 StarryOS x86_64 QEMU 中运行 Debian 的 Steel Bank Common Lisp。
+[`prebuild.sh`](sbcl/prebuild.sh) 校验并解包固定版本的 SBCL、glibc 和 Zstandard，
+只写入本次运行的 rootfs，保留 Alpine 原有的 musl loader。首次准备需要联网下载，
+客户机运行不需要联网。
 
 ```bash
-apps/starry/jcode/prepare_jcode_rootfs.sh
-cargo xtask starry qemu \
-  --arch x86_64 \
-  --qemu-config apps/starry/jcode/qemu-x86_64.toml \
-  --rootfs tmp/axbuild/rootfs/rootfs-x86_64-jcode.img
+cargo xtask starry app qemu -t sbcl --arch x86_64
 ```
 
-See `jcode/README.md` for interactive usage and troubleshooting.
+[`smoke.lisp`](sbcl/smoke.lisp) 将 Lisp 源文件编译为 FASL 后加载，读取 shell 子进程的
+输出并检查退出码，再用 Lisp 线程调用编译后的函数。全部通过后输出 `STARRY_SBCL_SMOKE_PASSED`。
+
+要使用交互式 REPL，运行以下命令，在客户机提示符下输入 `sbcl`，再以 `(quit)` 退出。
+
+```bash
+cargo xtask starry app qemu -t sbcl --arch x86_64 --qemu-config qemu-x86_64-manual.toml
+```
 
 ## Nginx
 
@@ -226,21 +238,22 @@ nginx test entry in tgoskits workflows.
 
 ## Orange Pi 5 Plus UVC
 
-The `orangepi-5-plus-uvc` case needs `/usr/bin/uvc-fps` to be installed in the
-board rootfs before StarryOS is booted. The usual preparation flow is:
+The `orangepi-5-plus-uvc` case moved to `benchmarks/starry/orangepi-5-plus-uvc`
+as a nightly performance case. It needs `/usr/bin/uvc-fps` to be installed in
+the board rootfs before StarryOS is booted. The usual preparation flow is:
 
 1. reserve the board with `cargo board connect --board-type OrangePi-5-Plus`
    and leave that serial session open;
 2. boot into the board Linux shell and read the board IP from the login banner
    or `ip -br addr`;
-3. use SSH from the host to copy `apps/starry/orangepi-5-plus-uvc/uvc-fps/`
+3. use SSH from the host to copy `benchmarks/starry/orangepi-5-plus-uvc/uvc-fps/`
    into the board Linux system;
 4. build and install `uvc-fps` on the board Linux rootfs;
 5. close the `cargo board connect` session, then boot StarryOS with:
 
 ```bash
-cargo xtask starry app board -t orangepi-5-plus-uvc
+cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc
 ```
 
-See `orangepi-5-plus-uvc/README.md` for the complete copy, build, install, and
-test commands.
+See `../../benchmarks/starry/orangepi-5-plus-uvc/README.md` for the complete copy,
+build, install, and test commands.

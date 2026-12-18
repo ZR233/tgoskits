@@ -1,13 +1,16 @@
 //! Physical GIC and ITS backing lifecycle.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use axdevice_base::{InterruptTrigger, ItsId};
 
-use super::{ControllerInner, ControllerState, GicV3Controller, MsiBacking, SpiBacking};
+use super::{
+    ControllerInner, ControllerState, GicV3Native, MsiBacking, SpiBacking,
+    state::PhysicalRecordFailure,
+};
 use crate::{
-    EventId, GicVcpuId, IntId, ItsDeviceId, LpiId, PhysicalInterruptBinding, PhysicalIrqId,
-    PhysicalMsiBinding, RedistributorState, SpiId, VgicError, VgicResult, backend_result,
+    EventId, GicV3VcpuWake, GicVcpuId, IntId, ItsDeviceId, LpiId, PhysicalInterruptBinding,
+    PhysicalIrqId, PhysicalMsiBinding, SpiId, VgicError, VgicResult, backend_result,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,22 +40,81 @@ pub(super) struct PhysicalInterruptStateChange {
     current: PhysicalInterruptState,
 }
 
-impl GicV3Controller {
-    /// Queues an acknowledged assigned SPI for hardware-backed LR delivery.
-    pub fn forward_physical_spi(&self, spi: SpiId) -> VgicResult {
-        let wake = {
-            let mut state = self.inner.state.lock_irqsave();
-            let binding = match state.spi_backings.get(&spi).copied() {
-                Some(SpiBacking::Physical(binding)) => binding,
-                _ => {
-                    return Err(VgicError::Unsupported {
-                        operation: "forward physical SPI",
-                        detail: alloc::format!("SPI {} has no physical binding", spi.raw()),
-                    });
-                }
+impl GicV3Native {
+    /// Records one acknowledged assigned SPI in canonical delivery state.
+    ///
+    /// This is the record half of physical forwarding: it latches the
+    /// architectural pending state and returns the pre-bound wake capability of
+    /// the target vCPU. A caller that already holds a raw guard of its own must
+    /// use this form and notify the returned capability after releasing that
+    /// guard, because the notification sends a deferred kick/IPI. The physical
+    /// source identity stays owned by the binding, so the acknowledgement is
+    /// never merged into another source by guest vector.
+    pub fn acknowledge_physical_spi(
+        &self,
+        spi: SpiId,
+    ) -> Result<Option<Arc<dyn GicV3VcpuWake>>, PhysicalRecordFailure> {
+        self.stage_physical_spi(spi, true)
+    }
+
+    /// Publishes a fresh activation or retries the same owner's deferred one.
+    /// The record is revalidated after taking the vCPU lock so unbind cannot
+    /// transfer an acknowledgement to a replacement binding.
+    pub(super) fn stage_physical_spi(
+        &self,
+        spi: SpiId,
+        acknowledged: bool,
+    ) -> Result<Option<Arc<dyn GicV3VcpuWake>>, PhysicalRecordFailure> {
+        let distributor = &self.inner.distributor;
+        let Some(SpiBacking::Physical(binding)) = distributor.backing(spi) else {
+            return if acknowledged {
+                Err(PhysicalRecordFailure::NoBinding { spi })
+            } else {
+                Ok(None)
             };
-            state.queue_physical_spi(spi, binding)?
         };
+        let target = binding.target();
+        let Some(mut state) = self.inner.vcpus.get(target) else {
+            return Err(PhysicalRecordFailure::DetachedTarget { spi, vcpu: target });
+        };
+        let mut interrupt = distributor
+            .interrupt(spi)
+            .map_err(|_| PhysicalRecordFailure::InvalidSpi { spi })?;
+        if !matches!(interrupt.backing, Some(SpiBacking::Physical(actual)) if actual == binding) {
+            return Err(PhysicalRecordFailure::NoBinding { spi });
+        }
+        if interrupt.releasing {
+            return if acknowledged {
+                Err(PhysicalRecordFailure::Releasing { spi })
+            } else {
+                Ok(None)
+            };
+        }
+        if acknowledged {
+            state.set_physical_deferred(spi, true);
+            interrupt.set_pending(true);
+        }
+        if !state.physical_deferred(spi) || !interrupt.enabled() || !distributor.enabled() {
+            return Ok(None);
+        }
+        let queued = state
+            .queue_physical(IntId::Spi(spi), binding.host(), interrupt.priority())
+            .map_err(|_| PhysicalRecordFailure::QueueFull { spi, vcpu: target })?;
+        if queued {
+            interrupt.delivery_owner = Some(target);
+            state.set_physical_deferred(spi, false);
+        }
+        Ok(Some(state.wake()))
+    }
+
+    /// Records and immediately notifies one acknowledged assigned SPI.
+    ///
+    /// Convenience for callers that hold no raw guard of their own; the wake is
+    /// published after the canonical state lock is released.
+    pub fn forward_physical_spi(&self, spi: SpiId) -> VgicResult {
+        let wake = self
+            .acknowledge_physical_spi(spi)
+            .map_err(PhysicalRecordFailure::into_vgic_error)?;
         if let Some(wake) = wake {
             wake.wake()?;
         }
@@ -90,34 +152,45 @@ impl GicV3Controller {
         trigger: InterruptTrigger,
     ) -> VgicResult {
         let affinity = {
-            let state = self.inner.state.lock_irqsave();
+            let state = self.inner.control.lock();
             state
                 .redistributors
-                .get(&target)
-                .map(RedistributorState::affinity)
-                .ok_or_else(|| VgicError::ResourceNotFound {
-                    resource: alloc::format!("vCPU {}", target.raw()),
+                .affinity(target)
+                .ok_or(VgicError::NativeState {
                     operation: "bind physical SPI",
+                    vcpu: Some(target.raw()),
+                    intid: None,
+                    reason: "the target vCPU has no attached Redistributor",
+                    kind: crate::StateErrorKind::NotFound,
+                    detail: crate::NativeStateDetail::None,
                 })?
         };
         let binding =
             PhysicalInterruptBinding::new(IntId::Spi(spi), host, target, affinity, trigger);
         {
-            let mut state = self.inner.state.lock_irqsave();
-            if state.spi_backings.contains_key(&spi) {
-                return Err(VgicError::ResourceConflict {
-                    resource: "GICv3 SPI backing",
-                    detail: alloc::format!("guest SPI {} already has a backing", spi.raw()),
+            let state = self.inner.control.lock();
+            if state.distributor.backing(spi).is_some() {
+                return Err(VgicError::NativeState {
+                    operation: "bind physical SPI",
+                    vcpu: None,
+                    intid: Some(IntId::Spi(spi)),
+                    reason: "the guest SPI already has a backing",
+                    kind: crate::StateErrorKind::ResourceBusy,
+                    detail: crate::NativeStateDetail::None,
                 });
             }
             if state
-                .spi_backings
-                .values()
-                .any(|existing| matches!(existing, SpiBacking::Physical(binding) if binding.host() == host))
+                .distributor
+                .bindings()
+                .any(|(_, existing)| matches!(existing, SpiBacking::Physical(binding) if binding.host() == host))
             {
-                return Err(VgicError::ResourceConflict {
-                    resource: "physical interrupt",
-                    detail: alloc::format!("host interrupt {} is already owned", host.raw()),
+                return Err(VgicError::NativeState {
+                    operation: "bind physical SPI",
+                    vcpu: None,
+                    intid: Some(IntId::Spi(spi)),
+                    reason: "the host interrupt is already owned",
+                kind: crate::StateErrorKind::ResourceBusy,
+                detail: crate::NativeStateDetail::None,
                 });
             }
             state.distributor.claim_physical_spi(spi, affinity)?;
@@ -125,23 +198,29 @@ impl GicV3Controller {
                 .distributor
                 .set_trigger(spi, crate::core::trigger_mode(trigger))
             {
-                if let Err(rollback_error) = state.distributor.release_spi_claim(spi) {
+                // Roll the claim back while canonical state is still locked, but
+                // release the raw guard before formatting the diagnostic.
+                let rollback = state.distributor.release_spi_claim(spi);
+                drop(state);
+                if let Err(rollback_error) = rollback {
                     log::warn!(
                         "failed to roll back SPI ownership after trigger error: {rollback_error}"
                     );
                 }
                 return Err(error);
             }
-            state
-                .spi_backings
-                .insert(spi, SpiBacking::Physical(binding));
-            state.physical_spi_acknowledged.insert(spi, false);
+            state.distributor.interrupt(spi)?.backing = Some(SpiBacking::Physical(binding));
         }
         if let Err(error) = backend_result(self.inner.backend.bind_physical_interrupt(binding)) {
-            let mut state = self.inner.state.lock_irqsave();
-            state.spi_backings.remove(&spi);
-            state.physical_spi_acknowledged.remove(&spi);
-            if let Err(rollback_error) = state.distributor.release_spi_claim(spi) {
+            let state = self.inner.control.lock();
+            if let Some(mut owner) = state.redistributors.get(binding.target()) {
+                owner.set_physical_deferred(spi, false);
+            }
+            // Roll the claim back while canonical state is still locked, but
+            // release the raw guard before formatting the diagnostic.
+            let rollback = state.distributor.release_spi_claim(spi);
+            drop(state);
+            if let Err(rollback_error) = rollback {
                 log::warn!(
                     "failed to roll back SPI ownership after backend error: {rollback_error}"
                 );
@@ -158,21 +237,29 @@ impl GicV3Controller {
     /// canonical binding and distributor claim intact so callers can retry.
     pub fn unbind_physical_spi(&self, spi: SpiId) -> VgicResult {
         let binding = {
-            let mut state = self.inner.state.lock_irqsave();
-            let binding = match state.spi_backings.get(&spi).copied() {
+            let state = self.inner.control.lock();
+            let binding = match state.distributor.backing(spi) {
                 Some(SpiBacking::Physical(binding)) => binding,
                 _ => {
-                    return Err(VgicError::ResourceNotFound {
-                        resource: alloc::format!("physical backing for SPI {}", spi.raw()),
+                    return Err(VgicError::NativeState {
                         operation: "unbind physical SPI",
+                        vcpu: None,
+                        intid: Some(IntId::Spi(spi)),
+                        reason: "the guest SPI has no physical backing",
+                        kind: crate::StateErrorKind::NotFound,
+                        detail: crate::NativeStateDetail::None,
                     });
                 }
             };
             state.ensure_physical_spi_is_quiescent(spi, binding)?;
-            if !state.releasing_physical_spis.insert(spi) {
-                return Err(VgicError::ResourceConflict {
-                    resource: "physical interrupt release",
-                    detail: alloc::format!("guest SPI {} is already being released", spi.raw()),
+            if !state.distributor.set_releasing(spi, true)? {
+                return Err(VgicError::NativeState {
+                    operation: "unbind physical SPI",
+                    vcpu: None,
+                    intid: Some(IntId::Spi(spi)),
+                    reason: "the guest SPI is already being released",
+                    kind: crate::StateErrorKind::ResourceBusy,
+                    detail: crate::NativeStateDetail::None,
                 });
             }
             binding
@@ -180,17 +267,17 @@ impl GicV3Controller {
 
         if let Err(error) = backend_result(self.inner.backend.unbind_physical_interrupt(binding)) {
             self.inner
-                .state
-                .lock_irqsave()
-                .releasing_physical_spis
-                .remove(&spi);
+                .control
+                .lock()
+                .distributor
+                .set_releasing(spi, false)?;
             return Err(error);
         }
 
-        let mut state = self.inner.state.lock_irqsave();
-        state.spi_backings.remove(&spi);
-        state.physical_spi_acknowledged.remove(&spi);
-        state.releasing_physical_spis.remove(&spi);
+        let state = self.inner.control.lock();
+        if let Some(mut owner) = state.redistributors.get(binding.target()) {
+            owner.set_physical_deferred(spi, false);
+        }
         state.distributor.release_spi_claim(spi)
     }
 
@@ -207,27 +294,38 @@ impl GicV3Controller {
     /// method never deactivates the same activation twice.
     pub fn teardown_physical_spi(&self, spi: SpiId) -> VgicResult {
         let (binding, needs_deactivation) = {
-            let mut state = self.inner.state.lock_irqsave();
-            let binding = match state.spi_backings.get(&spi).copied() {
+            let state = self.inner.control.lock();
+            let binding = match state.distributor.backing(spi) {
                 Some(SpiBacking::Physical(binding)) => binding,
                 _ => {
-                    return Err(VgicError::ResourceNotFound {
-                        resource: alloc::format!("physical backing for SPI {}", spi.raw()),
+                    return Err(VgicError::NativeState {
                         operation: "tear down physical SPI",
+                        vcpu: None,
+                        intid: Some(IntId::Spi(spi)),
+                        reason: "the guest SPI has no physical backing",
+                        kind: crate::StateErrorKind::NotFound,
+                        detail: crate::NativeStateDetail::None,
                     });
                 }
             };
-            if !state.active_vcpus.is_empty() {
-                return Err(VgicError::InvalidStateTransition {
-                    intid: IntId::Spi(spi),
+            if state.any_cpu_interface_active() {
+                return Err(VgicError::NativeState {
                     operation: "tear down physical SPI",
-                    detail: "one or more virtual CPU interfaces are still loaded".into(),
+                    vcpu: None,
+                    intid: Some(IntId::Spi(spi)),
+                    reason: "one or more virtual CPU interfaces are still loaded",
+                    kind: crate::StateErrorKind::InvalidState,
+                    detail: crate::NativeStateDetail::None,
                 });
             }
-            if !state.releasing_physical_spis.insert(spi) {
-                return Err(VgicError::ResourceConflict {
-                    resource: "physical interrupt release",
-                    detail: alloc::format!("guest SPI {} is already being released", spi.raw()),
+            if !state.distributor.set_releasing(spi, true)? {
+                return Err(VgicError::NativeState {
+                    operation: "tear down physical SPI",
+                    vcpu: None,
+                    intid: Some(IntId::Spi(spi)),
+                    reason: "the guest SPI is already being released",
+                    kind: crate::StateErrorKind::ResourceBusy,
+                    detail: crate::NativeStateDetail::None,
                 });
             }
             (binding, state.physical_spi_has_delivery(spi, binding))
@@ -239,10 +337,10 @@ impl GicV3Controller {
                 .set_physical_interrupt_enabled(binding, false),
         ) {
             self.inner
-                .state
-                .lock_irqsave()
-                .releasing_physical_spis
-                .remove(&spi);
+                .control
+                .lock()
+                .distributor
+                .set_releasing(spi, false)?;
             return Err(error);
         }
         if needs_deactivation
@@ -253,41 +351,41 @@ impl GicV3Controller {
             )
         {
             self.inner
-                .state
-                .lock_irqsave()
-                .releasing_physical_spis
-                .remove(&spi);
+                .control
+                .lock()
+                .distributor
+                .set_releasing(spi, false)?;
             return Err(error);
         }
 
-        // There are no loaded vCPUs and `releasing_physical_spis` rejects new
+        // There are no loaded vCPUs and the releasing record rejects new
         // forwards, so the canonical delivery cannot change while it is
         // retired. Commit this before unbind: if unbind fails, a retry sees a
         // quiescent binding and must not issue DIR for the same activation.
         self.inner
-            .state
+            .control
             .lock()
             .clear_physical_spi_delivery(spi, binding);
 
         if let Err(error) = backend_result(self.inner.backend.unbind_physical_interrupt(binding)) {
             self.inner
-                .state
-                .lock_irqsave()
-                .releasing_physical_spis
-                .remove(&spi);
+                .control
+                .lock()
+                .distributor
+                .set_releasing(spi, false)?;
             return Err(error);
         }
 
-        let mut state = self.inner.state.lock_irqsave();
-        state.spi_backings.remove(&spi);
-        state.physical_spi_acknowledged.remove(&spi);
-        state.releasing_physical_spis.remove(&spi);
+        let state = self.inner.control.lock();
+        if let Some(mut owner) = state.redistributors.get(binding.target()) {
+            owner.set_physical_deferred(spi, false);
+        }
         state.distributor.release_spi_claim(spi)
     }
 
     pub(super) fn apply_physical_interrupt_state_changes(
         &self,
-        changes: Vec<PhysicalInterruptStateChange>,
+        changes: &[PhysicalInterruptStateChange],
     ) -> VgicResult {
         for (applied, change) in changes.iter().enumerate() {
             if let Err(error) = self.transition_physical_interrupt(change) {
@@ -307,12 +405,14 @@ impl GicV3Controller {
                         );
                     }
                 }
-                if let Err(rollback_error) = self
+                // Lock canonical state only for the restore call itself, so the
+                // rollback diagnostic is formatted with the raw guard released.
+                let restore = self
                     .inner
-                    .state
+                    .control
                     .lock()
-                    .restore_physical_interrupt_state_changes(&changes)
-                {
+                    .restore_physical_interrupt_state_changes(changes);
+                if let Err(rollback_error) = restore {
                     log::warn!(
                         "failed to restore GICv3 physical SPI state after backend error: \
                          {rollback_error}"
@@ -381,46 +481,54 @@ impl GicV3Controller {
             return Err(VgicError::InvalidIntId { raw: lpi.raw() });
         }
         let affinity = {
-            let state = self.inner.state.lock_irqsave();
+            let state = self.inner.control.lock();
             state
                 .redistributors
-                .get(&target)
-                .map(RedistributorState::affinity)
-                .ok_or_else(|| VgicError::ResourceNotFound {
-                    resource: alloc::format!("vCPU {}", target.raw()),
+                .affinity(target)
+                .ok_or(VgicError::NativeState {
                     operation: "bind physical MSI",
+                    vcpu: Some(target.raw()),
+                    intid: None,
+                    reason: "the target vCPU has no attached Redistributor",
+                    kind: crate::StateErrorKind::NotFound,
+                    detail: crate::NativeStateDetail::None,
                 })?
         };
         let binding = PhysicalMsiBinding::new(its, device, event, lpi, target, affinity);
-        {
-            let mut state = self.inner.state.lock_irqsave();
-            if state.msi_backings.contains_key(&(its, device, event)) {
-                return Err(VgicError::ResourceConflict {
-                    resource: "GICv3 MSI backing",
-                    detail: alloc::format!(
-                        "MSI event ({}, {}) already has a backing",
-                        device.raw(),
-                        event.raw()
-                    ),
+        // Materialize the LPI record before the raw guard so publishing the
+        // binding never grows native storage under the lock.
+        self.ensure_lpi_records(target, core::slice::from_ref(&lpi));
+        self.with_msi_backings(|backings| {
+            if backings.contains_key(&(its, device, event)) {
+                return Err(VgicError::NativeState {
+                    operation: "bind physical MSI",
+                    vcpu: None,
+                    intid: Some(IntId::Lpi(lpi)),
+                    reason: "the MSI event already has a backing",
+                    kind: crate::StateErrorKind::ResourceBusy,
+                    detail: crate::NativeStateDetail::None,
                 });
             }
-            if state
-                .msi_backings
+            if backings
                 .values()
                 .any(|existing| matches!(existing, MsiBacking::Physical(binding) if binding.lpi() == lpi))
             {
-                return Err(VgicError::ResourceConflict {
-                    resource: "physical LPI",
-                    detail: alloc::format!("LPI {} is already owned", lpi.raw()),
+                return Err(VgicError::NativeState {
+                    operation: "bind physical MSI",
+                    vcpu: None,
+                    intid: Some(IntId::Lpi(lpi)),
+                    reason: "the physical LPI is already owned",
+                kind: crate::StateErrorKind::ResourceBusy,
+                detail: crate::NativeStateDetail::None,
                 });
             }
-            state
-                .msi_backings
+            backings
                 .insert((its, device, event), MsiBacking::Physical(binding));
-        }
+            Ok(())
+        })?;
         if let Err(error) = backend_result(self.inner.backend.bind_physical_msi(binding)) {
             self.inner
-                .state
+                .control
                 .lock()
                 .msi_backings
                 .remove(&(its, device, event));
@@ -432,29 +540,25 @@ impl GicV3Controller {
 
 impl ControllerState {
     fn physical_spi_has_delivery(&self, spi: SpiId, binding: PhysicalInterruptBinding) -> bool {
-        self.physical_spi_acknowledged
-            .get(&spi)
-            .copied()
-            .unwrap_or(false)
-            || self.redistributors.values().any(|redistributor| {
-                redistributor.has_physical_delivery(IntId::Spi(spi), binding.host())
+        self.redistributors
+            .get(binding.target())
+            .is_some_and(|state| {
+                state.physical_deferred(spi)
+                    || state.has_physical_delivery(IntId::Spi(spi), binding.host())
             })
             || self
                 .distributor
                 .interrupt(spi)
-                .is_ok_and(crate::InterruptRecord::has_delivery_state)
+                .is_ok_and(|record| record.has_delivery_state())
     }
 
     fn clear_physical_spi_delivery(&mut self, spi: SpiId, binding: PhysicalInterruptBinding) {
-        *self
-            .physical_spi_acknowledged
-            .get_mut(&spi)
-            .expect("an owned physical SPI must have acknowledgement state") = false;
-        for redistributor in self.redistributors.values_mut() {
-            redistributor.remove_physical_delivery(IntId::Spi(spi), binding.host());
+        if let Some(mut owner) = self.redistributors.get(binding.target()) {
+            owner.set_physical_deferred(spi, false);
+            owner.remove_physical_delivery(IntId::Spi(spi), binding.host());
         }
         self.distributor
-            .interrupt_mut(spi)
+            .interrupt(spi)
             .expect("an owned physical SPI must have a Distributor record")
             .clear_delivery_state();
     }
@@ -464,49 +568,66 @@ impl ControllerState {
         spi: SpiId,
         binding: PhysicalInterruptBinding,
     ) -> VgicResult {
-        if !self.active_vcpus.is_empty() {
-            return Err(VgicError::InvalidStateTransition {
-                intid: IntId::Spi(spi),
+        if self.any_cpu_interface_active() {
+            return Err(VgicError::NativeState {
                 operation: "unbind physical SPI",
-                detail: "one or more virtual CPU interfaces are still loaded".into(),
+                vcpu: None,
+                intid: Some(IntId::Spi(spi)),
+                reason: "one or more virtual CPU interfaces are still loaded",
+                kind: crate::StateErrorKind::InvalidState,
+                detail: crate::NativeStateDetail::None,
             });
         }
         if self.physical_spi_has_delivery(spi, binding) {
-            return Err(VgicError::InvalidStateTransition {
-                intid: IntId::Spi(spi),
+            return Err(VgicError::NativeState {
                 operation: "unbind physical SPI",
-                detail: "an acknowledged or in-flight physical delivery is still pending".into(),
+                vcpu: None,
+                intid: Some(IntId::Spi(spi)),
+                reason: "an acknowledged or in-flight physical delivery is still pending",
+                kind: crate::StateErrorKind::InvalidState,
+                detail: crate::NativeStateDetail::None,
             });
         }
         Ok(())
     }
 
-    pub(super) fn physical_interrupt_snapshot(&self) -> VgicResult<Vec<PhysicalInterruptSnapshot>> {
-        self.spi_backings
-            .iter()
-            .filter_map(|(spi, backing)| match backing {
-                SpiBacking::Software => None,
-                SpiBacking::Physical(binding) => Some((*spi, *binding)),
-            })
-            .map(|(spi, binding)| {
-                Ok(PhysicalInterruptSnapshot {
-                    spi,
-                    binding,
-                    state: self.physical_interrupt_state(spi)?,
-                })
-            })
-            .collect()
+    /// Fills `out` with the current delivery-gate state of every assigned SPI.
+    ///
+    /// `out` is reserved by the caller from immutable configuration (one entry
+    /// per configured SPI), so this fills preallocated storage instead of
+    /// allocating while the canonical raw lock is held.
+    pub(super) fn physical_interrupt_snapshot_into(
+        &self,
+        out: &mut Vec<PhysicalInterruptSnapshot>,
+    ) -> VgicResult<()> {
+        out.clear();
+        for (spi, backing) in self.distributor.bindings() {
+            let SpiBacking::Physical(binding) = backing else {
+                continue;
+            };
+            out.push(PhysicalInterruptSnapshot {
+                spi,
+                binding,
+                state: self.physical_interrupt_state(spi)?,
+            });
+        }
+        Ok(())
     }
 
-    pub(super) fn physical_interrupt_state_changes(
+    /// Fills `out` with the delivery-gate transitions between `snapshots` and
+    /// the current state.
+    ///
+    /// `out` is reserved by the caller for one entry per assigned SPI.
+    pub(super) fn physical_interrupt_state_changes_into(
         &self,
         snapshots: &[PhysicalInterruptSnapshot],
-    ) -> VgicResult<Vec<PhysicalInterruptStateChange>> {
-        let mut changes = Vec::new();
+        out: &mut Vec<PhysicalInterruptStateChange>,
+    ) -> VgicResult<()> {
+        out.clear();
         for snapshot in snapshots {
             let current = self.physical_interrupt_state(snapshot.spi)?;
             if current.delivery_enabled() != snapshot.state.delivery_enabled() {
-                changes.push(PhysicalInterruptStateChange {
+                out.push(PhysicalInterruptStateChange {
                     spi: snapshot.spi,
                     binding: snapshot.binding,
                     previous: snapshot.state,
@@ -514,7 +635,7 @@ impl ControllerState {
                 });
             }
         }
-        Ok(changes)
+        Ok(())
     }
 
     fn physical_interrupt_state(&self, spi: SpiId) -> VgicResult<PhysicalInterruptState> {
@@ -536,7 +657,7 @@ impl ControllerState {
         for change in changes {
             self.distributor
                 .set_enabled_for_rollback(change.previous.distributor_enabled);
-            let interrupt = self.distributor.interrupt_mut(change.spi)?;
+            let mut interrupt = self.distributor.interrupt(change.spi)?;
             interrupt.set_enabled(change.previous.interrupt_enabled);
         }
         Ok(())
@@ -545,61 +666,30 @@ impl ControllerState {
 
 impl Drop for ControllerInner {
     fn drop(&mut self) {
-        let (interrupts, retained_interrupts, msi) = {
-            let state = self.state.lock_irqsave();
-            (
-                state
-                    .spi_backings
-                    .iter()
-                    .filter_map(|(spi, backing)| match backing {
-                        SpiBacking::Physical(binding)
-                            if state
-                                .ensure_physical_spi_is_quiescent(*spi, *binding)
-                                .is_ok() =>
-                        {
-                            Some(*binding)
-                        }
-                        SpiBacking::Software | SpiBacking::Physical(_) => None,
-                    })
-                    .collect::<Vec<_>>(),
-                state
-                    .spi_backings
-                    .iter()
-                    .filter_map(|(spi, backing)| match backing {
-                        SpiBacking::Physical(binding)
-                            if state
-                                .ensure_physical_spi_is_quiescent(*spi, *binding)
-                                .is_err() =>
-                        {
-                            Some(*binding)
-                        }
-                        SpiBacking::Software | SpiBacking::Physical(_) => None,
-                    })
-                    .collect::<Vec<_>>(),
-                state
-                    .msi_backings
-                    .values()
-                    .filter_map(|backing| match backing {
-                        MsiBacking::Software { .. } => None,
-                        MsiBacking::Physical(binding) => Some(*binding),
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        };
-        for binding in retained_interrupts {
-            log::warn!(
-                "leaving active physical interrupt {} bound because VGIC teardown was not \
-                 completed explicitly",
-                binding.host().raw()
-            );
-        }
-        for binding in interrupts {
+        let state = self.control.get_mut();
+        for (spi, backing) in state.distributor.bindings() {
+            let SpiBacking::Physical(binding) = backing else {
+                continue;
+            };
+            if state
+                .ensure_physical_spi_is_quiescent(spi, binding)
+                .is_err()
+            {
+                log::warn!(
+                    "leaving active physical interrupt {} bound because VGIC teardown was not \
+                     completed explicitly",
+                    binding.host().raw()
+                );
+                continue;
+            }
             if let Err(error) = self.backend.unbind_physical_interrupt(binding) {
                 log::warn!("failed to release physical interrupt binding: {error}");
             }
         }
-        for binding in msi {
-            if let Err(error) = self.backend.unbind_physical_msi(binding) {
+        for backing in state.msi_backings.values() {
+            if let MsiBacking::Physical(binding) = backing
+                && let Err(error) = self.backend.unbind_physical_msi(*binding)
+            {
                 log::warn!("failed to release physical MSI binding: {error}");
             }
         }

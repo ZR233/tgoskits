@@ -16,26 +16,21 @@ impl MachinePlatform for Aarch64Arch {
 
 impl BootImagePlatform for Aarch64Arch {
     fn make_guest_memory_visible(addr: VirtAddr, size: usize) {
+        // The loader wrote through a cacheable host alias. A guest may update
+        // relocation data with its caches disabled before enabling them. Do
+        // not retain clean host lines that could resurrect the older contents.
+        // Image loading owns this range before the guest starts executing.
         aarch64_cpu_ext::cache::dcache_range(
-            aarch64_cpu_ext::cache::CacheOp::Clean,
+            aarch64_cpu_ext::cache::CacheOp::CleanAndInvalidate,
             addr.as_usize(),
             size,
         );
     }
 
-    fn load_guest_dtb(
-        loader: &crate::boot::images::ImageLoaderCore<'_>,
-        dtb: &crate::boot::fdt::GuestDtbImage,
+    fn load_images_from_filesystem(
+        loader: &mut crate::boot::images::ImageLoaderCore<'_>,
     ) -> AxVmResult {
-        let bytes = dtb.as_bytes();
-        let source = std::ptr::NonNull::new(bytes.as_ptr() as *mut u8)
-            .ok_or_else(|| ax_err_type!(InvalidData, "Guest DTB pointer is null"))?;
-        crate::boot::fdt::core::create::update_fdt(
-            source,
-            bytes.len(),
-            loader.vm.clone(),
-            &loader.config,
-        )
+        loader.load_fdt_images()
     }
 }
 
@@ -83,27 +78,34 @@ pub(super) fn decode_gic_spi(
 
 pub(super) fn patch_runtime_fdt(
     fdt_bytes: &[u8],
-    vm: &crate::AxVMRef,
+    vm: &crate::AxVM,
     crate_config: &axvmconfig::GuestConfig,
 ) -> AxVmResult<std::vec::Vec<u8>> {
-    let initrd = vm.with_config(|config| {
-        super::fdt::initrd_start_size_from_image_config(config.image_config.ramdisk.as_ref())
-    });
-    let (serial_profile, serial_identity, additional_serials, devices, gic_profile, timer_profile) =
-        vm.with_architecture_plan(|plan| {
-            Ok((
-                plan.serial_profile(),
-                plan.serial_fdt_identity().cloned(),
-                plan.serial_devices()
-                    .iter()
-                    .filter(|serial| serial.id() != "console0")
-                    .map(crate::machine::ResolvedSerialDevice::profile)
-                    .collect::<std::vec::Vec<_>>(),
-                plan.firmware_devices().to_vec(),
-                plan.gic_profile().clone(),
-                plan.timer_profile().clone(),
-            ))
-        })?;
+    let initrd =
+        super::fdt::initrd_start_size_from_image_config(vm.config().image_config.ramdisk.as_ref());
+    let (
+        serial_profile,
+        serial_identity,
+        additional_serials,
+        devices,
+        gic_profile,
+        timer_profile,
+        pci_host,
+    ) = vm.with_architecture_plan(|plan| {
+        Ok((
+            plan.serial_profile(),
+            plan.serial_fdt_identity().cloned(),
+            plan.serial_devices()
+                .iter()
+                .filter(|serial| serial.id() != "console0")
+                .map(crate::machine::ResolvedSerialDevice::profile)
+                .collect::<std::vec::Vec<_>>(),
+            plan.firmware_devices().to_vec(),
+            plan.gic_profile().clone(),
+            plan.timer_profile().clone(),
+            plan.pci_firmware(),
+        ))
+    })?;
     crate::boot::fdt::core::create::patch_guest_fdt_for_runtime(
         crate::boot::fdt::core::create::GuestFdtRuntimePatch {
             fdt_bytes,
@@ -115,6 +117,7 @@ pub(super) fn patch_runtime_fdt(
             additional_serials: &additional_serials,
             gic_profile: Some(&gic_profile),
             plic_profile: None,
+            pci_host: pci_host.as_ref(),
             timer_profile: Some(&timer_profile),
             initrd_start_size: initrd,
             create_chosen: true,

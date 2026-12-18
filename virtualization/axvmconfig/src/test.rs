@@ -25,7 +25,6 @@ phys_cpu_ids = [0x500, 0x501]
 
 [kernel]
 entry_point = 0xdeadbeef
-image_location = "memory"
 kernel_path = "guest.bin"
 kernel_load_addr = 0xdeadbeef
 memory_regions = [
@@ -71,6 +70,12 @@ fn parses_structured_guest_config() {
             path: "/soc/gpio@2000".into(),
         }]
     );
+}
+
+#[test]
+fn obsolete_serial_source_is_rejected() {
+    let config = "[base]\nguest_type = \"virtualized\"\nserial_source = \"host-firmware\"\n";
+    assert!(GuestConfig::from_toml(config).is_err());
 }
 
 #[test]
@@ -182,26 +187,6 @@ fn rejects_removed_configuration_fields() {
 }
 
 #[test]
-fn parses_virtual_ivc_channel_device() {
-    let config = GuestConfig::from_toml(
-        r#"
-[devices]
-[[devices.virtual]]
-id = "ivc0"
-model = "ivc-channel"
-"#,
-    )
-    .unwrap();
-
-    let [request] = config.devices.virtual_devices.as_slice() else {
-        panic!("expected one virtual device request");
-    };
-    assert_eq!(request.id, "ivc0");
-    assert_eq!(request.model, "ivc-channel");
-    assert!(request.options.is_empty());
-}
-
-#[test]
 fn rejects_legacy_emulated_devices_entry() {
     let error = GuestConfig::from_toml(
         r#"
@@ -243,17 +228,19 @@ passthrough = [{ path = "soc/net@1000" }]
         }
     );
 
+    // "/" is the root baseline a passthrough guest already starts from, so it is
+    // a valid selector in a passthrough guest's passthrough list.
     let root = GuestConfig::from_toml(
         r#"
+[base]
+guest_type = "passthrough"
+
 [devices]
 passthrough = [{ path = "/" }]
 "#,
     )
-    .unwrap_err();
-    assert_eq!(
-        root,
-        AxVmConfigError::InvalidPhysicalDevicePath { path: "/".into() }
-    );
+    .unwrap();
+    assert_eq!(root.devices.passthrough[0].path, "/");
 
     let conflict = GuestConfig::from_toml(
         r#"
@@ -272,10 +259,67 @@ disabled = [{ path = "/soc/net@1000" }]
 }
 
 #[test]
-fn serialization_has_no_serial_or_raw_device_fields() {
+fn root_baseline_selector_requires_a_passthrough_guest() {
+    // A virtualized guest has no root baseline, so "/" must be refused rather
+    // than silently promoted into one. The default guest type is virtualized.
+    let virtualized = GuestConfig::from_toml(
+        r#"
+[base]
+guest_type = "virtualized"
+
+[devices]
+passthrough = [{ path = "/" }]
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(
+        virtualized,
+        AxVmConfigError::RootBaselineSelectorNotAllowed {
+            guest_type: GuestType::Virtualized,
+        }
+    );
+
+    let default_guest_type = GuestConfig::from_toml(
+        r#"
+[devices]
+passthrough = [{ path = "/" }]
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(
+        default_guest_type,
+        AxVmConfigError::RootBaselineSelectorNotAllowed {
+            guest_type: GuestType::Virtualized,
+        }
+    );
+}
+
+#[test]
+fn disabled_root_selector_is_rejected() {
+    // "/" names the root baseline, so it is not a device that can be disabled.
+    // An empty passthrough list still keeps the baseline, so a guest that keeps
+    // no physical devices needs guest_type = "virtualized".
+    let error = GuestConfig::from_toml(
+        r#"
+[base]
+guest_type = "passthrough"
+
+[devices]
+disabled = [{ path = "/" }]
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(error, AxVmConfigError::RootSelectorNotDisableable);
+}
+
+#[test]
+fn serialization_has_no_raw_serial_or_device_fields() {
     let encoded = toml::to_string(&GuestConfig::default()).unwrap();
+    assert!(
+        !encoded.contains("\nserial ="),
+        "raw serial leaked into schema"
+    );
     for removed in [
-        "serial",
         "emu_devices",
         "cfg_list",
         "interrupt_mode",
@@ -287,6 +331,7 @@ fn serialization_has_no_serial_or_raw_device_fields() {
         assert!(!encoded.contains(removed), "{removed} leaked into schema");
     }
     assert!(encoded.contains("guest_type = \"virtualized\""));
+    assert!(!encoded.contains("serial_source"));
     assert!(encoded.contains("passthrough = []"));
     assert!(encoded.contains("disabled = []"));
 }

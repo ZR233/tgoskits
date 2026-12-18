@@ -1,0 +1,260 @@
+schema_version = 3
+phase = "benchmark"
+group = "Benchmarks"
+default_runner = "qcs"
+
+# Shared performance benchmark manifest.
+# ---------------------------------------------------------------------------
+# AxVisor performance checks (group = "AxVisor")
+# ---------------------------------------------------------------------------
+
+[[check]]
+id = "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark"
+group = "AxVisor"
+impact_targets = ["axvisor:aarch64"]
+name = "Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 90
+command = '''
+# The board archive provides the guest artifacts. Linux boots from the SD-card root filesystem.
+echo "==> axvisor OrangePi 5 Plus IVSHMEM Linux-Zephyr roundtrip"
+cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark
+'''
+
+[[check.suite]]
+kind = "axvisor-board"
+board = "orangepi-5-plus-ivshmem-benchmark"
+
+[[check]]
+id = "test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf"
+group = "AxVisor"
+impact_targets = ["axvisor:aarch64"]
+name = "Board OrangePi 5 Plus · Single ArceOS guest performance"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 15
+command = '''
+cargo xtask ktest board -p axvm --test vcpu_perf -b orangepi-5-plus \
+  --config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml \
+  --board-config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml
+'''
+
+[[check.suite]]
+# The case runs as an `axvm` axtest target on the board, so the registration
+# describes the ktest execution unit: package, target, board and both configs.
+kind = "ktest-board"
+package = "axvm"
+test = "vcpu_perf"
+board = "orangepi-5-plus"
+config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
+board_config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml"
+
+[[check]]
+id = "test-axvisor-self-hosted-board-orangepi-5-plus-task-switch"
+group = "AxVisor"
+impact_targets = ["axvisor:aarch64"]
+name = "Board OrangePi 5 Plus · Task switch"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 90
+command = '''
+echo "==> axvisor OrangePi 5 Plus task switch"
+cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
+  --config benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml \
+  --board-config benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml
+'''
+
+[[check.suite]]
+kind = "ktest-board"
+package = "axvm"
+test = "task_switch"
+board = "orangepi-5-plus"
+config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml"
+board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml"
+
+# ---------------------------------------------------------------------------
+# Starry Apps performance checks (group = "Starry Apps")
+# ---------------------------------------------------------------------------
+
+# QCS job limits include checkout, image and firmware preparation, and a cold
+# kernel build before the QEMU timeout starts. Allow 30+ minutes for those
+# stages on the x86 checks.
+[[check]]
+id = "starry-performance-block-io-x86-64"
+group = "Starry Apps"
+name = "Starry performance · block I/O"
+timeout_minutes = 35
+download_xtask_bin_artifact = true
+command = "cargo xtask starry app qemu -t benchmark/block-io-bench --arch x86_64"
+
+[[check.suite]]
+kind = "starry-app-qemu"
+arch = "x86_64"
+cases = ["block-io-bench"]
+
+[[check]]
+id = "starry-performance-compile-sim"
+group = "Starry Apps"
+name = "Starry performance · compile simulation"
+timeout_minutes = 35
+download_xtask_bin_artifact = true
+command = '''
+cargo xtask starry app qemu \
+  -t benchmark/qemu/compile-sim-bench \
+  --arch x86_64 \
+  --qemu-config qemu-x86_64-benchmark.toml
+'''
+
+[[check.suite]]
+kind = "starry-app-qemu"
+arch = "x86_64"
+cases = ["qemu/compile-sim-bench"]
+
+[[check]]
+id = "starry-performance-ltp-hackbench"
+group = "Starry Apps"
+name = "Starry performance · LTP hackbench"
+timeout_minutes = 60
+download_xtask_bin_artifact = true
+command = '''
+cargo xtask starry app qemu \
+  -t benchmark/qemu/ltp-hackbench \
+  --arch x86_64 \
+  --qemu-config qemu-x86_64-benchmark.toml
+'''
+
+[[check.suite]]
+kind = "starry-app-qemu"
+arch = "x86_64"
+cases = ["qemu/ltp-hackbench"]
+
+[[check]]
+id = "starry-performance-ltp-netstress"
+group = "Starry Apps"
+name = "Starry performance · LTP netstress"
+timeout_minutes = 45
+download_xtask_bin_artifact = true
+command = '''
+cargo xtask starry app qemu \
+  -t benchmark/qemu/ltp-netstress \
+  --arch x86_64 \
+  --qemu-config qemu-x86_64-benchmark.toml
+'''
+
+[[check.suite]]
+kind = "starry-app-qemu"
+arch = "x86_64"
+cases = ["qemu/ltp-netstress"]
+
+[[check]]
+id = "starry-performance-wakeup-latency"
+group = "Starry Apps"
+name = "Starry performance · wakeup latency"
+timeout_minutes = 35
+download_xtask_bin_artifact = true
+command = "cargo xtask starry app qemu -t benchmark/wakeup-latency-bench --arch x86_64"
+
+[[check.suite]]
+kind = "starry-app-qemu"
+arch = "x86_64"
+cases = ["wakeup-latency-bench"]
+
+[[check]]
+id = "starry-performance-sysbench"
+group = "Starry Apps"
+name = "Starry performance · sysbench matrix"
+timeout_minutes = 25
+download_xtask_bin_artifact = true
+command = '''
+cargo xtask starry app qemu \
+  -t benchmark/sysbench \
+  --arch aarch64 \
+  --qemu-config qemu-aarch64-matrix.toml
+'''
+
+[[check.suite]]
+kind = "starry-app-qemu"
+arch = "aarch64"
+cases = ["sysbench"]
+
+[[check]]
+id = "starry-performance-block-rw-orangepi-5-plus"
+group = "Starry Apps"
+name = "Starry performance · OrangePi block I/O"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 45
+download_xtask_bin_artifact = true
+command = '''
+cargo xtask starry app board \
+  -t benchmark/block-rw-bench \
+  --board-config board-orangepi-5-plus.toml \
+  -b OrangePi-5-Plus
+'''
+
+[[check.suite]]
+kind = "starry-app-board"
+board = "orangepi-5-plus"
+cases = ["block-rw-bench"]
+
+[[check]]
+id = "starry-performance-network-throughput-orangepi-5-plus"
+group = "Starry Apps"
+name = "Starry performance · OrangePi HTTP network throughput"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 60
+download_xtask_bin_artifact = true
+command = '''
+cargo xtask starry app board \
+  -t benchmark/network-throughput \
+  --board-config board-orangepi-5-plus.toml \
+  -b OrangePi-5-Plus
+'''
+
+[[check.suite]]
+kind = "starry-app-board"
+board = "orangepi-5-plus"
+cases = ["network-throughput"]
+
+[[check]]
+id = "starry-performance-uvc-orangepi-5-plus"
+group = "Starry Apps"
+name = "Starry performance · OrangePi UVC"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 30
+download_xtask_bin_artifact = true
+command = "cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc -b OrangePi-5-Plus"
+
+[[check.suite]]
+kind = "starry-app-board"
+board = "orangepi-5-plus"
+cases = ["orangepi-5-plus-uvc"]
+
+[[check]]
+id = "starry-performance-uvc-rknn-orangepi-5-plus"
+group = "Starry Apps"
+name = "Starry performance · OrangePi UVC + RKNN"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 90
+download_xtask_bin_artifact = true
+command = '''
+# `prepare.toml` invokes `build-image-runner.sh` before CMake packs the deploy
+# archive into the board session upload root (local runs may set
+# `UVC_RKNN_SKIP_BUILD=1` to reuse an existing install tree).
+cargo xtask starry app board \
+  -t benchmark/orangepi-5-plus-uvc-rknn \
+  --board-config configs/board-orangepi-5-plus-bench.toml \
+  -b OrangePi-5-Plus
+'''
+
+[[check.suite]]
+kind = "starry-app-board"
+board = "orangepi-5-plus"
+cases = ["orangepi-5-plus-uvc-rknn"]
+
+# 暂时停用该 check：benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
+# Xuantie 工具链时连接易中断导致 SHA256 校验失败，待下载源与重试策略修复后恢复。

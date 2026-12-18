@@ -10,7 +10,9 @@ use core::marker::PhantomData;
 use axdevice_base::*;
 use x86_vlapic::*;
 
-use crate::{ServiceCardinality, ServiceKey};
+use crate::{
+    DeviceLifecycle, DeviceManagerError, DeviceManagerResult, ServiceCardinality, ServiceKey,
+};
 
 #[path = "x86/acpi_pm_timer.rs"]
 mod acpi_pm_timer;
@@ -20,7 +22,7 @@ mod cmos;
 pub use cmos::X86CmosDevice;
 #[path = "x86/pci_config.rs"]
 mod pci_config;
-pub use pci_config::{PciMemoryApertureDevice, PciRootLifecycle, X86PciConfigFrontend};
+pub use pci_config::X86PciConfigFrontend;
 #[path = "x86/pic.rs"]
 mod pic;
 pub use pic::X86PicDevice;
@@ -38,6 +40,13 @@ pub trait X86IoApicDeviceOps: Send + Sync {
 
     /// Broadcast a local APIC EOI to the IOAPIC.
     fn end_of_interrupt(&self, vector: u8) -> Option<IoApicEoi>;
+
+    /// Completes an EOI for the source GSI captured at delivery time.
+    ///
+    /// The redirection entry may have been reprogrammed before the guest EOI
+    /// exit is handled, so completion must not rediscover the source from the
+    /// current guest vector.
+    fn end_of_interrupt_for_gsi(&self, gsi: usize) -> Option<IoApicEoi>;
 }
 
 /// Type-specific legacy PIC capability used by the x86 timer path.
@@ -98,6 +107,81 @@ impl ServiceKey for X86PicServiceKey {
     const CARDINALITY: ServiceCardinality = ServiceCardinality::Single;
 }
 
+/// Protected or physically absent x86 platform MMIO window.
+///
+/// Reads return the conventional all-ones value for their access width and
+/// writes are ignored. The window is always handled in software and never
+/// forwards an access to host physical MMIO.
+pub struct X86UnassignedMmioDevice {
+    base: u64,
+    end: u64,
+    resources: Box<[Resource]>,
+}
+
+impl X86UnassignedMmioDevice {
+    /// Creates a checked, non-empty unassigned MMIO window.
+    pub fn new(base: u64, size: u64) -> DeviceManagerResult<Self> {
+        let end = base
+            .checked_add(size)
+            .filter(|_| size != 0)
+            .ok_or_else(|| DeviceManagerError::InvalidInput {
+                operation: "create x86 unassigned MMIO window",
+                detail: String::from("range must be non-empty and must not overflow"),
+            })?;
+        Ok(Self {
+            base,
+            end,
+            resources: alloc::vec![Resource::MmioRange { base, size }].into_boxed_slice(),
+        })
+    }
+
+    fn contains_access(&self, access: &DeviceAccess) -> bool {
+        access.address() >= self.base
+            && access
+                .address()
+                .checked_add(usize::from(access.width()) as u64)
+                .is_some_and(|end| end <= self.end)
+    }
+}
+
+impl Device for X86UnassignedMmioDevice {
+    fn name(&self) -> &str {
+        "x86-unassigned-mmio"
+    }
+
+    fn resources(&self) -> &[Resource] {
+        &self.resources
+    }
+
+    fn read(&self, access: &DeviceAccess, _context: &mut dyn DeviceContext) -> DeviceResult<u64> {
+        if access.bus() != BusKind::Mmio || !self.contains_access(access) {
+            return Err(DeviceError::OutOfRange {
+                addr: access.address(),
+            });
+        }
+        Ok(match access.width() {
+            AccessWidth::Byte => u8::MAX as u64,
+            AccessWidth::Word => u16::MAX as u64,
+            AccessWidth::Dword => u32::MAX as u64,
+            AccessWidth::Qword => u64::MAX,
+        })
+    }
+
+    fn write(
+        &self,
+        access: &DeviceAccess,
+        _value: u64,
+        _context: &mut dyn DeviceContext,
+    ) -> DeviceResult {
+        if access.bus() != BusKind::Mmio || !self.contains_access(access) {
+            return Err(DeviceError::OutOfRange {
+                addr: access.address(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Unified-device adapter for [`EmulatedIoApic`].
 pub struct X86IoApicDevice {
     inner: EmulatedIoApic,
@@ -138,6 +222,10 @@ impl X86IoApicDeviceOps for X86IoApicDevice {
 
     fn end_of_interrupt(&self, vector: u8) -> Option<IoApicEoi> {
         self.inner.end_of_interrupt(vector)
+    }
+
+    fn end_of_interrupt_for_gsi(&self, gsi: usize) -> Option<IoApicEoi> {
+        self.inner.end_of_interrupt_for_gsi(gsi)
     }
 }
 
@@ -186,9 +274,13 @@ impl<H: X86VlapicHostOps> X86PitDevice<H> {
         Self::new_for_vcpu(0, 0)
     }
 
-    /// Creates a PIT adapter whose IRQ0 targets one VM vCPU.
-    pub fn new_for_vcpu(vm_id: usize, vcpu_id: usize) -> Self {
-        let inner = EmulatedPit::<H>::new_for_vcpu(vm_id, vcpu_id);
+    /// Creates a PIT adapter whose IRQ0 uses the supplied run-scoped port.
+    ///
+    /// The port is pre-bound to one run's lower capabilities, so the PIT timer
+    /// callback retains that binding for its whole lifetime instead of looking
+    /// up a VM identity when the timer expires.
+    pub fn new_for_vcpu_with_runtime(runtime: H::Runtime, vm_id: usize, vcpu_id: usize) -> Self {
+        let inner = EmulatedPit::<H>::new_for_vcpu_with_runtime(runtime, vm_id, vcpu_id);
         let resources = EmulatedPit::<H>::port_ranges()
             .map(port_resource)
             .to_vec()
@@ -199,6 +291,15 @@ impl<H: X86VlapicHostOps> X86PitDevice<H> {
             resources,
             _host: PhantomData,
         }
+    }
+
+    /// Creates a host-side PIT adapter that is not attached to a guest run.
+    ///
+    /// Its timer path returns a run-state error until a real run binds it, so
+    /// AxVM installs its PIT through [`Self::new_for_vcpu_with_runtime`].
+    pub fn new_for_vcpu(vm_id: usize, vcpu_id: usize) -> Self {
+        let runtime = H::unbound_runtime(vm_id, vcpu_id);
+        Self::new_for_vcpu_with_runtime(runtime, vm_id, vcpu_id)
     }
 
     /// Returns the wrapped OS-neutral PIT core.
@@ -241,6 +342,34 @@ impl<H: X86VlapicHostOps + 'static> Device for X86PitDevice<H> {
             .handle_write(port, x86_access_width(access.width()), value as usize)
             .map(|_| ())
             .map_err(|_| DeviceError::Internal)
+    }
+}
+
+impl<H: X86VlapicHostOps + 'static> DeviceLifecycle for X86PitDevice<H> {
+    fn stop(&self) -> DeviceManagerResult {
+        self.inner
+            .stop()
+            .map_err(|_| DeviceManagerError::from(DeviceError::Internal))
+    }
+    /// Retires the IRQ0 host timer and the guest-visible 8254 state.
+    fn reset(&self) -> DeviceManagerResult {
+        self.inner
+            .stop()
+            .map_err(|_| DeviceManagerError::from(DeviceError::Internal))
+    }
+
+    /// Quiesces the IRQ0 host timer before a task-side VM pause is ACKed.
+    fn suspend(&self) -> DeviceManagerResult {
+        self.inner
+            .suspend()
+            .map_err(|_| DeviceManagerError::from(DeviceError::Internal))
+    }
+
+    /// Reinstalls the IRQ0 host timer before guest entry reopens.
+    fn resume(&self) -> DeviceManagerResult {
+        self.inner
+            .resume()
+            .map_err(|_| DeviceManagerError::from(DeviceError::Internal))
     }
 }
 
@@ -289,4 +418,49 @@ fn port_resource(range: X86PortRange) -> Resource {
         .saturating_sub(range.start.number())
         .saturating_add(1);
     Resource::PortRange { base, size }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn access(address: u64, width: AccessWidth) -> DeviceAccess {
+        DeviceAccess::new(DeviceVcpuId::new(0), BusKind::Mmio, address, width)
+    }
+
+    #[test]
+    fn unassigned_mmio_reads_as_all_ones_and_ignores_writes() {
+        let device = X86UnassignedMmioDevice::new(0xfed8_0000, 0x1_0000).unwrap();
+        let mut context = NoopDeviceContext::new(DeviceId::new(0));
+
+        for (width, expected) in [
+            (AccessWidth::Byte, u8::MAX as u64),
+            (AccessWidth::Word, u16::MAX as u64),
+            (AccessWidth::Dword, u32::MAX as u64),
+            (AccessWidth::Qword, u64::MAX),
+        ] {
+            assert_eq!(
+                device
+                    .read(&access(0xfed8_03c0, width), &mut context)
+                    .unwrap(),
+                expected
+            );
+        }
+        device
+            .write(&access(0xfed8_03c0, AccessWidth::Dword), 0, &mut context)
+            .unwrap();
+    }
+
+    #[test]
+    fn unassigned_mmio_rejects_invalid_ranges_and_out_of_range_accesses() {
+        assert!(X86UnassignedMmioDevice::new(0, 0).is_err());
+        assert!(X86UnassignedMmioDevice::new(u64::MAX, 2).is_err());
+
+        let device = X86UnassignedMmioDevice::new(0x1000, 4).unwrap();
+        let mut context = NoopDeviceContext::new(DeviceId::new(0));
+        assert!(matches!(
+            device.read(&access(0x1002, AccessWidth::Dword), &mut context),
+            Err(DeviceError::OutOfRange { .. })
+        ));
+    }
 }

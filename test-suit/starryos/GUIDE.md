@@ -1,116 +1,95 @@
 # StarryOS 测试套件维护指南
 
 本文档说明 `test-suit/starryos/` 的当前目录约定，以及
-`scripts/axbuild/src/starry/test.rs` 和 `scripts/axbuild/src/test/` 如何发现、构建和运行这些用例。
+`scripts/axbuild/src/test/normal/starry/mod.rs` 和 `scripts/axbuild/src/test/` 如何发现、构建和运行这些用例。
 
-## 发现规则
+测试设计统一遵循 [test-quality](../../.agents/skills/test-quality/SKILL.md)：优先复用或增强完整功能验证，错误输入的拒绝、状态保持和资源回收并入所属功能，不逐参数或 errno 拆测。本指南中的 case 选择、成功标记和 LTP 完成数量用于运行可信度，不因去重而削弱。
 
-StarryOS test-suit 不再使用 `normal`、`stress` 等一级测试组。QEMU 和 board
-用例都直接从 `test-suit/starryos/` 根目录发现：
+## 一次性外部 QEMU 运行
 
-```text
-test-suit/starryos/<case>/<runtime-config>.toml
-test-suit/starryos/<build_wrapper>/<case>/<runtime-config>.toml
+需要运行已经准备好的独立 rootfs、但仍复用 Starry 构建、成功判定和覆盖率导出链路时，
+可以给 `starry test qemu` 同时提供三个外部输入：
+
+```bash
+cargo xtask starry test qemu \
+  --build-config /absolute/path/build.toml \
+  --qemu-config /absolute/path/qemu.toml \
+  --rootfs /absolute/path/rootfs.img
 ```
 
-- QEMU 用例通过 `<case>/qemu-<arch>.toml` 发现。
-- Board 用例通过 `<case>/board-<board>.toml` 发现。
-- 只在非空宿主环境变量存在时才能运行的 Board 用例，在同一 case 目录的
-  `requirements.toml` 中声明 `required_env = ["NAME", ...]`。缺失或空值会保留
-  `--list` 可见性并输出明确的 skipped 结果，不构建或占用板卡。
-- `<build_wrapper>` 用于共享构建配置，例如 `qemu`、`board-orangepi-5-plus`。
-- 构建配置位于 case 或最近的 build wrapper 中，文件名为 `build-<target>.toml`。
-- 如果目录自身同时包含 `build-*` 和 `qemu-*` / `board-*`，它本身也可以作为 case 被发现。
-- 批量运行时，没有当前 arch/runtime config 的目录会被跳过。
-- 显式 `-c/--test-case` 时，case 必须存在，且必须提供当前 arch 对应的 runtime config。
-- Starry QEMU 支持 `qemu/<subcase>` 作为 `qemu/system` 聚合 case 的单子测例
-  选择器；也可以写成 `qemu/system/<subcase>`。
-- `<subcase>` 优先使用 `system/` 下的子目录名；如果某个子测例安装的
-  `usr/bin/starry-test-suit` binary / CMake target 名与目录名不同，也可以使用唯一的
-  binary / target 名，例如 `qemu/test-uid-gid-re-setters` 会映射到
-  `qemu/system/syscall-test-uid-gid-re-setters`。
-- `-l/--list` 列出根目录下发现的 Starry case；`qemu` 这类仅含 build config 的 wrapper 不会作为 root case 出现。
+三个参数必须成组出现，并与 `--arch`、`--target`、`--test-case` 和 `--list` 互斥。
+构建配置负责给出目标；QEMU 配置负责成功、失败和超时判定。外部 rootfs 总是以
+`snapshot=on` 接入，客户机写入不会落回原镜像。
 
-旧的 Starry `--test-group` 和 `--stress` 入口已经移除。需要运行迁出的压力、K230、
-visual 或 golden 类用例时，使用 `cargo xtask starry app ...` 或对应脚本。
+如需复现某个既有内核制品，可再传入位于 Cargo target 目录之外的绝对路径
+`--fixed-elf /absolute/path/starryos`。运行器仍先完成当前源码构建并生成 `.axbt` sidecar
+后处理，再比较构建产物和固定 ELF 的架构、入口以及装载与覆盖率 section；验证成功后
+只从固定 ELF 的临时副本启动，因此不会改写固定文件本体。
 
-## CI 精确路由
+调用方需要直接观察 QEMU Machine Protocol 时，可在自己的外部 QEMU 配置中声明
+`-qmp` 参数。运行器不连接或解释该端点；socket 生命周期、协议协商、事件解释和命令
+发送均由调用方负责。
 
-CI 路由不改变上述 xtask 发现规则。`.github/ci/checks/starry.toml` 通过 check 下的
-`[[check.suite]]` 注册当前可用的 QEMU 架构或 board runner；planner 再以实际存在的
-`qemu-<arch>.toml`、`board-<board>.toml` 和最近的 `build-<target>.toml` 解析 case。
-不要从目录名字手工拼接 CI job，也不要为未在 CI 中运行的板卡借用其他 runner。
+构建配置显式设置 `AXTEST_COVERAGE = "y"` 时，运行器启用 Starry 的软件包级覆盖率
+feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由宿主导出
+`coverage/starryos-<target>.profraw` 后再结束 QEMU。这个入口不参与
+`test-suit/starryos` 的用例发现或 CI case 路由。
 
-PR 的有效改动全部位于 `test-suit/**` 时，只运行匹配的已注册 case。多个 case 取
-稳定去重并集；共享 build wrapper 变更展开到该 wrapper 下所有已注册 case。
-`qemu/system/<subcase>` 源码变更会生成 `qemu/<subcase>` selector。若新增 case 或
-board 尚未在 manifest 注册，`Plan CI` 会明确失败，而不是静默跳过或自动启用真机。
+手工排查 Linux → StarryOS kexec 接收流程时，使用 [apps/starry/linux-kexec](../../apps/starry/linux-kexec/README.md)（列入 `apps/.ignore`，不参与主 CI 与夜间任务）。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`、`scripts/axbuild/src/starry/build.rs` 的 AArch64 `Image` 头校验以及 `qemu/standard/host-initramfs`（AArch64 与 RISC-V）等效覆盖对应交接不变量。
 
-## 当前目录概览
+## 发现规则与当前目录
+
+当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。
+
+- QEMU先发现匹配目标的`build-<target>.toml`构建包装，再发现`qemu-<arch>.toml`运行case；`qemu/`总容器不含build。
+- `nixos/` 使用独立的测试 flake。运行 `cargo xtask starry test nixos --list` 查看用例，在 x86_64 Linux 上用 `cargo xtask starry test nixos --arch x86_64 -c boot` 手动验证启动。环境要求见 [NixOS 用例说明](nixos/README.md)。
+- 构建包装可多层嵌套，例如`qemu/standard`和`qemu/x86_64/e1000`，不能让上层build遮蔽下层独立配置。
+- 板测通过`board-<selector>.toml`发现，解析最近的build配置；selector不等于真实board_type。
+- system根CMake跨功能分类收集项目，项目ID由叶目录名确定，必须唯一；CMakeLists和src一起放，不把功能分类当成独立启动。
+- 显式case选择必须存在并支持对应架构，未知或空选择报错。`--list`显示公开ID；没有新增plan或suite清单。
+- 板端requirements中的环境缺失明确记skipped，不构建/占板。shared_boot或shared_boot_selectors声明已验证的共享生命周期；仅首成员允许多步，后续单步沿用各自命令上限并共享首成员总截止时间。OrangePi普通五项、虚拟流程/UVC各一次启动，DTB优先环境预设；AKA在原无线条件齐备时boot/YOLO/USB/VDEC/Wi-Fi五项一次启动，保留原设备树与安全熵注入；真实机器人nightly保持独立。详细条件见[README](README.md#板端共享启动)。
+- 原`--test-group`、`--stress`不恢复。大型应用、压力、K230和图形工作负载仍在apps，性能采样在benchmarks。
 
 ```text
-test-suit/starryos/
+starryos/
+  common/{runner,cmake,include,network}/
   qemu/
-    build-aarch64-unknown-none-softfloat.toml
-    build-loongarch64-unknown-none-softfloat.toml
-    build-riscv64gc-unknown-none-elf.toml
-    build-x86_64-unknown-none.toml
-    system/
-      CMakeLists.txt
-      prebuild.sh
-      qemu-aarch64.toml
-      qemu-loongarch64.toml
-      qemu-riscv64.toml
-      qemu-x86_64.toml
-      syscall-test-brk/
+    standard/
+      build-<target>.toml
+      system/
         CMakeLists.txt
-        src/
-      bugfix-bug-futex-wait-wake/
-        CMakeLists.txt
-        src/
-      c-regression-test-msync/
-        CMakeLists.txt
-        src/
-      drm-test-drm-perbuf-dumb/
-        CMakeLists.txt
-        src/
-      evdev-test-evdev-event-primary/
-        CMakeLists.txt
-        src/
-      usb-audio-iso/
-        CMakeLists.txt
-        src/
-      usb-storage/
-        CMakeLists.txt
-        src/
-  board-orangepi-5-plus/
-    build-aarch64-unknown-none-softfloat.toml
-    native-hardware-smoke/
-      board-orangepi-5-plus.toml
-    native-network-smoke/
-      board-orangepi-5-plus.toml
-      iperf-smoke.sh
+        prebuild.sh
+        qemu-<arch>.toml
+        <功能分类>/<subcase>/
+          CMakeLists.txt
+          src/
+      pid1*/
+      openrc/
+      host-initramfs*/
+    x86_64/{ahci-single,timer-preemption,e1000}/
+  board/<板型>/
+    build-<target>.toml
+    <case>/board-<selector>.toml
 ```
 
-`qemu/system` 是统一的 SMP4 聚合 QEMU case。`qemu/` 根目录只放四架构 build
-config，不放 `qemu-*.toml`。
+### AArch64特殊执行环境
 
-### AArch64 CI 启动 smoke
+GICv2/SMP4启动检查已并入ARM OpenRC；旧`qemu/gicv2-boot`选择仅在aarch64运行完整OpenRC复合case，其他架构拒绝。OpenRC显式指定`virt,gic-version=2`，保留原boot命令/标记及后续TTY/服务/终端/关机，原独立目录已移除；普通system仍用GICv3，二者共享内核构建。ARM system仍展开perf icount、根扩容和只读挂载profile；后者额外运行两种FAT根场景。普通QEMU默认36次（ARM14），只有配置实际兼容才共享启动，不能按目录或list行数计算启动。
 
-AArch64 CI 在运行 `cargo xtask starry test qemu --arch aarch64` 前，会先执行一次
-带 `--smp 4` 的普通 `starry qemu` 启动，并通过
-`os/StarryOS/configs/qemu/qemu-aarch64-gicv2-boot.toml` 显式选择 GICv2 和 SMP4。
-这个 smoke 等待四个 CPU 完成启动并进入 shell 后输出唯一成功标记，用来
-覆盖 test-suit 的 GICv3/SMP4 配置没有覆盖到的普通 GICv2 启动路径；它不是
-`test-suit/starryos/` 下的可发现 case。
+### CI路径路由
+
+`ci_suite.py`解析当前物理配置与稳定ID；分类中的单项目变更选择同名项目，公共helper选择其已注册消费者。迁移diff中的旧路径也解析到当前责任项目。手动/未注册case不会因为归位自动接入CI。
+
+### 根扩容与挂载夹具
+
+`system/root-growth-aarch64.toml`仅扩大本次临时rootfs，向被测程序传入目标容量，不修改共享归档或源镜像。`readonly-mount-aarch64.toml`复用相同测试程序，并额外构造FAT根分别检查物理可写/物理只读，三次启动均保留。
 
 ## qemu/system 聚合
 
-`qemu/system/qemu-*.toml` 共用一次 StarryOS 启动，在 SMP4 配置下运行所有系统类
-子测例。子测例目录直接放在 `system/` 下，每个子测例只保留自己的资产目录：
+公开 `qemu/system` 选择器指向 `qemu/standard/system/qemu-*.toml`，在 SMP4 普通 profile 中聚合系统类子测例；ARM额外profile保持显式启动。项目按功能分类存放，每个项目保留自己的CMake与实现：
 
 ```text
-qemu/system/<subcase>/
+qemu/standard/system/<功能分类>/<subcase>/
   CMakeLists.txt
   src/
 ```
@@ -157,11 +136,12 @@ STARRY_SYSTEM_TEST_SUMMARY: total=1 passed=1 failed=0 elapsed_s=0.012
 后续 syscall 测试逐项迁移的断言映射、覆盖损失和验证状态记录在
 [`MIGRATION.md`](../../scripts/test/ltp-syscalls/MIGRATION.md) 与
 [`migration.csv`](../../scripts/test/ltp-syscalls/migration.csv)。该清单包含待审计项，
-不能把候选数量当成已经完成的迁移数量；每项迁移保留独立提交。已合入的 PR #2322
-处理了 13 个原程序（9 项部分替代、4 项无等效清理）。续迁批次另部分替代 7 个原程序，
-详细断言损失与失败记录见 [`NEXT.md`](../../scripts/test/ltp-syscalls/NEXT.md)。当前实际清单
-包含 84 个共同 LTP 用例，x86_64 另有 2 个旧入口用例；这是累计执行集合，两个 native
-隔离回归单独计数。IPv6 等先前失败项，以及本批 fcntl14/16 对应的原测试继续保留。
+不能把候选数量当成已经完成的迁移数量；每个原程序保留独立账本记录。已合入的 PR #2322
+处理了 13 个原程序（9 项部分替代、4 项无等效清理）。先前续迁批次及
+`bug-linkat-flags-symlink` 的 `linkat01` 部分替代见
+[`NEXT.md`](../../scripts/test/ltp-syscalls/NEXT.md)。2026-09-14 全量续迁从
+85 个共同 LTP 用例、2 个 x86_64 旧入口用例的基线开始；该数量是迁移前累计集合，
+不是本轮成功数量。两个 native 隔离回归单独计数，本轮结果见该文档第 5 节。
 
 `qemu/system/ltp-syscalls` 使用 rootfs 中固定的 Linux Test Project
 `20260529`（上游 commit `3a64d78f58bdceba93ed321e91215fb969a047ed`）。
@@ -191,6 +171,10 @@ LTP 分组还安装 `ltp-isolation-exit-fs`，在 native 阶段验证活跃 cwd 
 体系结构专有项分别核对对应目标的原始日志，不参加四架构共同集求交。
 system runner 即使使用 `--capture-failures`，也会回放 LTP 阶段成功用例的输出，
 使四架构共同集生成器能够核对 `TPASS` 完成数量；原生 C 阶段仍只回放失败输出。
+`redirect_output` 和 `replay_output` 通过同一匿名 memfd 保存和回放输出，避免
+捕获文件的写入权阻止测试将 `/tmp` 重新挂载为只读。`run_isolated_case` 在创建
+命名空间前清空输出并回绕偏移，防止启动失败时混入前一程序的日志；创建、重置或
+回放失败均使运行器返回错误。
 
 system runner 固定分成两个顺序阶段：先按名称执行剩余的原生 C binary，再执行所有
 `ltp-syscalls-*` wrapper。两个阶段仍对每个 binary 分配独立 PID/mount namespace，日志用
@@ -204,8 +188,8 @@ STARRY_SYSTEM_PHASE_BEGIN: ltp-syscalls
 STARRY_SYSTEM_PHASE_END: ltp-syscalls
 ```
 
-`scripts/test/ltp-syscalls/probe-cases.txt` 保存从 PR #1775 所触及 C cases 对应到的
-官方 LTP families，包括
+`scripts/test/ltp-syscalls/probe-cases.txt` 保存历史批次及 bugfix/syscall 全量续迁审计过的
+官方 LTP 候选，包括
 process/namespace/pidfd/ptrace、futex/pipe/poll/epoll/socket、scheduler/affinity/timer/
 membarrier，以及 mmap/mprotect/memfd/perf。更新共同集时，先让候选集在四架构分别完成
 probe 并保存完整日志，再运行：
@@ -213,7 +197,7 @@ probe 并保存完整日志，再运行：
 ```bash
 scripts/test/ltp-syscalls/generate-common.sh \
   scripts/test/ltp-syscalls/probe-cases.txt \
-  test-suit/starryos/qemu/system/ltp-syscalls/cases.txt \
+  test-suit/starryos/qemu/standard/system/ltp/ltp-syscalls/cases.txt \
   x86_64.log aarch64.log riscv64.log loongarch64.log
 ```
 
@@ -226,17 +210,29 @@ scripts/test/ltp-syscalls/generate-common.sh \
 这次接管的边界有意收缩：PR #1775 新增或修改过可执行 C 源码的 Starry cases 从发现
 流程中整项移除，由最终共同集中的官方 LTP 结果承担回归；原 C cases 中 LTP 没有表达的
 自定义断言不再保留，也不再宣称仍被覆盖。ArceOS C 测试仍由 ArceOS 自己的测试入口维护。
-性能基准 `apps/starry/wakeup-latency-bench` 作为独立 Starry app 保留，供后续调优使用。
+性能基准 `benchmarks/starry/wakeup-latency-bench` 作为独立 Starry app 保留，供后续调优使用。
 
 逐项 syscall 迁移以 `scripts/test/ltp-syscalls/migration.csv` 为账本。按当前工作约定，
-候选 LTP 出错时保留原测试，记录候选、失败架构、错误输出、证据路径及独立 issue 后暂缓，先处理
+候选 LTP 出错时保留原测试，记录候选、失败架构、错误输出和证据路径后暂缓，先处理
 无需修复且四架构通过的替换。暂缓不是通过，不删除失败候选，也不放宽 wrapper 的失败
-传播或完成数量检查。已完成替换仍须逐项记录未承接的断言。续迁批次遵循同一规则，测试失败时
+传播或完成数量检查。已完成替换仍须逐项记录未承接的断言。2026-09-14 续迁范围是当前
+`bugfix-*` 与 `syscall-*` 原程序：允许部分覆盖，不为覆盖缺口补写自定义测试；完全没有
+对应 LTP 的原程序保留。逐项按名称处理，失败后继续下一项，遍历完全部清单；本轮完成验证后提交拉取请求，不创建
+缺陷议题。续迁批次遵循同一规则，测试失败时
 不修改内核、上游逻辑、完成数量或超时来接入候选。停机同步对照本机 Linux v7.1 PREEMPT_RT 的命令锁、禁止抢占及阶段确认
 逻辑；wait 重启与信号通知确认修复的范围、源码依据和红绿证据分别记录在
 `MIGRATION.md` 第 7、8 节。
 
+最新续迁以同一 syscall 的正式 LTP 覆盖为接管条件。原生程序退出门禁时，
+LTP 未覆盖的输入和后置条件也随之移除，逐程序记录在 `migration.csv`。
+本轮范围与验证结果见 [续迁记录](../../scripts/test/ltp-syscalls/NEXT.md#描述符内存与命名空间)。
+
 定向运行累计 LTP 集合使用 `cargo xtask starry test qemu --arch <arch> -c qemu/system/ltp-syscalls`；
+只运行一个 LTP testcase 使用
+`cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/execve03`。
+单项名称须位于 `cases.txt` 或对应架构的 `cases-<arch>.txt`；无效名称在构建前报错。
+单项运行仅安装该 testcase 的 wrapper，不执行整组专用的两个 native 隔离回归；
+wrapper 原有的 LTP 版本、`TPASS` 完成数量及文件系统检查仍然生效。
 完整系统验证使用 `cargo xtask starry test qemu --arch <arch> -c qemu/system`。四个架构
 `x86_64`、`aarch64`、`riscv64`、`loongarch64` 在同一工作区串行执行，只有实际完成的
 测试结果才能计为通过。
@@ -248,8 +244,9 @@ install(TARGETS mytest RUNTIME DESTINATION usr/bin/starry-test-suit)
 ```
 
 串口/TTY 事务回归由 `qemu/system/test-tty-termios-transaction` 覆盖。它在真实
-`/dev/ttyS0` 上验证配置错误不会发布新 termios，并让普通输出与
-`TCSETSW2`/`TCSETSF2` 并发；同时通过 PTY 验证 `TCSETSF2` 在配置事务完成后清理旧输入。
+`/dev/ttyS0` 上验证配置错误不会发布新 termios，旧式 `TCSETS`、`TCSETSW` 和
+`TCSETSF` 修改回显时保留自定义波特率，并让普通输出与 `TCSETSW2`、`TCSETSF2` 并发。
+测试还通过 PTY 验证 `TCSETSF2` 在配置事务完成后清理旧输入。
 该子目录不放自己的 `qemu-*.toml`，而是由 `qemu/system/qemu-*.toml` 的统一 SMP4 guest
 承载。单独运行四个架构时使用：
 
@@ -265,6 +262,17 @@ cargo xtask starry test qemu --arch loongarch64 -c qemu/system/test-tty-termios-
 以及串口 output flush 的断言，后者保持 raw mode 下 `poll()` 超时的原有成功/失败条件。
 `tty-console-input-burst` 继续作为独立 shell-injection case，不迁入 grouped runner。
 
+`qemu/riscv64-serial-irq` 包含两个独立的 SMP4 场景，分别使用
+`virt,aia=aplic-imsic` 和 `virt,aia=none`。在实际运行时串口上等待用户进程阻塞后，
+宿主逐轮发送短输入和一段超过 FIFO 容量的连续输入。客户机核对收到的字节和
+`/sys/kernel/debug/serial_irq` 的 UART RX 回调计数（串口行的第三列），并通过
+`/proc/interrupts` 确认定时器中断继续推进。
+现有 RISC-V CI 命令自动发现两种场景。可以定向运行：
+
+```bash
+cargo xtask starry test qemu --arch riscv64 -c qemu/riscv64-serial-irq
+```
+
 如果某个 C 子测例只支持部分架构，优先使用 `system/common/starry_arch_filter.cmake`
 生成 skip 二进制。skip 输出要清楚说明目标和原因，并返回 0。
 
@@ -277,8 +285,8 @@ cargo xtask starry test qemu --arch loongarch64 -c qemu/system/test-tty-termios-
   `max_ioqpairs=64,msix_qsize=65`，不回退到 `virtio-blk`。
 - `virtio-net` 提供基础网络。
 - `virtio-gpu`、`virtio-keyboard`、`virtio-tablet` 支持 DRM/evdev。
-- `qemu-xhci,id=xhci,msi=off,msix=off`、`usb-audio`、`usb-storage` 支持 USB 回归。
-- USB storage 第二盘使用 `${workspace}/tmp/axbuild/rootfs/rootfs-<arch>-busybox.img`。
+- `nec-usb-xhci,id=xhci,msi=off,msix=off`、`usb-audio`、`usb-storage` 支持 USB 回归。
+- USB storage 第二盘使用 `${workspace}/target/axbuild/rootfs/rootfs-<arch>-busybox.img`。
 
 `system/qemu-loongarch64.toml` 不带 xHCI、USB audio 或 USB storage。对应 build config
 也不启用 `ax-driver/xhci-pci`。USB 测试程序仍会被构建并安装，但在 loongarch64 guest
@@ -288,6 +296,22 @@ cargo xtask starry test qemu --arch loongarch64 -c qemu/system/test-tty-termios-
 
 运行器会根据 case 目录内容选择一个 asset pipeline。一个 case 只能使用一种 pipeline。
 
+默认 Alpine 镜像在启动前准备 BusyBox init 与 OpenRC。分组 runner 由
+`starry-autorun` 服务执行，终端由 BusyBox init 重新拉起；测试命令结束不再等同于
+根 PID 1 退出。`qemu/pid1`、`qemu/pid1-exit`、`qemu/pid1-exit-thread` 和 `qemu/pid1-fault` 安装专用
+`/sbin/init`，验证根 PID 1 的信号、回收语义、两种退出入口与同步缺页；`qemu/openrc` 验证服务管理和终端重新拉起。
+
+`qemu/host-initramfs`、`qemu/host-initramfs-disk-fallback` 与 `qemu/host-initramfs-switch-root` 在 case 目录放置
+`host-initramfs.toml`，其中 `source` 指向工作区内的归档目录；可选的
+`init_source` 指向 AArch64 `/init` 的 C 源码，同目录须有 `entry-aarch64.S`。
+axbuild 在运行前用 clang/lld 编译 `/init`、构建 `newc` 归档，再交给 QEMU。
+运行配置不要再写固定 `initramfs` 路径。内存根用例不接磁盘，磁盘回退用例
+显式配置主 rootfs drive；两者分别检查 `/init` 优先和无 `/init` 时的 `root=`。
+
+`python3 scripts/test/starry_openrc_boot.py --arch <arch> --output <目录>` 另外在私有镜像副本上
+通过 `cargo xtask starry qemu` 连续启动两次，检查服务注册持久化、正常关机及重启的 QMP
+事件。它不修改 test-suit 的 discard 策略；单纯匹配服务停止日志不能替代电源终态证明。
+
 | Pipeline | 触发条件 | 行为 |
 | --- | --- | --- |
 | `plain` | 无 `test_commands`，且无 `c/`、`sh/`、`python/` | 直接启动共享 rootfs，由 rootfs patcher 仅对主 rootfs drive 设置 `snapshot=on` |
@@ -296,11 +320,16 @@ cargo xtask starry test qemu --arch loongarch64 -c qemu/system/test-tty-termios-
 | `python` | case 目录下存在 `python/` | 在 staging rootfs 中安装 `python3`，并注入 `.py` 文件 |
 | `grouped` | `qemu-<arch>.toml` 中存在 `test_commands` | 构建子目录资产，注入 grouped runner 需要的 guest 程序 |
 
-Pipeline case 会创建每个 case 独立的 rootfs 副本，并把注入后的 rootfs 缓存在：
+`Starry::test_qemu()` 为每个构建组创建 `TestRootfsScope`，组内复用解包镜像，
+完成该组或因错误退出后释放其独占目录。基础压缩归档继续复用，显式用户磁盘不进入
+清理范围。首次准备 Alpine 时，`Storage::pull_rootfs_image_with_prepare()` 在尚未发布的
+解包文件中完成 OpenRC 配置，再原子发布，避免同时保留两份完整基础镜像。
 
-```text
-target/<target>/qemu-cases/<build_group>/<case>/cache/rootfs/
-```
+Pipeline case 会创建每个 case 独立的 rootfs 副本。`CaseRunDirectory` 在资产准备开始时
+取得本次运行目录的所有权，并在准备、配置或运行结束的成功与失败路径释放目录。
+测试组的派生资产和本地注入后镜像缓存也位于该组的独占目录，组结束一起释放，避免重复
+执行测试集累积大镜像。持续集成不写入注入后镜像缓存；共享下载缓存及预先存在的基础
+镜像不由测试组删除。
 
 plain case 不复制 rootfs。所有 test-suit pipeline 都由 rootfs patcher 对实际主 rootfs
 drive 应用 `snapshot=on`，保证正常退出、panic 或强制终止时 guest 写入不落回源镜像；
@@ -313,6 +342,12 @@ Pipeline 创建的副本只负责资产注入，不承担 QEMU 运行期写隔�
 `fakeroot`，避免产生大量权限警告。如果此时缺少 `fakeroot`，xtask 会在启动
 `debugfs` 前明确失败，不会先执行再过滤警告或静默回退。
 
+C、分组 C 和 Rust 资产通过 `write_cross_bin_wrappers()` 统一选择 binutils：优先使用
+qemu-user 执行 staging root 内的工具，否则使用宿主原生 `<gnu_tool_prefix>-<tool>`
+交叉工具。原生模式仍需要目标 sysroot；缺少任一所需工具会在构建前失败。
+`prebuild.sh` 始终在目标 Alpine 环境执行：优先使用 qemu-user，缺少时使用目标
+`qemu-system-*` 和 9P 挂载执行同一脚本；失败必须传播，不得跳过脚本或测试。
+
 ## QEMU TOML
 
 每个 `qemu-<arch>.toml` 定义运行配置，而不是构建配置。常用字段如下：
@@ -323,10 +358,9 @@ Pipeline 创建的副本只负责资产注入，不承担 QEMU 运行期写隔�
 | `uefi` | 是否使用 UEFI |
 | `to_bin` | 是否把 ELF 转为裸二进制 |
 | `rootfs_write_policy` | test-suit 只能省略或设为 `"discard"`；`"persist"` 会被拒绝 |
-| `shell_prefix` | 等待 guest shell 的提示符 |
-| `shell_init_cmd` | plain/C/sh/python case 的 guest 命令 |
-| `test_commands` | grouped case 的 guest 命令列表；不能与 `shell_init_cmd` 同时使用 |
-| `success_regex` | 全部匹配才 PASS |
+| `shell_check_steps` | plain/C/sh/python case 的有序 guest 命令；首步必须有 `shell_prefix`，后续可继承 |
+| `test_commands` | grouped case 的 guest 命令列表；不能与 `shell_check_steps` 同时使用 |
+| `shell_check_steps[].success_regex` | 当前步骤的成功条件；顶层不支持 `success_regex` |
 | `fail_regex` | 任一匹配即 FAIL |
 | `timeout` | 超时时间，单位秒 |
 
@@ -336,17 +370,19 @@ Pipeline 创建的副本只负责资产注入，不承担 QEMU 运行期写隔�
 args = [
     "-nographic", "-cpu", "rv64",
     "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
-    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/tmp/axbuild/rootfs/rootfs-riscv64-alpine.img",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
     "-device", "virtio-net-pci,netdev=net0",
     "-netdev", "user,id=net0",
 ]
 uefi = false
 to_bin = true
-shell_prefix = "root@starry:"
-shell_init_cmd = "pwd && echo 'All tests passed!'"
-success_regex = ["(?m)^All tests passed!\\s*$"]
 fail_regex = ['(?i)\bpanic(?:ked)?\b']
 timeout = 15
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "pwd && echo 'All tests passed!'"
+success_regex = ["(?m)^All tests passed!\\s*$"]
 ```
 
 ## C 用例
@@ -391,7 +427,8 @@ set -eu
 apk add zlib-dev
 ```
 
-`prebuild.sh` 通过 qemu-user 在 staging rootfs 中执行。可用环境变量包括：
+`prebuild.sh` 在目标 Alpine 环境中执行；宿主无 qemu-user 时由 axbuild 使用对应的
+qemu-system 和 rootfs 内核。可用环境变量包括：
 
 - `STARRY_STAGING_ROOT`
 - `STARRY_CASE_DIR`
@@ -415,7 +452,7 @@ xtask 对 CMake configure、build 和 install 的成功输出默认静默，只�
   <subcase-b>/c/CMakeLists.txt
 ```
 
-`qemu/system` 是特殊的大型 system grouped case：`system/CMakeLists.txt` 是唯一
+公开ID `qemu/system` 是特殊的大型 system grouped case：`system/CMakeLists.txt` 是唯一
 configure 入口，自动 `add_subdirectory()` 各个 subcase；每个 subcase 直接在目录根放
 `CMakeLists.txt` 和 `src/`。如果所有 system subcase 需要共享 rootfs 准备步骤，把脚本
 放在 `system/prebuild.sh`，不要给单个 subcase 增加 `prebuild.sh`。
@@ -423,22 +460,25 @@ configure 入口，自动 `add_subdirectory()` 各个 subcase；每个 subcase �
 调试单个 system subcase 时，不需要新增 CLI 参数，直接复用 `-c/--test-case`：
 
 ```bash
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-uid-gid-re-setters
-cargo xtask starry test qemu --arch x86_64 -c qemu/test-futex-race
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/rt_sigprocmask01
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/futex_wake02
 ```
 
 这会继续使用 `qemu/system/qemu-<arch>.toml`，但只配置、编译和注入指定 subcase
-目录。
+目录。若父配置声明 `[[grouped_qemu_profiles]]`，`qemu_profiles::expand()` 按
+`subcase_prefix` 将匹配项放入独立 QEMU 启动，使用 `config` 指定的同目录配置；
+`name` 用于独立日志和工作目录。各 profile 不能重名或匹配同一子用例，不能匹配空集，
+其配置必须声明 `test_commands`；未匹配项仍使用父配置执行。定向选择也经过同一分组，
+不会额外启动未选择的子用例。AArch64 的 `perf-*` 因此独立使用 icount，普通 system
+测试保留 MTTCG；两组都由原有 CI suite 命令运行，不需要复制测试源码或增大超时。
 
 在 `qemu-<arch>.toml` 中使用 `test_commands`：
 
 ```toml
-shell_prefix = "root@starry:"
 test_commands = [
     "/usr/bin/test-a",
     "/usr/bin/test-b",
 ]
-success_regex = ["(?m)^STARRY_GROUPED_TESTS_PASSED\\s*$"]
 fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^STARRY_GROUPED_TEST_FAILED:']
 ```
 
@@ -454,8 +494,8 @@ STARRY_GROUPED_TEST_PASSED: step=1/2 epoch=... status=0 command=/usr/bin/test-a
 `STARRY_SYSTEM_TEST_BEGIN/PASSED/FAILED`，但仍只在全部 binary 通过后打印既有的
 `STARRY_GROUPED_TESTS_PASSED`，失败时仍打印 `STARRY_GROUPED_TEST_FAILED`。
 共享 runner 默认限制每个 binary 最多运行 120 秒；同步写入密集型的
-`test-ext4-inode-unique` 和完成 1400 个磁盘文件清理的 `test-pagecache-cap` 通过显式名称表
-取得 240 秒预算。慢用例例外必须保留在共享 runner 中并由静态契约测试覆盖，不能放宽所有
+`test-ext4-inode-unique` 通过显式名称表取得 240 秒预算。
+慢用例例外必须保留在共享 runner 中并通过运行器功能验证，不能放宽所有
 binary 的默认预算。TOML `timeout` 约束整个 QEMU case，不替代上述单 binary 超时。
 单 binary 超时后的 PID namespace 清理另有 30 秒硬上限；清理失败必须打印
 `STARRY_SYSTEM_TEST_CLEANUP_TIMEOUT` 并立即中止 suite，不能继续运行下一个 binary，也不能
@@ -496,21 +536,16 @@ Board 用例目录结构：
     board-<board>.toml
 ```
 
-`board-<board>.toml` 是板测运行配置。发现 board case 后，xtask 会默认映射到：
-
-```text
-os/StarryOS/configs/board/<board>.toml
-```
-
-并从该 board build config 读取 target。如果当前 build wrapper 下存在匹配的
-`build-<target>.toml`，则优先使用 test-suit 中的构建配置。
+`board-<board>.toml` 是板测运行配置。发现 board case 后，xtask 默认从
+`starry/config/presets/` 中的同名静态预设取得 target。如果当前 build wrapper 下存在匹配的
+`build-<target>.toml`，则优先使用 test-suit 中的构建配置。发现时读取的 typed 输入随分组传到构建阶段，不因需要 target 而重新读文件。
 
 板测需要在运行时下载 case 资产时，可在 typed TOML 配置中声明相对于
 `board-<board>.toml` 所在目录的文件：
 
 ```toml
 session_files = [
-  "iperf-bench.sh",
+  "network-bench.sh",
   "tools/network/probe.sh",
 ]
 ```
@@ -518,18 +553,11 @@ session_files = [
 路径会在分配板卡前完成规范化和边界检查；绝对路径、`..`、符号链接逃逸、重复路径
 和缺失文件都会被拒绝。上传后路径保持不变，不支持 alias 或上传时改名。
 
-`shell_init_cmd` 可使用下列只在活动 board session 内展开的变量：
+步骤内的 `shell_cmd` 可使用下列只在活动 board session 内展开的变量：
 
 - `${boardServerIp}`：板端可访问的 ostool-server 地址。
 - `${boardServerHttpBaseUrl}`：板端可访问的 session HTTP 基础 URL。
 - `${sessionFile:<relative-path>}`：对应共享文件的完整下载 URL。
-
-AKA 的安全 Wi-Fi board case 在构建时从 `STARRY_WIFI_SSID` 和
-`STARRY_WIFI_PASSWORD` 生成 AIC station 启动事务。凭据不使用额外 sidecar 或 guest
-helper；连接和 DHCP 完成后，脚本仍按上面的普通 HTTP session file 机制下载。runner
-只为可信 boot entropy 创建带 `/chosen/rng-seed` 的临时 DTB 副本，不修改仓库 DTB。
-空 `STARRY_WIFI_SSID` 只禁用 station 启动连接；AIC8800 驱动仍初始化并注册 `wlan0`，
-且其他 AKA board case 继续运行。只有 `wifi-iperf-smoke` 因无法联网而记为 skipped。
 
 普通 shell 变量（例如 `${HOME}`）保持原样。未解析的 session 保留变量会在上板运行
 前报错；无论上传、展开还是运行失败，xtask 都会释放 session。
@@ -555,7 +583,7 @@ target/<target>/board-cases/<case>/runs/<run-id>/upload/
 CMake `install()` 到该 upload root 的所有普通文件都会按原相对路径自动上传，因此构建
 产物不需要再写入 `session_files`。例如 `install(... DESTINATION bin)` 对应
 `${sessionFile:bin/<program>}`。板端下载、赋权和执行仍必须显式写在
-`shell_init_cmd` 中；ostool 不会自动执行上传的程序。upload root 为空、包含符号链接，
+`shell_check_steps` 中；ostool 不会自动执行上传的程序。upload root 为空、包含符号链接，
 或者手写 `session_files` 与 CMake install 产物同路径时会在分配板卡前报错。
 
 位于 `apps/starry/<app>/` 的重型板测仍应保留在 app 目录，不要为了复用共享文件能力
@@ -574,7 +602,7 @@ Linux 会话中下载并验证资产，写入 Starry 可见的持久 rootfs 路�
 复用成功标记。
 
 App 的 `board-<name>.toml` 默认复用
-`os/StarryOS/configs/board/<name>.toml` 作为内核 build config；只有 app 目录存在
+StarryOS 的同名 Rust 静态预设作为内核配置；只有 app 目录存在
 精确的 `build-<target>.toml` 时才覆盖。多个同架构板卡需要不同 SoC feature 时应
 省略共享覆盖，避免把某块板的 CPU、MMU 或控制器 feature 注入另一块板。
 
@@ -583,70 +611,58 @@ App 的 `board-<name>.toml` 默认复用
 ```bash
 cargo xtask starry test board --board orangepi-5-plus
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
-cargo xtask starry app board -t iperf3 -b OrangePi-5-Plus
+cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
+  --board-config board-orangepi-5-plus.toml
 ```
 
 `native-hardware-smoke` 在一次启动中依次验证启动、PCIe、USB2、PWM 和 NPU。
-`native-network-smoke` 执行一条短 TCP 双向命令，随后在 `eth1` 上验证 rtnetlink
-地址增删，适合作为 CI 连通性检查。完整吞吐测试位于 `apps/starry/iperf3`，直接通过
-上面的 `cargo xtask starry app board` 命令启动板测；ostool server 持续提供 iperf3
-服务，board 配置的 `shell_init_cmd` 通过活动 session 的 `${boardServerIp}` 和
-`${sessionFile:iperf-bench.sh}` 获取实际地址；app 的 `init.sh` 会按现有 xtask 流程合并
-到该命令中，下载并启动测试脚本，不依赖固定网卡、固定 IP、固定网段或额外的板测
-启动脚本。
+`native-network-smoke` 在专用 TCP 3000 端口执行短时双向 HTTP 流式传输，随后在
+`eth1` 上验证 rtnetlink 地址增删，适合作为 CI 连通性检查。AKA Wi-Fi 的
+`wifi-network-smoke` 在取得 DHCP 地址后执行同样的双向传输。AKA 板端只有
+`wget` 时，测试会从本次 session 下载包含 `curl` 及其 musl 依赖的归档，再运行
+`upload-source` 和双向传输；无需预装 iperf 或 curl。
 
-真板卡 CI 的 AKA WiFi 与 OrangePi 网络冒烟统一使用 iperf2，共享 TCP 5001
-服务端口；iperf2 服务进程接受多个独立客户端。`board-common/iperf2` 提供公共脚本
-和打包规则，各 case 的 `c/prebuild.sh` 在 Alpine 暂存环境安装 `iperf`，CMake 将
-客户端、musl 加载器及匹配的 C++ 运行库打包为 `share/iperf2.tar.gz`。板卡通过
-`${sessionFile:share/iperf2.tar.gz}` 下载到 `/tmp`，不要求预装客户端或修改持久根文件系统。
+nightly 性能用例在 `benchmarks/starry/network-throughput` 提供完整 HTTP 吞吐测试，
+通过上面的 `-t benchmark/network-throughput` 命令启动板测。应用同时提供 OrangePi
+与 AKA 配置，因此必须显式选择 `--board-config`。board 配置步骤内的 `shell_cmd`
+通过活动 session 的 `${boardServerIp}` 和 `${sessionFile:bootstrap.sh}` 提供地址；
+app 的 `init.sh` 追加到该步骤中，下载 bootstrap、测试脚本和辅助程序后运行，
+不依赖固定网卡、固定 IP、固定网段或额外的板测启动脚本。
 
-`iperf2-smoke` 使用 `--full-duplex` 同时收发，按 iperf2 的普通线程 ID 和带 `*`
-的接收线程 ID 分别检查进展。AKA 运行 22 秒，其中前 2 秒预热；OrangePi 运行
-4 秒，其中前 1 秒预热。任一方向在预热后连续 3 秒无进展、缺少接收报告、最终
-报告提前结束或命令非零退出均失败。最终汇总不能覆盖中间停滞。完整 iperf3
-benchmark 应用仍可手工运行，不属于这两个 CI 冒烟入口。
+`common/network` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
+按单调时钟运行指定时长，不落盘；CMake 将其编译并把脚本安装到每次运行的 session
+upload root。AKA 板测的 CMake 同时从 staging root 打包 curl 的目标 ELF 依赖。
+板端从 `${sessionFile:bin/...}` 和 `${sessionFile:share/curl-bundle.tar.gz}` 下载资产，使用 `${boardServerIp}:3000`
+访问 ostool-server 的网络测试服务。管理 API 仍使用 2999；该测试是 HTTP 协议，
+不兼容 iperf2/iperf3。
 
-在 runner 服务器安装并启用共享 iperf2 服务：
+每次 smoke 先用 `POST /v1/tests` 获取独立的测试 ID，然后并行运行
+`PUT /v1/tests/{id}/upload` 和 `GET /v1/tests/{id}/download?duration_secs=N`。
+脚本每秒查询 `GET /v1/tests/{id}`，按上传和下载的字节数分别检查进展，预热后
+任一方向连续三次查询没有进展，或预热后未观察到该方向进展即失败。
+OrangePi 运行 4 秒、预热 1 秒；AKA Wi-Fi
+运行 22 秒、预热 2 秒。只有两个 curl 命令均成功、两方向状态均为 `completed`、
+字节数大于零且服务端耗时覆盖预期时长才打印通过标记。网络或服务端错误会失败；
+结果与测试 ID 同时输出，便于按服务端记录排查。专用端口默认最多允许 64 个
+活动测试；容量满时创建请求返回 429，smoke 会失败而不是误报通过。
+
+完整吞吐矩阵位于 `benchmarks/starry/network-throughput`，通过上面的
+`cargo xtask starry app board` 手工启动。它覆盖单流上传、单流下载、单流双向、
+2/4/8 流上传和 4 流下载，每场景三轮并取中位数。上传使用同一
+`upload-source`，下载由服务端流式生成。板端用 `curl` 与服务端的状态字节计数
+计算 Mbps；这是 HTTP 流式吞吐指标，不能和旧 iperf3 报告直接比较。
+
+可在 runner 上检查服务：
 
 ```bash
-sudo apt-get install -y iperf
-sudo install -m 644 .github/ci/iperf2.service /etc/systemd/system/iperf2.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now iperf2.service
+curl -fsS http://10.3.10.194:3000/healthz
+curl -fsS -X POST http://10.3.10.194:3000/v1/tests
 ```
 
-模板使用 systemd 动态用户，服务器防火墙需要允许板卡访问 TCP 5001。服务端和
-板端必须都是 iperf2；iperf3 不兼容该协议。无需为每块板分配独立的 iperf3 实例。
-
-完整 benchmark 固定执行 T01--T07：单流 TX、单流 RX、单流双向、2/4/8 流 TX 和
-4 流 RX。每个场景使用 `-t 10 -O 2 -l 128K` 运行 3 次，每个连接结束后固定冷却
-15 秒，避免上一轮 TCP teardown 干扰下一轮；脚本直接打印原始输出、中位数和最终
-汇总表：
-
-```text
-T01  Single-stream DUT TX
-Command: iperf3 -c <session-host> -t 10 -O 2 -P 1 -l 128K
-
-Run 1/3
-<native iperf3 output>
-Result  DUT TX: ... Mbps
-
-Run 2/3
-<native iperf3 output>
-Result  DUT TX: ... Mbps
-
-Run 3/3
-<native iperf3 output>
-Result  DUT TX: ... Mbps
-
-Median DUT TX: ... Mbps
-STARRY_IPERF3_BENCH_PASSED
-```
-
-每轮 iperf3 原始文本和机器可读汇总保存在板端 `/tmp/starry-iperf3-bench/`。
-benchmark 只要求所有场景完成并产生有效速率，不设置与机器绑定的吞吐门槛；端口和
-测试档位固定，避免不同运行使用不同参数。
+测试要求 `ostool-server` 0.8.0 或更新版本，并启用网络测试服务。该端口在 TOML 中
+可配置，默认 3000。若服务器更改端口，
+需同时更新板卡脚本中的 URL。无需重启或更改独立的 iperf2 服务；迁移后的
+TGOSKits 测试不再调用它。
 
 ROCK 4D 使用板卡服务名称 `Rock-4D`、仓库内的 RK3576 DTB 和 1,500,000 baud
 串口。维护的单核启动回归命令为：
@@ -659,21 +675,21 @@ cargo xtask starry test board -c boot --board rock-4d -b Rock-4D
 
 ```bash
 cargo xtask starry board \
-  -c os/StarryOS/configs/board/rock-4d.toml \
+  --preset rock-4d \
   --smp 8 \
   --board-config os/StarryOS/configs/board/rock-4d-board.toml \
   -b Rock-4D
 ```
 
-两条路径都必须进入 `root@starry:/root #` 并打印独立的
+两条路径都必须进入 `root@starry:~#` 并打印独立的
 `STARRY_ROCK4D_BOOT_OK` 成功行。RK3576 的固件、PSCI、CPU 拓扑和 CRU/PMU
-检查点见 `.agents/skills/arch-platform-porting/references/boot-debugging.md`。
+检查点见 `.claude/skills/arch-platform-porting/references/boot-debugging.md`。
 
 `board-aka-00-sg2002/usb2-libuvc-init` 提供静态交叉编译固定版本上游 libuvc 的
-C 资产和 `board-aka-00-sg2002.toml.disabled` 配置模板。该 USB 用例尚未完成
-AKA 实板验收，因此模板不会被 board discovery 或 CI 启用。完成验证后可移除
-`.disabled` 后缀；其
-`shell_init_cmd` 会使用 `wget` 下载程序，并只验证 `uvc_init` / `uvc_exit`，不枚举
+C 资产和 `board-aka-00-sg2002.toml.disabled` 配置模板。AKA-00-SG2002 当前没有
+StarryOS 网络设备，无法从 session HTTP URL 下载程序，因此该模板不会被 board
+discovery 或 CI 启用。后续网络可用时移除 `.disabled` 后缀；其
+对应步骤的 `shell_cmd` 会使用 `wget` 下载程序，并只验证 `uvc_init` / `uvc_exit`，不枚举
 摄像头、不采集帧，也不验证 DWC2 isochronous 传输。
 
 ## 运行命令
@@ -683,7 +699,7 @@ AKA 实板验收，因此模板不会被 board discovery 或 CI 启用。完成�
 cargo xtask starry test qemu --arch riscv64
 cargo xtask starry test qemu --target riscv64gc-unknown-none-elf
 cargo xtask starry test qemu --arch x86_64 -c qemu/system
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-uid-gid-re-setters
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/rt_sigprocmask01
 
 # 列出发现的用例
 cargo xtask starry test qemu -l
@@ -702,9 +718,15 @@ cargo xtask starry app qemu -t k230-qemu/qemu-k230/kpu-smoke --arch riscv64
 
 - 只为实际验证通过的架构添加 `qemu-<arch>.toml`。
 - `qemu` 的并发度由 build config 决定；不要只改 QEMU `-smp` 而忘记构建配置。
-- `shell_init_cmd` 和 `test_commands` 不能同时使用。
+- `shell_check_steps` 和 `test_commands` 不能同时使用。
 - 一个 case 只能定义一种 pipeline；不要同时放 `c/`、`sh/`、`python/` 或 `test_commands`。
-- `success_regex` 选择稳定且唯一的成功行。
+- 非 grouped case 的步骤级 `success_regex` 选择稳定且唯一的成功行；grouped case 使用 axbuild 生成的统一成功正则。
 - `fail_regex` 保持精确，避免匹配正常输出如 `failed: 0`。
 - 不要在同一个工作区并行运行多个 `cargo xtask starry test qemu`，rootfs 和生成配置可能互相影响。
 - heavy app 不应放回 `test-suit/starryos`；迁出到 `apps/starry` 后加入 `apps/.ignore`，需要时用显式 `-t` 运行。
+
+`qemu/host-initramfs-switch-root` 的早期 `/init` 直接挂载 NVMe Ext4、移动 `/dev`、执行 `pivot_root(".", ".")` 和 `umount2(MNT_DETACH)`，读取磁盘根版本文件后再 exec 磁盘 `/sbin/init`；各步骤失败打印 errno 并令测试失败。
+
+### OpenRC合批的成员时限
+
+OpenRC运行配置中的`[[shell_check_groups]]`按`step_count`界定原GICv2、TTY和OpenRC步骤边界。TTY总预算300秒，OpenRC的服务检查、终端重拉起和停止三步共用180秒；ARM首部GICv2预算120秒。成员截止同时受整组480秒（ARM600秒）约束，不给每个OpenRC步骤重新发放180秒。原步骤、成功标记和一次宿主启动保持。

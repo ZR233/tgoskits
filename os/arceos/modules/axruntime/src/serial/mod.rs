@@ -7,14 +7,17 @@
 mod control;
 mod ingress;
 mod log_mailbox;
+mod ordered_output;
 pub(crate) mod spsc;
 mod state;
 mod worker;
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, task::Wake, vec::Vec};
 use core::{
     fmt::{self, Write},
-    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    num::NonZeroU32,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+    task::Waker,
 };
 
 use ax_driver::serial::SerialDevice;
@@ -30,6 +33,7 @@ use self::{
     control::{ControlOp, ControlQueue},
     ingress::TxIngress,
     log_mailbox::{LogMailbox, LogRecordMeta},
+    ordered_output::OrderedOutput,
     spsc::{Consumer as SpscConsumer, Producer as SpscProducer},
     state::{SerialIrqLatch, SerialStatsAtomic},
     worker::SerialWorker,
@@ -39,11 +43,13 @@ use crate::{
     irq::FixedIrqWorkerSignal,
     task::{
         sched::{CpuId, CpuSet, FairMode, Nice, SchedulePolicy},
-        sync::{Mutex, SpinLock, WaitQueue},
+        sync::{Mutex, RawSpinLock, WaitQueue},
     },
 };
 
 const NO_ACTIVE_CONSOLE: usize = usize::MAX;
+#[cfg(feature = "fault-injection")]
+const DEFERRED_TEST_RECORD: &str = "SERIAL_DEFERRED_MAILBOX_RECORD";
 const IRQ_RX_CAPACITY: usize = 16_384;
 const SUBSCRIPTION_RX_CAPACITY: usize = 4_096;
 // A subscriber can be unable to run while all secondary CPUs publish their
@@ -63,6 +69,7 @@ const fn serial_worker_policy() -> SchedulePolicy {
 
 static SERIAL_RUNTIMES: OnceLock<Box<[SerialRuntimeHandle]>> = OnceLock::new();
 static LOG_MAILBOX: OnceLock<Arc<LogMailbox>> = OnceLock::new();
+// A committed owner survives an ordinary stop so the same worker may restart.
 static ACTIVE_CONSOLE: AtomicUsize = AtomicUsize::new(NO_ACTIVE_CONSOLE);
 
 const RUNTIME_DORMANT: u8 = 0;
@@ -113,9 +120,18 @@ impl RuntimeLifecycle {
     }
 }
 
+/// One raw UART receive item delivered without line-discipline processing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RxItem {
-    Byte { byte: u8, flag: RxFlag },
+    /// A received byte accompanied by its hardware line-status flag.
+    Byte {
+        /// The received byte.
+        byte: u8,
+        /// Line-status classification: normal, break, parity, or framing.
+        flag: RxFlag,
+    },
+    /// Marker indicating that one or more receive samples were lost to
+    /// receiver overrun.
     Overrun,
 }
 
@@ -153,10 +169,18 @@ impl RuntimeIrqBridge {
         self.register_retry.swap(false, Ordering::AcqRel)
     }
 
-    fn wait(&self) {
-        self.worker_signal
-            .wait()
-            .unwrap_or_else(|error| panic!("serial IRQ waiter could not quiesce: {error}"));
+    fn wait(&self, diagnostic_fallback: bool) -> bool {
+        // This timer is armed by the CPU-affine owner before sleeping. A
+        // producer cannot safely request it after an IPI transport failure.
+        // Only the active diagnostic console needs a one-second fallback;
+        // other ports keep their ordinary interrupt-only sleep.
+        let result = if diagnostic_fallback {
+            self.worker_signal
+                .wait_timeout(core::time::Duration::from_secs(1))
+        } else {
+            self.worker_signal.wait().map(|()| false)
+        };
+        result.unwrap_or_else(|error| panic!("serial IRQ waiter could not quiesce: {error}"))
     }
 }
 
@@ -215,14 +239,15 @@ struct RuntimeShared {
     index: usize,
     info: SerialDeviceInfo,
     owner_cpu: usize,
+    #[cfg(feature = "fault-injection")]
+    deferred_test_consumed: AtomicU8,
     polling: bool,
-    port: SpinLock<Box<dyn rdif_serial::UartPort>>,
+    port: RawSpinLock<Box<dyn rdif_serial::UartPort>>,
     register_gate: Arc<rdif_serial::UartRegisterGate<dyn rdif_serial::UartEmergencyTx>>,
     ingress: TxIngress,
     log_mailbox: Arc<LogMailbox>,
-    rx_subscription: SpinLock<Option<SpscConsumer<RxItem>>>,
-    log_subscription: SpinLock<Option<SpscConsumer<LogRecord>>>,
-    log_subscription_gate: SpinLock<()>,
+    rx_subscription: RawSpinLock<Option<SpscConsumer<RxItem>>>,
+    log_subscription_gate: RawSpinLock<OrderedOutput>,
     log_subscription_active: AtomicBool,
     log_subscription_dropped_records: AtomicUsize,
     log_subscription_dropped_bytes: AtomicUsize,
@@ -237,10 +262,61 @@ struct RuntimeShared {
     tty_output_lock: Mutex<()>,
     log_barriers: AtomicUsize,
     lifecycle: RuntimeLifecycle,
+    startup_baudrate: AtomicU32,
     irq_handle: OnceLock<ax_hal::irq::IrqHandle>,
 }
 
+struct ConsoleWake(Arc<RuntimeShared>);
+
+impl Wake for ConsoleWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.console_progress.notify_all();
+    }
+}
+
 impl RuntimeShared {
+    fn record_subscription_drop(&self, bytes: usize) {
+        self.log_subscription_dropped_records
+            .fetch_add(1, Ordering::Relaxed);
+        self.log_subscription_dropped_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn publish_log(
+        &self,
+        cpu: usize,
+        meta: LogRecordMeta,
+        args: fmt::Arguments<'_>,
+    ) -> log_mailbox::PublishOutcome {
+        // Format before acquiring the gate: formatting can itself log.
+        let Ok(record) = LogRecord::format(cpu, 0, meta, args) else {
+            return log_mailbox::PublishOutcome::dropped(0);
+        };
+        let mut route = self.log_subscription_gate.lock_irqsave();
+        if self.log_subscription_active.load(Ordering::Acquire) {
+            self.stats.observe_log_record(
+                record.cpu_id(),
+                record.timestamp_nanos(),
+                record.task_id().is_some(),
+                record.kind() == LogRecordKind::Log,
+                record.is_truncated(),
+            );
+            match route.push(record) {
+                Ok(()) => log_mailbox::PublishOutcome::queued(&record),
+                Err(bytes) => {
+                    self.record_subscription_drop(bytes);
+                    log_mailbox::PublishOutcome::dropped(bytes)
+                }
+            }
+        } else {
+            self.log_mailbox.publish_formatted(cpu, record)
+        }
+    }
+
     /// Runs one task-context register transaction with local IRQ delivery
     /// excluded and all cross-CPU aliases serialized by the UART gate.
     fn with_port<R>(&self, access: impl FnOnce(&mut dyn rdif_serial::UartPort) -> R) -> Option<R> {
@@ -335,8 +411,63 @@ pub struct SerialRuntimeHandle {
 }
 
 impl SerialRuntimeHandle {
+    /// Returns the baud rate recorded at the most recent successful start or adoption, if known.
+    pub fn startup_baudrate(&self) -> Option<NonZeroU32> {
+        NonZeroU32::new(self.shared.startup_baudrate.load(Ordering::Acquire))
+    }
+
+    /// Returns the number of hardware IRQ callbacks that serviced this UART.
+    pub fn handled_irq_count(&self) -> u64 {
+        self.shared.stats.handled_irq_count()
+    }
+
+    /// Returns the number of hardware IRQ callbacks reporting an RX source.
+    pub fn rx_irq_count(&self) -> u64 {
+        self.shared.stats.rx_irq_count()
+    }
+
+    /// Returns immutable discovery metadata for this UART.
     pub fn info(&self) -> &SerialDeviceInfo {
         &self.shared.info
+    }
+
+    /// Injects a diagnostic only after the real worker is blocked with an
+    /// attached IRQ waiter. No normal log/doorbell wake is generated.
+    #[cfg(feature = "fault-injection")]
+    pub fn publish_deferred_when_blocked_for_test(&self) -> Option<bool> {
+        if ACTIVE_CONSOLE.load(Ordering::Acquire) != self.shared.index
+            || self.shared.log_subscription_active.load(Ordering::Acquire)
+            || !self.shared.bridge.worker_signal.is_blocked_for_test()
+        {
+            return None;
+        }
+        self.shared
+            .deferred_test_consumed
+            .store(0, Ordering::Release);
+        try_publish_deferred_record(
+            ax_log::RecordMeta::log(),
+            format_args!("{DEFERRED_TEST_RECORD}"),
+        )
+        .map(|status| matches!(status, ax_log::PublishStatus::Published))
+    }
+
+    /// Checks whether all already-published logs have left the mailbox. After
+    /// this becomes true, task_output().wait_idle() can drain the current log
+    /// and UART before the test enters its no-notification observation window.
+    #[cfg(feature = "fault-injection")]
+    pub fn log_mailbox_empty_for_test(&self) -> bool {
+        !self.shared.log_mailbox.has_pending_for(self.shared.index)
+    }
+
+    /// Reports the real mailbox consumer's wake source: None before extraction,
+    /// Some(true) after a timeout, or Some(false) after another wake source.
+    #[cfg(feature = "fault-injection")]
+    pub fn deferred_record_consumed_after_timeout_for_test(&self) -> Option<bool> {
+        match self.shared.deferred_test_consumed.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        }
     }
 
     /// Leases the only RX subscription.
@@ -354,24 +485,29 @@ impl SerialRuntimeHandle {
 
     pub(crate) fn take_log_subscription(&self) -> Option<SerialLogSubscription> {
         self.shared.lifecycle.ensure_available().ok()?;
-        let _route = self.shared.log_subscription_gate.lock_irqsave();
+        let mut reader = self.shared.log_mailbox.reader();
+        let mut route = self.shared.log_subscription_gate.lock_irqsave();
         if self.shared.log_subscription_active.load(Ordering::Acquire) {
             return None;
         }
-        let mut available = self.shared.log_subscription.lock_irqsave();
-        let mut consumer = available.take()?;
-        consumer.clear();
+        route.clear();
         self.shared
             .log_subscription_dropped_records
             .store(0, Ordering::Release);
         self.shared
             .log_subscription_dropped_bytes
             .store(0, Ordering::Release);
+        // The publication gate excludes both ordinary log publishers and the
+        // UART worker. Transfer the old mailbox prefix before switching routes.
+        while let Some(record) = reader.take(self.shared.index) {
+            if let Err(bytes) = route.push(record.record) {
+                self.shared.record_subscription_drop(bytes);
+            }
+        }
         self.shared
             .log_subscription_active
             .store(true, Ordering::Release);
         Some(SerialLogSubscription {
-            consumer: SpinLock::new(Some(consumer)),
             shared: self.shared.clone(),
         })
     }
@@ -388,6 +524,12 @@ impl SerialRuntimeHandle {
         }
     }
 
+    /// Starts the UART with `config`, or succeeds without reconfiguring it if
+    /// it is already running.
+    ///
+    /// This task-context call waits for the UART worker. It fails if the
+    /// runtime has failed closed, the port is reserved by the early console
+    /// owner, or starting the port with `config` fails.
     pub fn start(&self, config: Config) -> RuntimeResult {
         self.shared.lifecycle.ensure_available()?;
         self.shared
@@ -395,17 +537,23 @@ impl SerialRuntimeHandle {
             .submit(ControlOp::Start(config), || self.shared.bridge.notify())
     }
 
+    /// Stops the UART, disables its IRQ, and discards queued transmit work and
+    /// worker-pending receive samples.
+    ///
+    /// Stopping an already dormant runtime succeeds as a no-op.
+    /// The runtime remains reusable for a later [`Self::start`] unless it has
+    /// permanently failed closed.
     pub fn shutdown(&self) -> RuntimeResult {
-        let result = self
-            .shared
+        self.shared
             .control
-            .submit(ControlOp::Shutdown, || self.shared.bridge.notify());
-        if result.is_ok() {
-            deactivate_console(&self.shared);
-        }
-        result
+            .submit(ControlOp::Shutdown, || self.shared.bridge.notify())
     }
 
+    /// Applies a new configuration to the running UART.
+    ///
+    /// The operation pauses new log extraction, waits for any in-progress
+    /// record to finish, and then reconfigures the port. It fails if the port
+    /// is not running or the driver rejects the requested settings.
     pub fn set_config(&self, config: Config) -> RuntimeResult {
         self.output_barrier()?.set_config(config)
     }
@@ -438,7 +586,8 @@ impl SerialRuntimeHandle {
     }
 
     /// Permanently rejects task, IRQ-consumer, and per-port use after a
-    /// selected console handoff becomes untrustworthy.
+    /// selected console handoff becomes untrustworthy or terminal boot handoff
+    /// reserves its emergency endpoint before entering the next kernel.
     pub(crate) fn fail_console_closed(&self) {
         self.shared.fail_closed();
     }
@@ -603,13 +752,42 @@ pub struct SerialRxSubscription {
 
 /// Internal complete-record consumer re-exported through `ax_runtime::console`.
 pub(crate) struct SerialLogSubscription {
-    consumer: SpinLock<Option<SpscConsumer<LogRecord>>>,
     shared: Arc<RuntimeShared>,
 }
 
 impl SerialLogSubscription {
+    pub(crate) fn event_waker(&self) -> Waker {
+        Waker::from(Arc::new(ConsoleWake(self.shared.clone())))
+    }
+
+    pub(crate) fn wait_readable_until(&self, ready: impl Fn() -> bool) -> RuntimeResult {
+        self.shared.ensure_started()?;
+        self.shared.console_progress.wait_until(|| {
+            ready()
+                || self.has_pending()
+                || !self.shared.log_subscription_active.load(Ordering::Acquire)
+                || !self.shared.started()
+        });
+        self.shared.ensure_started()?;
+        if !self.shared.log_subscription_active.load(Ordering::Acquire) {
+            return Err(RuntimeError::SerialNotStarted);
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_read(&self) -> Option<LogRecord> {
-        self.consumer.lock_irqsave().as_mut()?.pop()
+        self.shared.log_subscription_gate.lock_irqsave().pop()
+    }
+
+    pub(crate) fn write_output(&self, tag: u128, bytes: &[u8]) -> RuntimeResult {
+        self.shared.ensure_started()?;
+        self.shared
+            .log_subscription_gate
+            .lock_irqsave()
+            .write(tag, bytes)
+            .map_err(|_| RuntimeError::WouldBlock)?;
+        self.shared.bridge.notify();
+        Ok(())
     }
 
     pub(crate) fn dropped(&self) -> (usize, usize) {
@@ -640,32 +818,18 @@ impl SerialLogSubscription {
             .log_subscription_dropped_records
             .load(Ordering::Acquire)
             != 0
-            || self
-                .consumer
-                .lock_irqsave()
-                .as_ref()
-                .is_some_and(|consumer| !consumer.is_empty())
+            || !self.shared.log_subscription_gate.lock_irqsave().is_empty()
     }
 }
 
 impl Drop for SerialLogSubscription {
     fn drop(&mut self) {
-        let _route = self.shared.log_subscription_gate.lock_irqsave();
+        let mut route = self.shared.log_subscription_gate.lock_irqsave();
         self.shared
             .log_subscription_active
             .store(false, Ordering::Release);
-        let Some(mut consumer) = self.consumer.get_mut().take() else {
-            return;
-        };
-        consumer.clear();
-        let mut available = self.shared.log_subscription.lock_irqsave();
-        debug_assert!(
-            available.is_none(),
-            "serial runtime cannot have two log consumers"
-        );
-        if available.is_none() {
-            *available = Some(consumer);
-        }
+        route.clear();
+        drop(route);
         self.shared.console_progress.notify_all();
         self.shared.bridge.notify();
     }
@@ -678,6 +842,12 @@ pub struct SerialTaskOutput {
 }
 
 impl SerialTaskOutput {
+    /// Attempts to submit raw bytes without blocking.
+    ///
+    /// Returns the number of bytes accepted, which may be less than
+    /// `bytes.len()`, or `WouldBlock` if the output lock or bounded queue has
+    /// no capacity. No CR/LF translation is performed. Returns an error if the
+    /// runtime has stopped or failed closed.
     pub fn try_write(&self, bytes: &[u8]) -> RuntimeResult<usize> {
         let Some(_output) = self.shared.tty_output_lock.try_lock() else {
             return Err(RuntimeError::WouldBlock);
@@ -688,6 +858,10 @@ impl SerialTaskOutput {
         .try_write(bytes)
     }
 
+    /// Writes every raw byte without CR/LF translation, sleeping while the
+    /// bounded transmit ring is full.
+    ///
+    /// Returns the number of bytes accepted or an error if the runtime stops.
     pub fn write_all(&self, bytes: &[u8]) -> RuntimeResult<usize> {
         let _output = self.shared.tty_output_lock.lock();
         SerialTxSender {
@@ -696,6 +870,11 @@ impl SerialTaskOutput {
         .write_all(bytes)
     }
 
+    /// Writes every byte after expanding each line feed (`\n`) to CRLF
+    /// (`\r\n`), sleeping while the bounded transmit ring is full.
+    ///
+    /// Returns the number of input bytes consumed, or an error if the runtime
+    /// stops.
     pub fn write_text_all(&self, bytes: &[u8]) -> RuntimeResult<usize> {
         let _output = self.shared.tty_output_lock.lock();
         SerialTxSender {
@@ -704,6 +883,10 @@ impl SerialTaskOutput {
         .write_text_all(bytes)
     }
 
+    /// Formats `args` with LF-to-CRLF translation and writes the complete
+    /// result, blocking as needed.
+    ///
+    /// Returns `fmt::Error` if the runtime stops while the text is written.
     pub fn write_fmt(&self, args: fmt::Arguments<'_>) -> fmt::Result {
         let _output = self.shared.tty_output_lock.lock();
         let mut writer = ActiveConsoleWriter {
@@ -714,11 +897,23 @@ impl SerialTaskOutput {
         writer.write_fmt(args)
     }
 
+    /// Waits for queued TTY bytes, records already assigned to this UART, and
+    /// UART hardware to become idle.
+    ///
+    /// The exclusive output lock prevents task writers from racing the drain;
+    /// writes submitted after this call returns are not covered.
+    ///
+    /// Returns an error if the runtime is stopped or failed closed.
     pub fn wait_idle(&self) -> RuntimeResult {
         let _output = self.shared.tty_output_lock.lock();
         SerialOutputBarrier::new(self.shared.clone()).wait_idle()
     }
 
+    /// Discards queued transmit data and asks the UART driver to drop
+    /// in-progress transmit state where supported.
+    ///
+    /// Returns `OperationNotSupported` if the driver cannot discard transmit
+    /// state, or a runtime error if the port is stopped or failed closed.
     pub fn discard_pending(&self) -> RuntimeResult {
         let _output = self.shared.tty_output_lock.lock();
         self.shared.ensure_started()?;
@@ -727,6 +922,13 @@ impl SerialTaskOutput {
             .submit(ControlOp::DiscardTx, || self.shared.bridge.notify())
     }
 
+    /// Runs an exclusive output transaction while holding the task output lock.
+    ///
+    /// If `drain` is set, first waits for queued output and hardware to become
+    /// idle. The optional configuration is then applied, and `publish` runs
+    /// while the output lock is still held so no task writer can interleave.
+    /// Returns the first drain or configuration error without calling
+    /// `publish`.
     pub fn reconfigure(
         &self,
         config: Option<Config>,
@@ -745,12 +947,41 @@ impl SerialTaskOutput {
         Ok(())
     }
 
+    /// Returns the poll set notified when output space becomes available or
+    /// the runtime reports hangup or error events.
     pub fn poll_source(&self) -> Arc<PollSet> {
         self.shared.tx_source.clone()
     }
 }
 
 impl SerialRxSubscription {
+    pub(crate) fn event_waker(&self) -> Waker {
+        Waker::from(Arc::new(ConsoleWake(self.shared.clone())))
+    }
+
+    pub(crate) fn wait_console_event_until(
+        &self,
+        logs: Option<&SerialLogSubscription>,
+        ready: impl Fn() -> bool,
+    ) -> RuntimeResult {
+        if logs.is_some_and(|logs| !Arc::ptr_eq(&self.shared, &logs.shared)) {
+            return Err(RuntimeError::OperationNotSupported);
+        }
+        self.shared.ensure_started()?;
+        self.shared.console_progress.wait_until(|| {
+            ready()
+                || self.has_pending()
+                || logs.is_some_and(SerialLogSubscription::has_pending)
+                || !self.shared.started()
+        });
+        self.shared.ensure_started()
+    }
+
+    /// Non-blockingly drains up to `out.len()` buffered receive items.
+    ///
+    /// Returns the number of items copied and notifies the worker that queue
+    /// space may have become available. No CR/LF or terminal translation is
+    /// performed.
     pub fn drain(&self, out: &mut [RxItem]) -> usize {
         let count = self
             .consumer
@@ -779,6 +1010,10 @@ impl SerialRxSubscription {
             .ok_or(RuntimeError::SerialNotStarted)
     }
 
+    /// Discards buffered receive items and asks the worker to clear hardware
+    /// and IRQ-latched receive sources.
+    ///
+    /// Returns an error if the UART runtime is stopped or failed closed.
     pub fn discard_pending(&self) -> RuntimeResult {
         self.shared.ensure_started()?;
         self.clear_pending();
@@ -790,6 +1025,8 @@ impl SerialRxSubscription {
         result
     }
 
+    /// Returns the poll set notified with input readiness and runtime
+    /// hangup/error events.
     pub fn poll_source(&self) -> Arc<PollSet> {
         self.shared.rx_source.clone()
     }
@@ -844,6 +1081,9 @@ fn notify_drained_space(count: usize, notify_space: impl FnOnce()) {
     }
 }
 
+/// Returns all initialized UART runtime handles in discovery order.
+///
+/// Returns an empty slice before serial initialization has completed.
 pub fn runtimes() -> &'static [SerialRuntimeHandle] {
     SERIAL_RUNTIMES.get().map_or(&[], Box::as_ref)
 }
@@ -895,20 +1135,19 @@ fn build_runtime(
         Arc::from(register_gate);
     let (irq_rx_producer, irq_rx_consumer) = spsc::channel(IRQ_RX_CAPACITY);
     let (rx_output_producer, rx_output_consumer) = spsc::channel(SUBSCRIPTION_RX_CAPACITY);
-    let (log_subscription_producer, log_subscription_consumer) =
-        spsc::channel(LOG_SUBSCRIPTION_CAPACITY);
     let shared = Arc::new(RuntimeShared {
         index,
         info,
         owner_cpu: primary_cpu,
+        #[cfg(feature = "fault-injection")]
+        deferred_test_consumed: AtomicU8::new(0),
         polling,
-        port: SpinLock::new(port),
+        port: RawSpinLock::new(port),
         register_gate: register_gate.clone(),
         ingress: TxIngress::new(),
         log_mailbox,
-        rx_subscription: SpinLock::new(Some(rx_output_consumer)),
-        log_subscription: SpinLock::new(Some(log_subscription_consumer)),
-        log_subscription_gate: SpinLock::new(()),
+        rx_subscription: RawSpinLock::new(Some(rx_output_consumer)),
+        log_subscription_gate: RawSpinLock::new(OrderedOutput::new(LOG_SUBSCRIPTION_CAPACITY)),
         log_subscription_active: AtomicBool::new(false),
         log_subscription_dropped_records: AtomicUsize::new(0),
         log_subscription_dropped_bytes: AtomicUsize::new(0),
@@ -923,15 +1162,11 @@ fn build_runtime(
         tty_output_lock: Mutex::new(()),
         log_barriers: AtomicUsize::new(0),
         lifecycle: RuntimeLifecycle::new(),
+        startup_baudrate: AtomicU32::new(0),
         irq_handle: OnceLock::new(),
     });
 
-    let worker = SerialWorker::new(
-        shared.clone(),
-        irq_rx_consumer,
-        rx_output_producer,
-        log_subscription_producer,
-    );
+    let worker = SerialWorker::new(shared.clone(), irq_rx_consumer, rx_output_producer);
     let owner_cpu =
         u32::try_from(primary_cpu).map_err(|_| RuntimeError::InvalidCpu { cpu: primary_cpu })?;
     let mut affinity = CpuSet::empty(ax_hal::cpu_num());
@@ -990,20 +1225,18 @@ fn build_runtime(
         ));
     }
 
-    crate::thread::spawn_raw_with_policy_and_affinity(
-        move || worker.run(),
-        alloc::format!("serial{index}-maint"),
-        crate::thread::default_task_stack_size(),
-        serial_worker_policy(),
-        affinity,
-    )
-    .map_err(|error| {
-        warn!(
-            "failed to start serial maintenance worker for {}: {error}",
-            shared.info.name
-        );
-        RuntimeError::from(error)
-    })?;
+    crate::thread::builder(alloc::format!("serial{index}-maint"))
+        .stack_size(crate::thread::default_task_stack_size())
+        .policy(serial_worker_policy())
+        .affinity(affinity)
+        .spawn(move || worker.run())
+        .map_err(|error| {
+            warn!(
+                "failed to start serial maintenance worker for {}: {error}",
+                shared.info.name
+            );
+            RuntimeError::from(error)
+        })?;
     if let Some(registration) = pending_irq_registration {
         registration.commit();
     }
@@ -1019,6 +1252,7 @@ fn serial_irq_request(
     primary_cpu: usize,
 ) -> ax_hal::irq::IrqRequest {
     request
+        .hard_handler()
         .share_mode(ax_hal::irq::ShareMode::Shared)
         .affinity(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(
             primary_cpu,
@@ -1065,8 +1299,41 @@ pub(crate) fn try_publish_record(
     meta: ax_log::RecordMeta,
     args: fmt::Arguments<'_>,
 ) -> Option<ax_log::PublishStatus> {
+    publish_record(meta, args, true)
+}
+
+/// Queues a bounded diagnostic without waking the serial worker or sending IPI.
+///
+/// Used when notification transport itself has failed. The record is consumed
+/// by the active console's owner at its next local timeout, even with no other
+/// serial events. No console or a full mailbox may drop it.
+/// Unlike emergency output, this does not take permanent ownership of the UART.
+#[cfg(any(
+    test,
+    feature = "fault-injection",
+    all(
+        feature = "uspace",
+        not(feature = "host-test"),
+        any(feature = "ipi", feature = "wake-ipi")
+    )
+))]
+pub(crate) fn try_publish_deferred_record(
+    meta: ax_log::RecordMeta,
+    args: fmt::Arguments<'_>,
+) -> Option<ax_log::PublishStatus> {
+    publish_record(meta, args, false)
+}
+
+fn publish_record(
+    meta: ax_log::RecordMeta,
+    args: fmt::Arguments<'_>,
+    wake_worker: bool,
+) -> Option<ax_log::PublishStatus> {
     let index = ACTIVE_CONSOLE.load(Ordering::Acquire);
     let runtime = runtimes().get(index)?;
+    if !runtime.shared.started() {
+        return Some(ax_log::PublishStatus::Dropped);
+    }
     let guard = ax_task::sync::PreemptIrqSaveGuard::new();
     // SAFETY: `guard` prevents task migration and local IRQ re-entry for the
     // whole callback; runtime CPU-local state is installed before handoff.
@@ -1082,10 +1349,7 @@ pub(crate) fn try_publish_record(
                 ax_log::RecordKind::Log => LogRecordMeta::log(timestamp_nanos, task_id),
             };
             (
-                runtime
-                    .shared
-                    .log_mailbox
-                    .try_publish(cpu_id, record_meta, args),
+                runtime.shared.publish_log(cpu_id, record_meta, args),
                 runtime.shared.log_mailbox.wake_ready(cpu_id),
             )
         })
@@ -1104,6 +1368,7 @@ pub(crate) fn try_publish_record(
         outcome.published(),
         ax_hal::irq::in_irq_context(),
         log_wake_ready,
+        wake_worker,
     ) {
         RecordWakeContext::Interrupt => {
             runtime.shared.bridge.notify();
@@ -1133,8 +1398,9 @@ const fn record_wake_context(
     published: bool,
     in_irq_context: bool,
     log_wake_ready: bool,
+    wake_worker: bool,
 ) -> RecordWakeContext {
-    if !published || !log_wake_ready {
+    if !wake_worker || !published || !log_wake_ready {
         RecordWakeContext::None
     } else if in_irq_context {
         RecordWakeContext::Interrupt
@@ -1147,6 +1413,9 @@ const fn record_wake_context(
 pub(crate) fn emergency_write(args: fmt::Arguments<'_>) -> Option<usize> {
     let index = ACTIVE_CONSOLE.load(Ordering::Acquire);
     let runtime = runtimes().get(index)?;
+    if runtime.shared.ensure_started() == Err(RuntimeError::SerialNotStarted) {
+        return Some(0);
+    }
     let Some(_formatting) = EmergencyFormatting::try_enter() else {
         runtime.shared.stats.add_log_dropped_records(1);
         return Some(0);
@@ -1237,21 +1506,6 @@ impl<E: rdif_serial::UartEmergencyTx + ?Sized> Write for EmergencyWriter<'_, E> 
         self.write_all_blocking(remaining);
         self.source_written = self.source_written.saturating_add(text.len());
         Ok(())
-    }
-}
-
-fn deactivate_console(shared: &RuntimeShared) {
-    if ACTIVE_CONSOLE
-        .compare_exchange(
-            shared.index,
-            NO_ACTIVE_CONSOLE,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok()
-    {
-        shared.log_mailbox.release(shared.index);
-        shared.bridge.notify();
     }
 }
 
@@ -1541,19 +1795,19 @@ mod tests {
     #[test]
     fn early_secondary_log_does_not_wake_before_log_wake_ready() {
         assert_eq!(
-            record_wake_context(true, false, false),
+            record_wake_context(true, false, false, true),
             RecordWakeContext::None
         );
         assert_eq!(
-            record_wake_context(true, false, true),
+            record_wake_context(true, false, true, true),
             RecordWakeContext::Task
         );
         assert_eq!(
-            record_wake_context(true, true, false),
+            record_wake_context(true, true, false, true),
             RecordWakeContext::None
         );
         assert_eq!(
-            record_wake_context(true, true, true),
+            record_wake_context(true, true, true, true),
             RecordWakeContext::Interrupt
         );
     }
@@ -1571,7 +1825,7 @@ mod tests {
         );
         assert!(early.published());
         assert_eq!(
-            record_wake_context(early.published(), false, mailbox.wake_ready(1)),
+            record_wake_context(early.published(), false, mailbox.wake_ready(1), true),
             RecordWakeContext::None
         );
 
@@ -1583,9 +1837,27 @@ mod tests {
         );
         assert!(ready.published());
         assert_eq!(
-            record_wake_context(ready.published(), false, mailbox.wake_ready(1)),
+            record_wake_context(ready.published(), false, mailbox.wake_ready(1), true),
             RecordWakeContext::Task
         );
+
+        let deferred = mailbox.try_publish(
+            1,
+            LogRecordMeta::log(3, Some(8)),
+            format_args!("IPI delivery failed\n"),
+        );
+        assert!(deferred.published());
+        for in_irq_context in [false, true] {
+            assert_eq!(
+                record_wake_context(
+                    deferred.published(),
+                    in_irq_context,
+                    mailbox.wake_ready(1),
+                    false,
+                ),
+                RecordWakeContext::None,
+            );
+        }
 
         let mut reader = mailbox.reader();
         assert!(
@@ -1597,6 +1869,11 @@ mod tests {
             reader
                 .take(OWNER)
                 .is_some_and(|record| record.record.bytes().ends_with(b"secondary init OK\r\n"))
+        );
+        assert!(
+            reader
+                .take(OWNER)
+                .is_some_and(|record| record.record.bytes().ends_with(b"IPI delivery failed\r\n"))
         );
         assert!(reader.take(OWNER).is_none());
     }

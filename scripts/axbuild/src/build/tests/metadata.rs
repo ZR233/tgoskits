@@ -2,70 +2,78 @@ use super::*;
 
 #[test]
 fn rejects_legacy_and_removed_platform_features() {
-    for feature in ["axstd", "axstd/net", "plat-dyn", "ax-std/plat-dyn"] {
-        let info = BuildInfo {
+    for feature in [
+        "axstd",
+        "axstd/net",
+        "plat-dyn",
+        "ax-std/plat-dyn",
+        "stack-guard-page",
+        "ax-std/stack-protector",
+        "ax-runtime/stack-guard-page",
+        "ax-libc/stack-guard-page",
+        "axlibc/stack-protector",
+        "starry-kernel/stack-protector",
+    ] {
+        let info = CommonConfig {
             features: vec![feature.to_string()],
-            ..BuildInfo::default()
+            ..CommonConfig::default()
         };
 
         assert!(
-            info.validate_features().is_err(),
+            validate_features(&info).is_err(),
             "{feature} must be rejected"
         );
     }
 }
 
 #[test]
-fn std_build_maps_arceos_features_to_ax_std_dependency() {
-    let mut info = BuildInfo {
-        features: vec![
-            "ax-std".to_string(),
-            "lockdep".to_string(),
-            "ax-std/smp".to_string(),
-        ],
-        ..BuildInfo::default()
+fn removed_stack_hardening_features_explain_paging_migration() {
+    let common = CommonConfig {
+        features: vec!["ax-std/stack-protector".to_string()],
+        ..CommonConfig::default()
     };
+    let error = validate_features(&common).unwrap_err();
 
-    info.resolve_std_features();
-    pass_std_build_nested_features(
-        &mut info.features,
-        &[],
-        &[
-            "lockdep".to_string(),
-            "smp".to_string(),
-            "std-compat".to_string(),
-        ],
-    );
-
-    assert!(info.features.contains(&"ax-std/lockdep".to_string()));
-    assert!(info.features.contains(&"ax-std/smp".to_string()));
-    assert!(!info.features.contains(&"lockdep".to_string()));
+    assert!(error.to_string().contains("canonical `paging`"));
 }
 
 #[test]
-fn makefile_features_use_ax_std_dependency_for_std_build() {
-    let mut info = BuildInfo {
-        features: Vec::new(),
-        ..BuildInfo::default()
-    };
-
-    apply_makefile_features(&mut info, &[String::from("lockdep")]).unwrap();
-
-    info.resolve_std_features();
-    pass_std_build_nested_features(
-        &mut info.features,
-        &[],
-        &["lockdep".to_string(), "std-compat".to_string()],
-    );
-
-    assert!(info.features.contains(&"ax-std/lockdep".to_string()));
-}
-
-#[test]
-fn unknown_ax_hal_features_are_not_platforms() {
+fn stack_hardening_features_are_absent_from_public_package_graph() {
     let metadata = repo_metadata();
+    let packages = [
+        "ax-runtime",
+        "ax-std",
+        "ax-libc",
+        "starry-kernel",
+        "starryos",
+        "axvisor",
+    ];
+    let removed = ["stack-guard-page", "stack-protector"];
 
-    for feature in ["ax-hal/not-a-platform", "ax-hal/qemu-board"] {
-        assert_eq!(ax_hal_platform_feature_name(feature, Some(&metadata)), None);
+    for package_name in packages {
+        let package = metadata
+            .packages
+            .iter()
+            .find(|package| package.name == package_name)
+            .unwrap_or_else(|| panic!("workspace package {package_name} is missing"));
+        for feature in &removed {
+            assert!(
+                !package.features.contains_key(*feature),
+                "{package_name}/{feature}"
+            );
+        }
+        for dependency in &package.dependencies {
+            for feature in &removed {
+                assert!(
+                    !dependency
+                        .features
+                        .iter()
+                        .any(|candidate| candidate == feature),
+                    "{package_name} forwards removed {}/{}",
+                    dependency.name,
+                    feature
+                );
+            }
+        }
     }
 }

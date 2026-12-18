@@ -5,12 +5,17 @@
 <div align="center">
 
 [![Build & Test](https://github.com/rcore-os/tgoskits/actions/workflows/ci.yml/badge.svg)](https://github.com/rcore-os/tgoskits/actions/workflows/ci.yml)
+[![Nightly Benchmarks](https://img.shields.io/badge/nightly-benchmarks-blueviolet.svg)](https://rcore-os.cn/tgoskits/benchmark/)
 [![Rust](https://img.shields.io/badge/edition-2024-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 </div>
 
 English | [中文](README_CN.md)
+
+## Quick start
+
+For Studio, remote workspaces, test discovery, experiment configuration, QEMU runs, or physical-board tests, use the `hardware-adaptation` skill and describe the target system, architecture, board, and acceptance goal. You can also open the [AI Agent guide](https://rcore-os.cn/tgoskits/agent) and copy its prompt.
 
 ## 1. Introduction
 
@@ -24,14 +29,23 @@ TGOSKits brings multiple standalone subprojects into the root repository through
 
 ```text
 tgoskits/
+├── apps/                      # ArceOS and StarryOS application packages
+├── benchmarks/                # benchmark suites and reports
+├── bootloader/                # UEFI and platform bootloaders
 ├── components/                # reusable component crates
+├── container/                 # CI and development container images
+├── drivers/                   # reusable drivers and driver subsystems
+├── fs/                        # filesystem crates
+├── memory/                    # memory-management crates
+├── net/                       # networking crates
 ├── os/
 │   ├── arceos/                # ArceOS modular kernel
 │   ├── StarryOS/              # StarryOS Linux-compatible OS
 │   └── axvisor/               # Axvisor Type-I Hypervisor
-├── platform/                  # platform and board support crates
-├── drivers/                   # reusable drivers and driver subsystems
+├── platforms/                 # platform and board support crates
 ├── test-suit/                 # system-level test cases
+├── tools/                     # repository and development tools
+├── virtualization/            # virtualization support crates
 ├── xtask/                     # unified root command entry
 ├── scripts/                   # repository maintenance, test, and sync scripts
 └── docs/                      # Docusaurus documentation site
@@ -93,18 +107,18 @@ cargo xtask starry qemu --arch aarch64
 cargo xtask axvisor qemu --arch aarch64
 ```
 
-If you only want the shortest path to a successful run, start with the default ArceOS Hello World app. Pass `--package arceos-shell` when you specifically need the interactive Shell. For more systems, architecture combinations, and QEMU options, see the [quick start overview](https://rcore-os.cn/tgoskits/docs/quickstart/overview) and [run and QEMU](https://rcore-os.cn/tgoskits/docs/build/run).
+If you only want the shortest path to a successful run, start with the default ArceOS Hello World app. Pass `--package arceos-shell` when you specifically need the interactive Shell. For more systems, architecture combinations, and QEMU options, see the [quick start overview](https://rcore-os.cn/tgoskits/docs/quickstart/overview) and the [command reference](https://rcore-os.cn/tgoskits/docs/build/commands).
 
 ## 4. Contributing
 
-Issues and pull requests are welcome. A typical workflow is:
+Contributions through issues and pull requests should follow these rules:
 
-1. Read [repository structure and collaboration](https://rcore-os.cn/tgoskits/docs/contributing/repo).
-2. Create a feature branch from `dev`.
-3. Run the relevant `cargo xtask` build, test, or clippy checks after making changes.
-4. Open a PR and describe the change scope, validation, and impact.
+1. Open a PR directly for a small, clearly scoped bug fix. If you only want to report a bug, open an issue. For a larger fix or a new feature, discuss and agree on the approach in an issue before implementing it or opening a PR.
+2. Develop from `dev`.
+3. Include "current problem", "proposed changes", and "validation" in the PR body. For bug fixes, describe the trigger, impact, and reproduction or regression evidence.
+4. Run the checks needed for the change and record actual results and any unverified scope in the PR.
 
-For a full development example, documentation contribution, and rootfs maintenance notes, see the [contribution docs](https://rcore-os.cn/tgoskits/docs/contributing/demo). Use [GitHub Issues](https://github.com/rcore-os/tgoskits/issues) for feedback and [GitHub Pull Requests](https://github.com/rcore-os/tgoskits/pulls) for patches.
+See the [contribution guide](./docs/community/contributing.md) for reporting issues, preparing changes, and following up on PR reviews.
 
 ## 5. License
 

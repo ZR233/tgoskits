@@ -237,14 +237,16 @@ impl TaskSystem {
             });
             if record
                 .callbacks
-                .prepare_exit(record.extension.is_some())
+                .prepare_exit(record.extension.is_some() || record.core.execution.is_some())
                 .is_err()
             {
                 task_runtime::fatal_invariant(0x4558_0003, exiting.as_u64() as usize);
             }
             state.queue_exited_thread(exiting);
         }
-        self.root_domain.lock().release_deadline(held_reservation);
+        self.domain_of_thread(exited_core.sched())
+            .lock()
+            .release_deadline(held_reservation);
         exited_core.notify_affinity_waiters();
         drop(permit);
         self.finish_owner_selection(

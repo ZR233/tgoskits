@@ -14,7 +14,7 @@ use std::{
 use axvm_types::InterruptTriggerMode;
 use riscv_vplic::{PLIC_NUM_SOURCES, VPlicGlobal};
 
-use super::DeferredVcpuKick;
+use super::RunKickBinding;
 use crate::{
     AxVmError, AxVmResult, ThreadHandle, ax_err, host::task::IrqNotification, sync::MutexExt,
 };
@@ -47,7 +47,7 @@ impl PhysicalIrqBridge {
     pub(super) fn new(
         vm_id: usize,
         vplic: Arc<VPlicGlobal>,
-        kick: Arc<DeferredVcpuKick>,
+        kick: Arc<RunKickBinding>,
         vcpu_count: usize,
         routes: &[crate::config::PassthroughInterrupt],
         target_cpu: usize,
@@ -183,16 +183,12 @@ impl PhysicalIrqBridge {
     fn start_worker(self: &Arc<Self>) -> AxVmResult {
         self.shared.stopping.store(false, Ordering::Release);
         let bridge = self.clone();
-        let worker = unsafe {
+        let worker = {
             // SAFETY: no OS extension or affinity capability is transferred;
             // the worker closure and bridge reference move exactly once.
-            crate::host::task::spawn_thread_with_extension_and_affinity(
-                move || bridge.run_worker(),
-                std::format!("VM[{}]-plic-physical", self.shared.vm_id),
-                PHYSICAL_IRQ_WORKER_STACK_SIZE,
-                None,
-                None,
-            )
+            crate::host::task::builder(std::format!("VM[{}]-plic-physical", self.shared.vm_id))
+                .stack_size(PHYSICAL_IRQ_WORKER_STACK_SIZE)
+                .spawn(move || bridge.run_worker())
         }
         .map_err(|error| AxVmError::host("start RISC-V physical IRQ worker", error))?;
         *self.worker.lock_unpoisoned() = Some(worker);
@@ -240,7 +236,7 @@ impl PhysicalIrqBridge {
         self.shared.notify.notify();
         let worker = self.worker.lock_unpoisoned().take();
         worker
-            .map_or(Ok(0), crate::host::task::join_thread)
+            .map_or(Ok(0), |worker| worker.join())
             .map(|_exit_code| ())
             .map_err(|error| AxVmError::host("join RISC-V physical IRQ worker", error))
     }
@@ -295,7 +291,7 @@ impl Drop for PhysicalIrqBridge {
 struct PhysicalBridgeShared {
     vm_id: usize,
     vplic: Arc<VPlicGlobal>,
-    kick: Arc<DeferredVcpuKick>,
+    kick: Arc<RunKickBinding>,
     vcpu_count: usize,
     notify: IrqNotification,
     stopping: AtomicBool,
@@ -360,10 +356,10 @@ impl PhysicalSourceBinding {
             return;
         }
         for vcpu_id in 0..self.shared.vcpu_count {
-            if let Err(error) = self.shared.kick.publish_from_irq(vcpu_id) {
+            // The vPLIC pending state is visible before this task-context wake.
+            if let Err(error) = self.shared.kick.kick(vcpu_id) {
                 warn!(
-                    "VM[{}] failed to publish physical PLIC source {} wake for vCPU {vcpu_id}: \
-                     {error:?}",
+                    "VM[{}] failed to wake vCPU {vcpu_id} for physical PLIC source {}: {error:?}",
                     self.shared.vm_id, self.source
                 );
             }
@@ -498,7 +494,7 @@ mod tests {
         PhysicalIrqBridge::new(
             7,
             vplic,
-            DeferredVcpuKick::new(7),
+            Arc::new(RunKickBinding::new()),
             1,
             &[crate::config::PassthroughInterrupt { source: 8, trigger }],
             0,

@@ -1,78 +1,44 @@
 use std::{
+    collections::HashMap,
     fs,
-    io::{Read, Write},
-    net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command as StdCommand, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
-    time::{Duration, Instant},
+    process::Command as StdCommand,
 };
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use clap::{Args, Subcommand};
-use ostool::ovmf::Arch;
 
 use crate::support::{ovmf::OvmfFirmware, process::ProcessExt};
 
-const AXLOADER_PACKAGE: &str = "axloader";
-const AXLOADER_BIN: &str = "axloader";
-const DEFAULT_UEFI_TARGET: &str = "x86_64-unknown-uefi";
-const HTTP_SMOKE_BOOT_TIMEOUT: Duration = Duration::from_secs(240);
-const HTTP_SMOKE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
-const HTTP_SMOKE_MAX_ATTEMPTS: usize = 2;
-const HTTP_SMOKE_SERIAL_READY_DELAY: Duration = Duration::from_millis(50);
-const HTTP_SMOKE_SERIAL_BYTE_DELAY: Duration = Duration::from_millis(2);
-const QEMU_HOST_GATEWAY: &str = "10.0.2.2";
+mod esp_qemu;
 
-#[derive(Clone, Copy)]
-struct LoaderSmokeTarget {
-    arch: &'static str,
-    ovmf_arch: Arch,
-    efi_output_file: &'static str,
-    qemu_program: &'static str,
-    qemu_args: fn(&Path, &Path) -> Vec<String>,
-    kernel_elf: fn() -> Vec<u8>,
-}
-
-struct SmokeAttemptContext<'a> {
-    workspace_root: &'a Path,
-    target: &'a str,
-    smoke_target: LoaderSmokeTarget,
-    firmware: &'a Path,
-    kernel: &'a [u8],
-}
-
-struct SmokeAttemptProgress {
-    deadline: Instant,
-    boot_sent: bool,
-}
-
-impl SmokeAttemptProgress {
-    fn waiting_for_ready(started: Instant) -> Self {
-        Self {
-            deadline: started + HTTP_SMOKE_BOOT_TIMEOUT,
-            boot_sent: false,
-        }
-    }
-
-    fn mark_boot_sent(&mut self, sent_at: Instant) {
-        self.boot_sent = true;
-        self.deadline = sent_at + HTTP_SMOKE_TRANSFER_TIMEOUT;
-    }
-
-    fn boot_sent(&self) -> bool {
-        self.boot_sent
-    }
-
-    fn expired_at(&self, now: Instant) -> bool {
-        now >= self.deadline
-    }
-}
+pub(crate) const AXLOADER_PACKAGE: &str = "axloader";
+pub(crate) const AXLOADER_BIN: &str = "axloader";
+pub(crate) const LAUNCHER_BIN: &str = "axloader-launcher";
+pub(crate) const DEFAULT_UEFI_TARGET: &str = "x86_64-unknown-uefi";
+pub(crate) const LOONGARCH64_UEFI_TARGET: &str = "loongarch64-unknown-uefi";
+const LOONGARCH64_ARCEOS_EFI_TARGET: &str = "loongarch64-unknown-none-softfloat";
+const RISCV64_UEFI_TARGET: &str = "riscv64-unknown-uefi";
+const PE_MACHINE_RISCV64: u16 = 0x5064;
+const ELF_MACHINE_RISCV64: u16 = 243;
+const PE_MACHINE_X86_64: u16 = 0x8664;
+const PE_MACHINE_LOONGARCH64: u16 = 0x6264;
+const PE32_PLUS_MAGIC: u16 = 0x020b;
+const PE_SUBSYSTEM_EFI_APPLICATION: u16 = 10;
+const PE_SECTION_WRITE: u32 = 0x8000_0000;
+const ELF_MACHINE_LOONGARCH64: u16 = 258;
+const ELF_TYPE_DYN: u16 = 3;
+const ELF_PROGRAM_HEADER_SIZE: usize = 56;
+const ELF_SECTION_HEADER_SIZE: usize = 64;
+const ELF_RELA_SIZE: usize = 24;
+const PT_LOAD: u32 = 1;
+const SHT_RELA: u32 = 4;
+const SHT_REL: u32 = 9;
+const SHT_RELR: u32 = 19;
+const SHF_ALLOC: u64 = 2;
+// R_LARCH_RELATIVE and R_RISCV_RELATIVE share the same encoding.
+const ELF_RELATIVE: u32 = 3;
+const ELF64_WORD_SIZE: u64 = 8;
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct ArgsBuild {
@@ -94,7 +60,7 @@ pub struct ArgsTest {
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum TestCommand {
-    /// Run axloader host checks and QEMU HTTP smoke test
+    /// Run host checks and the target's QEMU boot scenarios
     Qemu(ArgsTestQemu),
 }
 
@@ -102,6 +68,18 @@ pub enum TestCommand {
 pub struct ArgsTestQemu {
     #[arg(long, default_value = DEFAULT_UEFI_TARGET)]
     pub target: String,
+
+    /// Start directly with an assigned v6 OTA on the persistent FAT disk.
+    #[arg(long)]
+    pub server_only: bool,
+
+    /// Explicit UEFI CODE firmware for a test harness build.
+    #[arg(long, value_name = "FILE", requires = "firmware_vars")]
+    pub firmware_code: Option<PathBuf>,
+
+    /// Explicit UEFI VARS firmware paired with --firmware-code.
+    #[arg(long, value_name = "FILE", requires = "firmware_code")]
+    pub firmware_vars: Option<PathBuf>,
 }
 
 /// Axloader host-side commands
@@ -114,586 +92,681 @@ pub enum Command {
 }
 
 pub struct Axloader {
-    workspace_root: PathBuf,
+    workspace: crate::context::WorkspaceContext,
 }
 
 impl Axloader {
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
-            workspace_root: crate::context::workspace_root_path()?,
+            workspace: crate::context::WorkspaceContext::discover(None)?,
         })
     }
 
     pub async fn execute(&mut self, command: Command) -> anyhow::Result<()> {
         match command {
-            Command::Build(args) => build(&self.workspace_root, args),
-            Command::Test(args) => test(&self.workspace_root, args).await,
+            Command::Build(args) => build_with_context(&self.workspace, args),
+            Command::Test(args) => test_with_context(&self.workspace, args).await,
         }
     }
 }
 
 pub fn build(workspace_root: &Path, args: ArgsBuild) -> anyhow::Result<()> {
-    run_loader_build(workspace_root, &args.target, args.release || !args.debug)
+    let workspace = crate::context::WorkspaceContext::from_root(workspace_root, None)?;
+    build_with_context(&workspace, args)
 }
 
 pub async fn test(workspace_root: &Path, args: ArgsTest) -> anyhow::Result<()> {
-    match args.command {
-        TestCommand::Qemu(args) => test_qemu(workspace_root, args).await,
-    }
+    let workspace = crate::context::WorkspaceContext::from_root(workspace_root, None)?;
+    test_with_context(&workspace, args).await
 }
 
-async fn test_qemu(workspace_root: &Path, args: ArgsTestQemu) -> anyhow::Result<()> {
+fn build_with_context(
+    workspace: &crate::context::WorkspaceContext,
+    args: ArgsBuild,
+) -> anyhow::Result<()> {
+    run_loader_build(
+        workspace.root(),
+        workspace.target_dir(),
+        &args.target,
+        args.release || !args.debug,
+        false,
+    )
+    .map(|_| ())
+}
+
+async fn test_with_context(
+    workspace: &crate::context::WorkspaceContext,
+    args: ArgsTest,
+) -> anyhow::Result<()> {
+    let TestCommand::Qemu(args) = args.command;
+    if args.target == LOONGARCH64_ARCEOS_EFI_TARGET {
+        ensure!(
+            !args.server_only && args.firmware_code.is_none() && args.firmware_vars.is_none(),
+            "--server-only and --firmware-* are not supported for \
+             `{LOONGARCH64_ARCEOS_EFI_TARGET}`"
+        );
+        return run_loongarch_arceos_efi_smoke(workspace);
+    }
+    let local = args.target == RISCV64_UEFI_TARGET;
+    ensure!(
+        !local || !args.server_only,
+        "--server-only requires an OTA target"
+    );
+    let firmware = match (args.firmware_code, args.firmware_vars) {
+        (Some(code), Some(vars)) => Some(OvmfFirmware::from_paths(code, vars)?),
+        (None, None) => None,
+        _ => bail!("--firmware-code and --firmware-vars must be supplied together"),
+    };
     run_cargo(
-        workspace_root,
+        workspace.root(),
+        workspace.target_dir(),
         ["test", "-p", AXLOADER_PACKAGE, "--all-targets"],
     )?;
-    let result = run_cargo(
-        workspace_root,
-        [
-            "check",
-            "-p",
-            AXLOADER_PACKAGE,
-            "--target",
-            args.target.as_str(),
-            "--bin",
-            AXLOADER_BIN,
-        ],
-    );
-    result?;
-
-    run_http_smoke_test(workspace_root, &args.target).await
-}
-
-fn run_loader_build(workspace_root: &Path, target: &str, release: bool) -> anyhow::Result<()> {
-    let mut args = vec![
-        "build",
-        "-p",
-        AXLOADER_PACKAGE,
-        "--target",
-        target,
-        "--bin",
-        AXLOADER_BIN,
-    ];
-    if release {
-        args.push("--release");
+    run_loader_check(workspace.root(), workspace.target_dir(), &args.target)?;
+    let loader = run_loader_build(
+        workspace.root(),
+        workspace.target_dir(),
+        &args.target,
+        true,
+        !local,
+    )?;
+    if local {
+        esp_qemu::test(workspace, &loader, firmware).await
+    } else {
+        crate::test::ota::test_direct_ota(workspace, &args.target, args.server_only, firmware).await
     }
-    run_cargo(workspace_root, args)
 }
 
-fn run_cargo<'a>(
-    workspace_root: &Path,
-    args: impl IntoIterator<Item = &'a str>,
+fn run_loongarch_arceos_efi_smoke(
+    workspace: &crate::context::WorkspaceContext,
 ) -> anyhow::Result<()> {
-    let mut command = StdCommand::new("cargo");
-    command.current_dir(workspace_root).args(args);
+    let script = workspace
+        .root()
+        .join("bootloader/axloader/scripts/loong-qemu-smoke.py");
+    ensure!(
+        script.is_file(),
+        "missing LoongArch arceos-efi smoke harness at {}",
+        script.display()
+    );
+    let mut command = StdCommand::new("python3");
+    command.current_dir(workspace.root()).arg(&script);
     command.exec()
 }
 
-async fn run_http_smoke_test(workspace_root: &Path, target: &str) -> anyhow::Result<()> {
-    let smoke_target = smoke_target(target)?;
-
-    println!("axloader http smoke: building UEFI loader ...");
-    run_loader_build(workspace_root, target, true)?;
-
-    let firmware = OvmfFirmware::fetch(smoke_target.ovmf_arch).await?;
-    println!(
-        "axloader http smoke: using UEFI firmware {}",
-        firmware.code().display()
-    );
-    let kernel = (smoke_target.kernel_elf)();
-    let attempt_context = SmokeAttemptContext {
-        workspace_root,
-        target,
-        smoke_target,
-        firmware: firmware.code(),
-        kernel: &kernel,
-    };
-    let mut attempt = 1;
-    let mut failures = Vec::new();
-
-    loop {
-        println!(
-            "axloader http smoke: running QEMU attempt {attempt}/{HTTP_SMOKE_MAX_ATTEMPTS} ..."
-        );
-        let failure = match run_http_smoke_attempt(&attempt_context) {
-            Ok(()) => {
-                println!("axloader http smoke: kernel transferred and ELF loaded");
-                return Ok(());
-            }
-            Err(error) => format!("attempt {attempt}: {error:#}"),
-        };
-
-        let Some(next_attempt) = next_smoke_attempt(attempt) else {
-            failures.push(failure);
-            bail!(
-                "axloader HTTP smoke failed after {attempt} attempt(s):\n{}",
-                failures.join("\n")
-            );
-        };
-        eprintln!("axloader http smoke: {failure}; retrying with a fresh QEMU instance");
-        failures.push(failure);
-        attempt = next_attempt;
-    }
+pub(crate) fn run_loader_check(
+    workspace_root: &Path,
+    target_dir: &Path,
+    target: &str,
+) -> anyhow::Result<()> {
+    let plan = LoaderBuildPlan::for_target(target)?;
+    let mut args = vec![
+        "check".to_string(),
+        "-p".to_string(),
+        AXLOADER_PACKAGE.to_string(),
+        "--target".to_string(),
+        plan.cargo_target.clone(),
+        "--bin".to_string(),
+        AXLOADER_BIN.to_string(),
+    ];
+    args.extend(plan.cargo_args.iter().cloned());
+    append_target_rustflags(&mut args, &plan);
+    let mut command = StdCommand::new("cargo");
+    command
+        .current_dir(workspace_root)
+        .args(&args)
+        .arg("--target-dir")
+        .arg(target_dir)
+        .envs(&plan.env);
+    command.exec()
 }
 
-fn run_http_smoke_attempt(context: &SmokeAttemptContext<'_>) -> anyhow::Result<()> {
-    let temp = tempfile::tempdir().context("failed to create axloader HTTP smoke temp dir")?;
-    let efi_boot_dir = temp.path().join("esp/EFI/BOOT");
-    fs::create_dir_all(&efi_boot_dir)
-        .with_context(|| format!("failed to create {}", efi_boot_dir.display()))?;
-    fs::copy(
-        axloader_efi_path(context.workspace_root, context.target),
-        efi_boot_dir.join(context.smoke_target.efi_output_file),
-    )
-    .context("failed to stage axloader EFI binary")?;
-
-    let http_server = SmokeHttpServer::start(context.kernel.to_vec())?;
-    let boot_line = format_boot_line(
-        context.smoke_target.arch,
-        context.kernel.len(),
-        http_server.port(),
-    );
-
-    let mut child = spawn_axloader_qemu(
-        context.smoke_target,
-        context.firmware,
-        &temp.path().join("esp"),
-    )?;
-    let smoke_result = drive_http_smoke_session(&mut child, &boot_line);
-    stop_child(&mut child);
-    smoke_result?;
-
-    if !http_server.was_requested() {
-        bail!("axloader HTTP smoke reached elf_loaded without observing /kernel.elf request");
+fn run_loader_build(
+    workspace_root: &Path,
+    target_dir: &Path,
+    target: &str,
+    release: bool,
+    inject_202_write_failure: bool,
+) -> anyhow::Result<PathBuf> {
+    let plan = LoaderBuildPlan::for_target(target)?;
+    let mut args = vec![
+        "build".to_string(),
+        "-p".to_string(),
+        AXLOADER_PACKAGE.to_string(),
+        "--target".to_string(),
+        plan.cargo_target.clone(),
+        "--bin".to_string(),
+        AXLOADER_BIN.to_string(),
+    ];
+    if target != RISCV64_UEFI_TARGET {
+        args.extend([
+            "--bin".into(),
+            LAUNCHER_BIN.into(),
+            "--features".into(),
+            if inject_202_write_failure {
+                "uefi-launcher,qemu-fail-202-write"
+            } else {
+                "uefi-launcher"
+            }
+            .into(),
+        ]);
     }
+    args.extend(plan.cargo_args.iter().cloned());
+    append_target_rustflags(&mut args, &plan);
+    if release {
+        args.push("--release".to_string());
+    }
+    let mut command = StdCommand::new("cargo");
+    command
+        .current_dir(workspace_root)
+        .args(&args)
+        .arg("--target-dir")
+        .arg(target_dir)
+        .envs(&plan.env);
+    command.exec()?;
 
-    Ok(())
+    let profile = if release { "release" } else { "debug" };
+    let output_dir = target_dir.join(target).join(profile);
+    for binary in [AXLOADER_BIN, LAUNCHER_BIN] {
+        if binary == LAUNCHER_BIN && target == RISCV64_UEFI_TARGET {
+            continue;
+        }
+        let relocations = plan
+            .elf_machine
+            .map(|machine| convert_elf_to_efi(&output_dir, binary, machine))
+            .transpose()?;
+        validate_efi(
+            &output_dir.join(format!("{binary}.efi")),
+            plan.pe_machine,
+            relocations.as_deref(),
+        )?;
+    }
+    Ok(output_dir.join(format!("{AXLOADER_BIN}.efi")))
 }
 
-fn drive_http_smoke_session(child: &mut Child, boot_line: &str) -> anyhow::Result<()> {
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("failed to capture QEMU stdin for serial control")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("failed to capture QEMU stdout")?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("failed to capture QEMU stderr")?;
-    let (output_tx, output_rx) = mpsc::channel();
-    spawn_output_reader(stdout, output_tx.clone());
-    spawn_output_reader(stderr, output_tx);
+struct LoaderBuildPlan {
+    cargo_target: String,
+    cargo_args: Vec<String>,
+    rustflags: Vec<String>,
+    env: HashMap<String, String>,
+    elf_machine: Option<u16>,
+    pe_machine: u16,
+}
 
-    let mut progress = SmokeAttemptProgress::waiting_for_ready(Instant::now());
-    let mut transcript = String::new();
-    while !progress.expired_at(Instant::now()) {
-        match output_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(chunk) => {
-                print!("{chunk}");
-                transcript.push_str(&chunk);
-                if !progress.boot_sent() && transcript.contains("AXLOADER READY") {
-                    write_serial_control_line(&mut stdin, boot_line)
-                        .context("failed to send AXLOADER BOOT over QEMU serial")?;
-                    progress.mark_boot_sent(Instant::now());
-                }
-                if transcript.contains("elf_loaded:") {
-                    return Ok(());
-                }
+impl LoaderBuildPlan {
+    fn for_target(target: &str) -> anyhow::Result<Self> {
+        match target {
+            DEFAULT_UEFI_TARGET => Ok(Self {
+                cargo_target: target.into(),
+                cargo_args: Vec::new(),
+                rustflags: Vec::new(),
+                env: HashMap::new(),
+                elf_machine: None,
+                pe_machine: PE_MACHINE_X86_64,
+            }),
+            LOONGARCH64_UEFI_TARGET | RISCV64_UEFI_TARGET => {
+                let (elf, pe) = if target == RISCV64_UEFI_TARGET {
+                    (ELF_MACHINE_RISCV64, PE_MACHINE_RISCV64)
+                } else {
+                    (ELF_MACHINE_LOONGARCH64, PE_MACHINE_LOONGARCH64)
+                };
+                let resolved = crate::build::bare_build_target_for(target)
+                    .context("UEFI target resolver returned no target")?;
+                Ok(Self {
+                    cargo_target: resolved.target,
+                    cargo_args: resolved.cargo_args,
+                    rustflags: resolved.rustflags,
+                    env: resolved.env,
+                    elf_machine: Some(elf),
+                    pe_machine: pe,
+                })
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(status) = child.try_wait()? {
-                    bail!(
-                        "QEMU exited before elf_loaded with status {status}; \
-                         transcript:\n{transcript}"
-                    );
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let status = child
-                    .try_wait()?
-                    .map_or_else(|| "unknown".to_owned(), |status| status.to_string());
-                bail!(
-                    "QEMU output closed before elf_loaded with status {status}; \
-                     transcript:\n{transcript}"
-                );
-            }
+            _ => bail!("unsupported axloader UEFI target `{target}`"),
         }
     }
-
-    let phase = if progress.boot_sent() {
-        "kernel transfer"
-    } else {
-        "UEFI startup"
-    };
-    bail!("axloader HTTP smoke timed out during {phase}; transcript:\n{transcript}")
 }
 
-fn write_serial_control_line(output: &mut impl Write, line: &str) -> std::io::Result<()> {
-    write_serial_control_line_with_delay(output, line, thread::sleep)
-}
-
-fn write_serial_control_line_with_delay(
-    output: &mut impl Write,
-    line: &str,
-    mut delay: impl FnMut(Duration),
-) -> std::io::Result<()> {
-    delay(HTTP_SMOKE_SERIAL_READY_DELAY);
-    let mut bytes = line.as_bytes().iter().peekable();
-    while let Some(byte) = bytes.next() {
-        output.write_all(core::slice::from_ref(byte))?;
-        output.flush()?;
-        if bytes.peek().is_some() {
-            delay(HTTP_SMOKE_SERIAL_BYTE_DELAY);
-        }
-    }
-    Ok(())
-}
-
-fn next_smoke_attempt(current_attempt: usize) -> Option<usize> {
-    (current_attempt < HTTP_SMOKE_MAX_ATTEMPTS).then_some(current_attempt + 1)
-}
-
-fn format_boot_line(arch: &str, kernel_size: usize, http_port: u16) -> String {
-    format!(
-        concat!(
-            "AXLOADER BOOT {{",
-            "\"protocol_version\":1,",
-            "\"boot_id\":\"ci-http-smoke\",",
-            "\"kernel_url\":\"http://{}:{}/kernel.elf\",",
-            "\"kernel_size\":{},",
-            "\"image_format\":\"elf64\",",
-            "\"arch\":\"{}\",",
-            "\"entry_symbol\":null",
-            "}}\n"
-        ),
-        QEMU_HOST_GATEWAY, http_port, kernel_size, arch,
-    )
-}
-
-fn axloader_efi_path(workspace_root: &Path, target: &str) -> PathBuf {
-    workspace_root
-        .join("target")
-        .join(target)
-        .join("release")
-        .join("axloader.efi")
-}
-
-fn smoke_target(target: &str) -> anyhow::Result<LoaderSmokeTarget> {
-    match target {
-        "x86_64-unknown-uefi" => Ok(LoaderSmokeTarget {
-            arch: "x86_64",
-            ovmf_arch: Arch::X64,
-            efi_output_file: "BOOTX64.EFI",
-            qemu_program: "qemu-system-x86_64",
-            qemu_args: x86_64_qemu_args,
-            kernel_elf: minimal_x86_64_kernel_elf,
-        }),
-        _ => bail!("axloader HTTP smoke does not support target `{target}`"),
-    }
-}
-
-fn spawn_axloader_qemu(
-    target: LoaderSmokeTarget,
-    firmware: &Path,
-    esp_dir: &Path,
-) -> anyhow::Result<Child> {
-    StdCommand::new(target.qemu_program)
-        .args((target.qemu_args)(firmware, esp_dir))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| {
-            format!(
-                "failed to start {} for axloader HTTP smoke",
-                target.qemu_program
-            )
-        })
-}
-
-fn x86_64_qemu_args(firmware: &Path, esp_dir: &Path) -> Vec<String> {
-    [
-        "-m".into(),
-        "256M".into(),
-        "-smp".into(),
-        "1".into(),
-        "-machine".into(),
-        "q35".into(),
-        "-accel".into(),
-        "kvm".into(),
-        "-cpu".into(),
-        // The pinned OVMF build does not publish its network protocols with
-        // QEMU's restricted default CPU. This smoke runs on KVM-labelled hosts.
-        "host".into(),
-        "-display".into(),
-        "none".into(),
-        "-monitor".into(),
-        "none".into(),
-        "-serial".into(),
-        "stdio".into(),
-        "-netdev".into(),
-        "user,id=net0".into(),
-        "-device".into(),
-        // ostool's OVMF prebuilt always includes VirtioNetDxe, while its E1000
-        // driver is optional and absent from the pinned firmware build.
-        "virtio-net-pci,netdev=net0".into(),
-        "-drive".into(),
-        format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            firmware.display()
-        ),
-        "-drive".into(),
-        format!("format=raw,if=ide,file=fat:rw:{}", esp_dir.display()),
-    ]
-    .into()
-}
-
-fn spawn_output_reader(mut output: impl Read + Send + 'static, tx: mpsc::Sender<String>) {
-    thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        loop {
-            match output.read(&mut byte) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let _ = tx.send(String::from_utf8_lossy(&byte).into_owned());
-                }
-                Err(_) => break,
-            }
-        }
-    });
-}
-
-fn stop_child(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
+fn append_target_rustflags(args: &mut Vec<String>, plan: &LoaderBuildPlan) {
+    if plan.rustflags.is_empty() {
         return;
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let target_key = Path::new(&plan.cargo_target)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(&plan.cargo_target);
+    let rustflags = toml::Value::Array(
+        plan.rustflags
+            .iter()
+            .cloned()
+            .map(toml::Value::String)
+            .collect(),
+    )
+    .to_string();
+    args.push("--config".into());
+    args.push(format!("target.{target_key}.rustflags={rustflags}"));
 }
 
-struct SmokeHttpServer {
-    stop: Arc<AtomicBool>,
-    requested: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-    port: u16,
+fn convert_elf_to_efi(output_dir: &Path, binary: &str, machine: u16) -> anyhow::Result<Vec<u64>> {
+    let elf = output_dir.join(binary);
+    ensure!(
+        elf.is_file(),
+        "cargo did not produce ELF at {}",
+        elf.display()
+    );
+    let relocations = validate_loader_elf(&elf, machine)?;
+    let efi = output_dir.join(format!("{binary}.efi"));
+    let mut command = StdCommand::new(llvm_objcopy()?);
+    command.args(["-O", "binary"]).arg(&elf).arg(&efi);
+    command
+        .exec()
+        .with_context(|| format!("failed to convert {} to EFI", elf.display()))?;
+    Ok(relocations)
 }
 
-impl SmokeHttpServer {
-    fn start(body: Vec<u8>) -> anyhow::Result<Self> {
-        let listener =
-            TcpListener::bind("0.0.0.0:0").context("failed to bind axloader HTTP smoke server")?;
-        let port = listener
-            .local_addr()
-            .context("failed to read axloader HTTP smoke server address")?
-            .port();
-        listener
-            .set_nonblocking(true)
-            .context("failed to configure axloader HTTP smoke server")?;
+fn validate_loader_elf(path: &Path, machine: u16) -> anyhow::Result<Vec<u64>> {
+    let image = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    ensure!(
+        image.len() >= 64,
+        "{}: truncated ELF header",
+        path.display()
+    );
+    ensure!(
+        &image[..4] == b"\x7fELF",
+        "{}: invalid ELF magic",
+        path.display()
+    );
+    ensure!(
+        image[4] == 2 && image[5] == 1,
+        "{}: expected little-endian ELF64",
+        path.display()
+    );
+    ensure!(
+        read_u16(&image, 16)? == ELF_TYPE_DYN,
+        "{}: UEFI image must be ET_DYN",
+        path.display()
+    );
+    ensure!(
+        read_u16(&image, 18)? == machine,
+        "{}: unexpected ELF machine",
+        path.display()
+    );
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let requested = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let thread_requested = requested.clone();
-        let thread = thread::spawn(move || {
-            while !thread_stop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let mut request = [0u8; 1024];
-                        let read = stream.read(&mut request).unwrap_or(0);
-                        let request = String::from_utf8_lossy(&request[..read]);
-                        if request.starts_with("GET /kernel.elf ") {
-                            thread_requested.store(true, Ordering::Release);
-                        }
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        if stream.write_all(header.as_bytes()).is_ok() {
-                            let _ = stream.write_all(&body);
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
+    let program_offset =
+        usize::try_from(read_u64(&image, 32)?).context("ELF program table overflows")?;
+    let program_entry_size = usize::from(read_u16(&image, 54)?);
+    let program_count = usize::from(read_u16(&image, 56)?);
+    ensure!(
+        program_count != 0
+            && program_entry_size == ELF_PROGRAM_HEADER_SIZE
+            && program_offset
+                .checked_add(
+                    program_count
+                        .checked_mul(program_entry_size)
+                        .context("ELF program table overflows")?,
+                )
+                .is_some_and(|end| end <= image.len()),
+        "{}: invalid ELF program table",
+        path.display()
+    );
+
+    let section_offset =
+        usize::try_from(read_u64(&image, 40)?).context("ELF section table overflows")?;
+    let section_entry_size = usize::from(read_u16(&image, 58)?);
+    let section_count = usize::from(read_u16(&image, 60)?);
+    ensure!(
+        section_count != 0
+            && section_entry_size >= ELF_SECTION_HEADER_SIZE
+            && section_offset
+                .checked_add(
+                    section_count
+                        .checked_mul(section_entry_size)
+                        .context("ELF section table overflows")?,
+                )
+                .is_some_and(|end| end <= image.len()),
+        "{}: invalid ELF section table",
+        path.display()
+    );
+
+    let mut relocation_targets = Vec::new();
+    for index in 0..section_count {
+        let section = section_offset + index * section_entry_size;
+        let section_type = read_u32(&image, section + 4)?;
+        let flags = read_u64(&image, section + 8)?;
+        let address = read_u64(&image, section + 16)?;
+        let data_offset = read_u64(&image, section + 24)?;
+        let data_size = read_u64(&image, section + 32)?;
+        let entry_size = read_u64(&image, section + 56)?;
+        match section_type {
+            SHT_REL if data_size != 0 => {
+                bail!("{}: unsupported SHT_REL relocation section", path.display());
+            }
+            SHT_RELR if data_size != 0 => {
+                bail!("{}: RELR relocations are unsupported", path.display());
+            }
+            SHT_RELA => {
+                let offset =
+                    usize::try_from(data_offset).context("ELF relocation offset overflows")?;
+                let size = usize::try_from(data_size).context("ELF relocation size overflows")?;
+                let end = offset
+                    .checked_add(size)
+                    .context("ELF relocation range overflows")?;
+                ensure!(
+                    end <= image.len()
+                        && size % ELF_RELA_SIZE == 0
+                        && (entry_size == 0 || entry_size == ELF_RELA_SIZE as u64),
+                    "{}: invalid ELF RELA section",
+                    path.display()
+                );
+                if flags & SHF_ALLOC != 0 && size != 0 {
+                    ensure!(
+                        elf_range_is_loaded(
+                            &image,
+                            program_offset,
+                            program_entry_size,
+                            program_count,
+                            address,
+                            data_offset,
+                            data_size,
+                        )?,
+                        "{}: allocatable RELA section is not loaded",
+                        path.display()
+                    );
+                }
+                for relocation in (offset..end).step_by(ELF_RELA_SIZE) {
+                    let target = read_u64(&image, relocation)?;
+                    let info = read_u64(&image, relocation + 8)?;
+                    ensure!(
+                        info as u32 == ELF_RELATIVE && info >> 32 == 0,
+                        "{}: unsupported ELF relocation type",
+                        path.display()
+                    );
+                    ensure!(
+                        target % ELF64_WORD_SIZE == 0
+                            && target.checked_add(ELF64_WORD_SIZE).is_some(),
+                        "{}: invalid relative relocation target",
+                        path.display()
+                    );
+                    relocation_targets.push(target);
                 }
             }
-        });
-
-        println!("axloader http smoke: serving kernel on 0.0.0.0:{port}");
-        Ok(Self {
-            stop,
-            requested,
-            thread: Some(thread),
-            port,
-        })
-    }
-
-    fn port(&self) -> u16 {
-        self.port
-    }
-
-    fn was_requested(&self) -> bool {
-        self.requested.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for SmokeHttpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            _ => {}
         }
     }
+    Ok(relocation_targets)
 }
 
-fn minimal_x86_64_kernel_elf() -> Vec<u8> {
-    const EHDR_SIZE: usize = 64;
-    const PHDR_SIZE: usize = 56;
-    const LOAD_OFFSET: usize = 0x1000;
-    const LOAD_ADDR: u64 = 0x20_0000;
-    const LOAD_MEM_SIZE: u64 = 0x1000;
-    let code = [0xeb, 0xfe]; // jmp .
-    let mut image = vec![0; LOAD_OFFSET + code.len()];
-
-    image[0..4].copy_from_slice(b"\x7fELF");
-    image[4] = 2;
-    image[5] = 1;
-    image[6] = 1;
-    put_u16(&mut image, 16, 2);
-    put_u16(&mut image, 18, 62);
-    put_u32(&mut image, 20, 1);
-    put_u64(&mut image, 24, LOAD_ADDR);
-    put_u64(&mut image, 32, EHDR_SIZE as u64);
-    put_u16(&mut image, 52, EHDR_SIZE as u16);
-    put_u16(&mut image, 54, PHDR_SIZE as u16);
-    put_u16(&mut image, 56, 1);
-
-    let ph = EHDR_SIZE;
-    put_u32(&mut image, ph, 1);
-    put_u32(&mut image, ph + 4, 5);
-    put_u64(&mut image, ph + 8, LOAD_OFFSET as u64);
-    put_u64(&mut image, ph + 16, LOAD_ADDR);
-    put_u64(&mut image, ph + 24, LOAD_ADDR);
-    put_u64(&mut image, ph + 32, code.len() as u64);
-    put_u64(&mut image, ph + 40, LOAD_MEM_SIZE);
-    put_u64(&mut image, ph + 48, 0x1000);
-
-    image[LOAD_OFFSET..LOAD_OFFSET + code.len()].copy_from_slice(&code);
-    image
-}
-
-fn put_u16(image: &mut [u8], offset: usize, value: u16) {
-    image[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u32(image: &mut [u8], offset: usize, value: u32) {
-    image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(image: &mut [u8], offset: usize, value: u64) {
-    image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-
-    #[test]
-    fn boot_line_includes_qemu_reachable_kernel_url() {
-        let boot_line = format_boot_line("x86_64", 4096, 18380);
-
-        assert!(boot_line.starts_with("AXLOADER BOOT "));
-        assert!(boot_line.contains("\"kernel_url\":\"http://10.0.2.2:18380/kernel.elf\""));
-        assert!(boot_line.contains("\"kernel_size\":4096"));
-        assert!(boot_line.contains("\"arch\":\"x86_64\""));
-        assert!(boot_line.ends_with('\n'));
+fn elf_range_is_loaded(
+    image: &[u8],
+    program_offset: usize,
+    program_entry_size: usize,
+    program_count: usize,
+    address: u64,
+    file_offset: u64,
+    size: u64,
+) -> anyhow::Result<bool> {
+    let address_end = address
+        .checked_add(size)
+        .context("ELF section address range overflows")?;
+    let file_end = file_offset
+        .checked_add(size)
+        .context("ELF section file range overflows")?;
+    for index in 0..program_count {
+        let header = program_offset + index * program_entry_size;
+        if read_u32(image, header)? != PT_LOAD {
+            continue;
+        }
+        let load_file_offset = read_u64(image, header + 8)?;
+        let load_address = read_u64(image, header + 16)?;
+        let load_file_size = read_u64(image, header + 32)?;
+        let load_memory_size = read_u64(image, header + 40)?;
+        let Some(load_file_end) = load_file_offset.checked_add(load_file_size) else {
+            continue;
+        };
+        let Some(load_memory_end) = load_address.checked_add(load_memory_size) else {
+            continue;
+        };
+        if file_offset >= load_file_offset
+            && file_end <= load_file_end
+            && address >= load_address
+            && address_end <= load_memory_end
+        {
+            return Ok(true);
+        }
     }
+    Ok(false)
+}
 
-    #[test]
-    fn boot_line_is_paced_for_uefi_polled_serial_input() {
-        #[derive(Default)]
-        struct WriteRecorder {
-            bytes: Vec<u8>,
-            writes: Vec<usize>,
-            flushes: usize,
-        }
+fn llvm_objcopy() -> anyhow::Result<PathBuf> {
+    let output = StdCommand::new("rustc")
+        .args(["--print", "target-libdir"])
+        .output()
+        .context("failed to locate the Rust toolchain LLVM tools")?;
+    ensure!(
+        output.status.success(),
+        "rustc --print target-libdir failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let library = String::from_utf8(output.stdout).context("invalid Rust toolchain path")?;
+    let tool = Path::new(library.trim())
+        .parent()
+        .context("Rust target library directory has no parent")?
+        .join("bin")
+        .join(format!("llvm-objcopy{}", std::env::consts::EXE_SUFFIX));
+    ensure!(
+        tool.is_file(),
+        "Rust llvm-tools component is missing: {}",
+        tool.display()
+    );
+    Ok(tool)
+}
 
-        impl Write for WriteRecorder {
-            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-                self.bytes.extend_from_slice(buffer);
-                self.writes.push(buffer.len());
-                Ok(buffer.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                self.flushes += 1;
-                Ok(())
-            }
-        }
-
-        let line = "AXLOADER BOOT {\"protocol_version\":1}\n";
-        let mut output = WriteRecorder::default();
-        let mut delays = Vec::new();
-
-        write_serial_control_line_with_delay(&mut output, line, |delay| delays.push(delay))
-            .unwrap();
-
-        assert_eq!(output.bytes, line.as_bytes());
-        assert_eq!(output.writes, vec![1; line.len()]);
-        assert_eq!(output.flushes, line.len());
-        assert_eq!(delays[0], HTTP_SMOKE_SERIAL_READY_DELAY);
-        assert_eq!(
-            delays[1..],
-            vec![HTTP_SMOKE_SERIAL_BYTE_DELAY; line.len() - 1]
+fn validate_efi(
+    path: &Path,
+    expected_machine: u16,
+    relocation_targets: Option<&[u64]>,
+) -> anyhow::Result<()> {
+    let image = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    ensure!(
+        image.len() >= 0x40,
+        "{}: truncated DOS header",
+        path.display()
+    );
+    ensure!(
+        &image[..2] == b"MZ",
+        "{}: invalid MZ signature",
+        path.display()
+    );
+    let pe_offset =
+        usize::try_from(read_u32(&image, 0x3c)?).context("PE offset does not fit the host")?;
+    ensure!(
+        pe_offset
+            .checked_add(24 + 112)
+            .is_some_and(|end| end <= image.len()),
+        "{}: truncated PE/optional header",
+        path.display()
+    );
+    ensure!(
+        read_u32(&image, pe_offset)? == 0x0000_4550,
+        "{}: invalid PE signature",
+        path.display()
+    );
+    ensure!(
+        read_u16(&image, pe_offset + 4)? == expected_machine,
+        "{}: unexpected PE machine",
+        path.display()
+    );
+    let section_count = usize::from(read_u16(&image, pe_offset + 6)?);
+    let optional_size = usize::from(read_u16(&image, pe_offset + 20)?);
+    let optional = pe_offset + 24;
+    ensure!(
+        optional_size >= 112 && optional + optional_size <= image.len(),
+        "{}: invalid optional header size",
+        path.display()
+    );
+    ensure!(
+        read_u16(&image, optional)? == PE32_PLUS_MAGIC,
+        "{}: expected PE32+",
+        path.display()
+    );
+    ensure!(
+        read_u16(&image, optional + 68)? == PE_SUBSYSTEM_EFI_APPLICATION,
+        "{}: expected EFI application subsystem",
+        path.display()
+    );
+    let image_size =
+        usize::try_from(read_u32(&image, optional + 56)?).context("PE image size overflows")?;
+    let headers =
+        usize::try_from(read_u32(&image, optional + 60)?).context("PE header size overflows")?;
+    let section_alignment = read_u32(&image, optional + 32)?;
+    let file_alignment =
+        usize::try_from(read_u32(&image, optional + 36)?).context("PE file alignment overflows")?;
+    let entry = usize::try_from(read_u32(&image, optional + 16)?).context("PE entry overflows")?;
+    ensure!(
+        image_size != 0 && headers != 0 && headers <= image.len() && entry >= headers,
+        "{}: invalid PE image layout",
+        path.display()
+    );
+    ensure!(
+        section_alignment.is_power_of_two()
+            && file_alignment.is_power_of_two()
+            && (0x200..=0x1_0000).contains(&file_alignment),
+        "{}: invalid PE alignment",
+        path.display()
+    );
+    if relocation_targets.is_some() {
+        ensure!(
+            read_u64(&image, optional + 24)? == 0,
+            "{}: Self-relocating EFI ImageBase must be zero",
+            path.display()
         );
+        let directory_count = read_u32(&image, optional + 108)?;
+        if directory_count > 5 {
+            ensure!(
+                optional
+                    .checked_add(112 + 5 * 8 + 8)
+                    .is_some_and(|end| end <= optional + optional_size),
+                "{}: truncated PE base-relocation directory",
+                path.display()
+            );
+            ensure!(
+                read_u32(&image, optional + 112 + 5 * 8)? == 0
+                    && read_u32(&image, optional + 112 + 5 * 8 + 4)? == 0,
+                "{}: Self-relocating EFI base relocations are unsupported",
+                path.display()
+            );
+        }
     }
-
-    #[test]
-    fn x86_64_qemu_uses_network_device_supported_by_ostool_ovmf() {
-        let args = x86_64_qemu_args(Path::new("/firmware.fd"), Path::new("/esp"));
-
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["-device", "virtio-net-pci,netdev=net0"])
+    let section_table = optional + optional_size;
+    ensure!(
+        section_count
+            .checked_mul(40)
+            .and_then(|size| section_table.checked_add(size))
+            .is_some_and(|end| end <= image.len()),
+        "{}: truncated PE section table",
+        path.display()
+    );
+    let mut entry_is_executable = false;
+    let mut section_ranges = Vec::with_capacity(section_count);
+    let mut writable_sections = Vec::new();
+    for index in 0..section_count {
+        let section = section_table + index * 40;
+        let virtual_size = usize::try_from(read_u32(&image, section + 8)?)?;
+        let virtual_address = usize::try_from(read_u32(&image, section + 12)?)?;
+        let raw_size = usize::try_from(read_u32(&image, section + 16)?)?;
+        let raw_offset = usize::try_from(read_u32(&image, section + 20)?)?;
+        let characteristics = read_u32(&image, section + 36)?;
+        ensure!(
+            raw_size % file_alignment == 0 && raw_offset % file_alignment == 0,
+            "{}: EFI raw section is not file aligned",
+            path.display()
         );
+        ensure!(
+            raw_offset
+                .checked_add(raw_size)
+                .is_some_and(|end| end <= image.len()),
+            "{}: EFI raw section is truncated",
+            path.display()
+        );
+        let virtual_end = virtual_address
+            .checked_add(virtual_size.max(raw_size))
+            .context("EFI section range overflows")?;
+        ensure!(
+            virtual_address >= headers && virtual_end <= image_size,
+            "{}: EFI section is outside the image",
+            path.display()
+        );
+        if characteristics & 0x2000_0000 != 0 && entry >= virtual_address && entry < virtual_end {
+            entry_is_executable = true;
+        }
+        section_ranges.push((virtual_address, virtual_end));
+        if characteristics & PE_SECTION_WRITE != 0 {
+            writable_sections.push((virtual_address, virtual_end));
+        }
     }
-
-    #[test]
-    fn x86_64_qemu_uses_kvm_host_cpu_for_ovmf_network_stack() {
-        let args = x86_64_qemu_args(Path::new("/firmware.fd"), Path::new("/esp"));
-
-        assert!(args.windows(2).any(|pair| pair == ["-accel", "kvm"]));
-        assert!(args.windows(2).any(|pair| pair == ["-cpu", "host"]));
+    section_ranges.sort_unstable_by_key(|range| range.0);
+    ensure!(
+        !section_ranges
+            .windows(2)
+            .any(|range| range[0].1 > range[1].0),
+        "{}: EFI sections overlap",
+        path.display()
+    );
+    ensure!(
+        entry_is_executable,
+        "{}: EFI entry is not inside executable code",
+        path.display()
+    );
+    if let Some(targets) = relocation_targets {
+        for target in targets {
+            let target =
+                usize::try_from(*target).context("relative relocation target overflows")?;
+            let end = target
+                .checked_add(ELF64_WORD_SIZE as usize)
+                .context("relative relocation target overflows")?;
+            ensure!(
+                target % (ELF64_WORD_SIZE as usize) == 0
+                    && end <= image_size
+                    && writable_sections
+                        .iter()
+                        .any(|range| target >= range.0 && end <= range.1),
+                "{}: relative relocation target is not in a writable image section",
+                path.display()
+            );
+        }
     }
+    Ok(())
+}
 
-    #[test]
-    fn ready_near_startup_deadline_gets_a_transfer_window() {
-        let started = Instant::now();
-        let ready_at = started + HTTP_SMOKE_BOOT_TIMEOUT - Duration::from_millis(1);
-        let mut progress = SmokeAttemptProgress::waiting_for_ready(started);
+fn read_u16(image: &[u8], offset: usize) -> anyhow::Result<u16> {
+    let bytes = image
+        .get(offset..offset + 2)
+        .context("truncated EFI u16 field")?;
+    Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
+}
 
-        progress.mark_boot_sent(ready_at);
+fn read_u32(image: &[u8], offset: usize) -> anyhow::Result<u32> {
+    let bytes = image
+        .get(offset..offset + 4)
+        .context("truncated EFI u32 field")?;
+    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+}
 
-        assert_eq!(progress.deadline, ready_at + HTTP_SMOKE_TRANSFER_TIMEOUT);
-        assert!(!progress.expired_at(ready_at + Duration::from_secs(1)));
-    }
+fn read_u64(image: &[u8], offset: usize) -> anyhow::Result<u64> {
+    let bytes = image
+        .get(offset..offset + 8)
+        .context("truncated EFI u64 field")?;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
 
-    #[test]
-    fn slow_ovmf_boot_keeps_a_thirty_second_startup_margin() {
-        let started = Instant::now();
-        let progress = SmokeAttemptProgress::waiting_for_ready(started);
-
-        assert!(!progress.expired_at(started + Duration::from_secs(195)));
-    }
-
-    #[test]
-    fn first_failed_qemu_attempt_is_retried() {
-        assert_eq!(next_smoke_attempt(1), Some(2));
-        assert_eq!(next_smoke_attempt(2), None);
-    }
+pub(crate) fn run_cargo<'a>(
+    workspace_root: &Path,
+    target_dir: &Path,
+    args: impl IntoIterator<Item = &'a str>,
+) -> anyhow::Result<()> {
+    let mut command = StdCommand::new("cargo");
+    command
+        .current_dir(workspace_root)
+        .args(args)
+        .arg("--target-dir")
+        .arg(target_dir);
+    command.exec()
 }

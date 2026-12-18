@@ -1,3 +1,4 @@
+mod generation;
 use core::sync::atomic::AtomicUsize;
 use std::{
     println,
@@ -13,8 +14,11 @@ use ax_std::os::arceos::{
     },
     modules::ax_hal::percpu::this_cpu_id,
     task::{
-        sched::{CpuId, CpuSet, SchedulePolicy},
-        thread::{SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadId},
+        sched::{CpuId, CpuSet, FairMode, Nice, RtPriority, SchedulePolicy},
+        thread::{
+            SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadHandle, ThreadId,
+            current::current_thread_id,
+        },
     },
 };
 
@@ -30,6 +34,9 @@ static WAKER_STARTED: AtomicBool = AtomicBool::new(false);
 static WAKE_RETURNED: AtomicBool = AtomicBool::new(false);
 static WAKE_RETURNED_BEFORE_ON_CPU_CLEAR: AtomicBool = AtomicBool::new(false);
 static SLEEPER_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PRE_PARK_PEER_READY: AtomicBool = AtomicBool::new(false);
+static PRE_PARK_YIELD: AtomicBool = AtomicBool::new(false);
+static PRE_PARK_PEER_RAN: AtomicBool = AtomicBool::new(false);
 
 const REMOTE_WAKE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
 const SWITCH_OUT_PROBE_WINDOW: Duration = Duration::from_millis(250);
@@ -44,8 +51,8 @@ unsafe extern "Rust" fn ignore_switch_in(
 ) {
 }
 
-unsafe extern "Rust" fn stall_switch_out(_data: usize, _thread: ThreadId, _reason: SwitchReason) {
-    if STALL_ARMED.swap(false, Ordering::AcqRel) {
+unsafe extern "Rust" fn stall_switch_out(_data: usize, _thread: ThreadId, reason: SwitchReason) {
+    if reason == SwitchReason::Blocked && STALL_ARMED.swap(false, Ordering::AcqRel) {
         STALL_ENTERED.store(true, Ordering::Release);
         // This fixed upper-bounded atomic probe holds the switch-out baton long
         // enough for another CPU to exercise remote wake publication. It never
@@ -104,7 +111,9 @@ fn wait_for_probe(flag: &AtomicBool, message: &str) {
             started.elapsed() < REMOTE_WAKE_PROGRESS_TIMEOUT,
             "{message}"
         );
-        thread::yield_now();
+        // The release controller must not enter scheduler paths while the
+        // sleeper retains its outgoing runqueue baton.
+        core::hint::spin_loop();
     }
 }
 
@@ -115,6 +124,7 @@ pub fn run() -> crate::TestResult {
         return Ok(());
     }
 
+    generation::run();
     let waker_cpu = 0;
     let sleeper_cpu = 1;
     let controller_cpu = 2;
@@ -128,22 +138,51 @@ pub fn run() -> crate::TestResult {
     WAKE_RETURNED.store(false, Ordering::Release);
     WAKE_RETURNED_BEFORE_ON_CPU_CLEAR.store(false, Ordering::Release);
     SLEEPER_CPU.store(usize::MAX, Ordering::Release);
+    PRE_PARK_PEER_READY.store(false, Ordering::Release);
+    PRE_PARK_YIELD.store(false, Ordering::Release);
+    PRE_PARK_PEER_RAN.store(false, Ordering::Release);
 
     pin_current_to_cpu(waker_cpu);
-    let controller = thread::spawn(move || {
-        pin_current_to_cpu(controller_cpu);
-        wait_for_probe(&STALL_ENTERED, "sleeper did not enter switch-out probe");
-        wait_for_probe(&WAKER_STARTED, "remote waker did not start");
+    let controller = ax_std::os::arceos::thread::builder("remote-wake-controller".into())
+        // The controller is a bounded probe for a switch-out callback that
+        // deliberately occupies another CPU. Keep it schedulable even when
+        // the full suite leaves service workers runnable.
+        .policy(SchedulePolicy::fifo(
+            RtPriority::new(99).expect("probe priority must be valid"),
+        ))
+        .affinity(single_cpu_affinity(cpu_num, controller_cpu))
+        .spawn(move || {
+            pin_current_to_cpu(controller_cpu);
+            wait_for_probe(&STALL_ENTERED, "sleeper did not enter switch-out probe");
+            wait_for_probe(&WAKER_STARTED, "remote waker did not start");
 
-        let started = Instant::now();
-        while !WAKE_RETURNED.load(Ordering::Acquire) && started.elapsed() < SWITCH_OUT_PROBE_WINDOW
-        {
-            core::hint::spin_loop();
-        }
-        WAKE_RETURNED_BEFORE_ON_CPU_CLEAR
-            .store(WAKE_RETURNED.load(Ordering::Acquire), Ordering::Release);
-        STALL_RELEASED.store(true, Ordering::Release);
-    });
+            let started = Instant::now();
+            while !WAKE_RETURNED.load(Ordering::Acquire)
+                && started.elapsed() < SWITCH_OUT_PROBE_WINDOW
+            {
+                core::hint::spin_loop();
+            }
+            WAKE_RETURNED_BEFORE_ON_CPU_CLEAR
+                .store(WAKE_RETURNED.load(Ordering::Acquire), Ordering::Release);
+            STALL_RELEASED.store(true, Ordering::Release);
+        })
+        .expect("failed to spawn remote wake controller");
+
+    let sleeper_policy =
+        SchedulePolicy::fifo(RtPriority::new(40).expect("probe priority must be valid"));
+    let peer = ax_std::os::arceos::thread::builder("remote-wake-pre-park-peer".into())
+        .stack_size(TEST_STACK_SIZE)
+        .policy(sleeper_policy)
+        .affinity(single_cpu_affinity(cpu_num, sleeper_cpu))
+        .spawn(|| {
+            PRE_PARK_PEER_READY.store(true, Ordering::Release);
+            while !PRE_PARK_YIELD.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            PRE_PARK_PEER_RAN.store(true, Ordering::Release);
+        })
+        .expect("failed to spawn pre-park scheduling peer");
+    wait_for_probe(&PRE_PARK_PEER_READY, "pre-park peer did not start");
 
     // SAFETY: the inert extension owns no data, its one-shot switch callback
     // performs only a fixed upper-bounded atomic probe, and its drop callback
@@ -151,12 +190,30 @@ pub fn run() -> crate::TestResult {
     let extension = unsafe { ThreadExtension::new(0, &SWITCH_OUT_PROBE_OPS) };
     // SAFETY: this call transfers the extension's unique logical ownership and
     // installs the affinity before publishing the scheduler thread.
-    let sleeper = unsafe {
-        ax_std::os::arceos::thread::spawn_raw_with_extension_and_affinity(
-            move || {
+    let sleeper = {
+        ax_std::os::arceos::thread::builder("remote-wake-on-cpu".into())
+            .stack_size(TEST_STACK_SIZE)
+            .policy(sleeper_policy)
+            .extension(extension)
+            .affinity(single_cpu_affinity(cpu_num, sleeper_cpu))
+            .spawn(move || {
                 assert_eq!(this_cpu_id(), sleeper_cpu);
                 SLEEPER_CPU.store(this_cpu_id(), Ordering::Release);
                 STALL_ARMED.store(true, Ordering::Release);
+                // A real switch before parking must not consume the blocked
+                // switch-out probe. Equal-priority FIFO peers rotate on yield.
+                PRE_PARK_YIELD.store(true, Ordering::Release);
+                thread::yield_now();
+                assert!(
+                    PRE_PARK_PEER_RAN.load(Ordering::Acquire),
+                    "sleeper did not switch to its pre-park peer"
+                );
+                let current = current_thread_id().expect("sleeper must have a task identity");
+                ThreadHandle::lookup(current)
+                    .and_then(|thread| {
+                        thread.set_policy(SchedulePolicy::fair(Nice::ZERO, FairMode::Normal))
+                    })
+                    .expect("sleeper must restore Fair policy before parking");
                 api::ax_wait_queue_wait_until(&SLEEP_WQ, || GO.load(Ordering::Acquire), None);
                 assert_eq!(
                     this_cpu_id(),
@@ -165,12 +222,7 @@ pub fn run() -> crate::TestResult {
                 );
                 DONE.store(true, Ordering::Release);
                 api::ax_wait_queue_wake(&DONE_WQ, 1);
-            },
-            "remote-wake-on-cpu".into(),
-            TEST_STACK_SIZE,
-            Some(extension),
-            Some(single_cpu_affinity(cpu_num, sleeper_cpu)),
-        )
+            })
     }
     .expect("failed to spawn remote sleeper with switch-out probe");
 
@@ -206,6 +258,7 @@ pub fn run() -> crate::TestResult {
         ),
         "remote wait-queue wakeup did not make bounded progress"
     );
-    ax_std::os::arceos::thread::join_thread(sleeper).expect("remote sleeper must exit cleanly");
+    (sleeper).join().expect("remote sleeper must exit cleanly");
+    peer.join().expect("pre-park peer must exit cleanly");
     Ok(())
 }

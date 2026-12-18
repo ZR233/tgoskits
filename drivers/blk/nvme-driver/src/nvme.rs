@@ -23,6 +23,7 @@ const ADMIN_QUEUE_DEPTH: usize = 64;
 const DEFAULT_IO_QUEUE_DEPTH: usize = 64;
 const IDENTIFY_BYTES: usize = 4096;
 
+/// Owned NVMe controller with an administration queue and optional I/O queues.
 pub struct Nvme {
     bar: NonNull<NvmeReg>,
     _mmio: Option<Mmio>,
@@ -41,6 +42,7 @@ pub struct Nvme {
     intx_io_ready: Arc<AtomicBool>,
 }
 
+/// Interrupt routing and queue-count policy for an [`Nvme`] controller.
 #[derive(Debug, Clone)]
 pub struct Config {
     page_size: usize,
@@ -120,6 +122,12 @@ struct IdentifyPending<T> {
 }
 
 impl Nvme {
+    /// Maps an NVMe register BAR and creates a controller ready for initialization.
+    ///
+    /// `page_size` in `config` must be a power of two of at least 4096 bytes.
+    /// Returns a mapping, allocation, or validation error if the BAR cannot be
+    /// mapped, the controller cannot hold a single command, or queue memory
+    /// cannot be allocated.
     pub fn new(
         bar_addr: impl Into<MmioAddr>,
         bar_size: usize,
@@ -183,6 +191,7 @@ impl Nvme {
         Ok(nvme)
     }
 
+    /// Returns the DMA address-domain capabilities supplied by the caller.
     pub const fn dma_info(&self) -> dma_api::DmaDeviceInfo {
         self.dma.info()
     }
@@ -251,7 +260,8 @@ impl Nvme {
         let state = mem::replace(&mut self.init_state, NvmeInitState::Failed);
         match state {
             NvmeInitState::IdentifyController(pending) => {
-                let controller = parse_identify(pending);
+                let controller = parse_identify(pending)
+                    .ok_or(Error::Unknown("invalid NVMe Identify Controller data"))?;
                 self.sqes = u32::from(controller.sqes_min);
                 self.cqes = u32::from(controller.cqes_min);
                 self.num_ns = controller.number_of_namespaces as usize;
@@ -330,9 +340,9 @@ impl Nvme {
                     .ok_or(Error::Unknown("active NVMe namespace disappeared"))?;
                 let namespace = Namespace {
                     id: namespace_id,
-                    lba_size: namespace.lba_size as usize,
-                    lba_count: namespace.namespace_size as usize,
-                    metadata_size: namespace.metadata_size as usize,
+                    lba_size: namespace.lba_size,
+                    lba_count: namespace.namespace_size,
+                    metadata_size: usize::from(namespace.metadata_size),
                 };
                 self.namespace = Some(namespace);
                 self.init_state = NvmeInitState::Ready;
@@ -413,14 +423,17 @@ impl Nvme {
         Ok(())
     }
 
+    /// Returns the number of I/O queues that have been created for this controller.
     pub fn io_queue_count(&self) -> usize {
         self.io_queues.len()
     }
 
+    /// Returns the number of I/O queue pairs requested by the configuration.
     pub fn configured_io_queue_count(&self) -> usize {
         self.config.io_queue_pair_count
     }
 
+    /// Returns the controller page size in bytes.
     pub fn page_size(&self) -> usize {
         self.page_size
     }
@@ -429,6 +442,7 @@ impl Nvme {
         self.max_transfer_bytes
     }
 
+    /// Returns whether MSI-X is enabled instead of legacy single-vector INTx.
     pub fn msix_interrupts_enabled(&self) -> bool {
         self.config.msix
     }
@@ -518,6 +532,7 @@ impl Nvme {
             .map_err(Into::into)
     }
 
+    /// Returns the controller-reported NVMe version as `(major, minor, tertiary)`.
     pub fn version(&self) -> (usize, usize, usize) {
         self.reg().version()
     }
@@ -540,18 +555,24 @@ fn controller_max_transfer_bytes(minimum_page_size: usize, mdts: u8) -> Option<u
         None
     } else {
         Some(
-            minimum_page_size
+            1usize
                 .checked_shl(u32::from(mdts))
+                .and_then(|scale| minimum_page_size.checked_mul(scale))
                 .unwrap_or(usize::MAX),
         )
     }
 }
 
+/// Geometry and identifier of the active NVMe namespace.
 #[derive(Debug, Clone, Copy)]
 pub struct Namespace {
+    /// Namespace identifier (`NSID`) used in commands.
     pub id: u32,
+    /// Logical block size in bytes.
     pub lba_size: usize,
-    pub lba_count: usize,
+    /// Number of addressable logical blocks.
+    pub lba_count: u64,
+    /// Per-block metadata size in bytes.
     pub metadata_size: usize,
 }
 
@@ -591,5 +612,8 @@ mod tests {
             controller_max_transfer_bytes(64 * 1024, 1),
             Some(128 * 1024)
         );
+        for mdts in [(usize::BITS - 12) as u8, u8::MAX] {
+            assert_eq!(controller_max_transfer_bytes(4096, mdts), Some(usize::MAX));
+        }
     }
 }

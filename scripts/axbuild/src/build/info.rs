@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use anyhow::bail;
 
 use super::*;
@@ -28,21 +30,250 @@ pub(crate) fn toolchain_rustflags(env: &HashMap<String, String>) -> Vec<String> 
     flags
 }
 
-pub(super) fn features_enable_stack_protector(features: &[String]) -> bool {
-    features.iter().any(|feature| {
-        matches!(
-            feature.as_str(),
-            "stack-protector" | "ax-std/stack-protector" | "starry-kernel/stack-protector"
-        )
+enum FeatureResolutionEvent {
+    ActivatePackage {
+        package: String,
+        include_default: bool,
+        features: Vec<String>,
+    },
+    EnableDependency {
+        owner: String,
+        dependency: String,
+        feature: Option<String>,
+    },
+    EnableFeature {
+        package: String,
+        feature: String,
+    },
+}
+
+fn dependency_for<'a>(package: &'a Package, name: &str) -> Option<&'a cargo_metadata::Dependency> {
+    package.dependencies.iter().find(|dependency| {
+        dependency.name == name
+            || dependency.rename.as_deref() == Some(name)
+            || (name == "axlibc" && dependency.name == "ax-libc")
     })
 }
 
-pub(crate) fn toolchain_rustflags_for_features(
-    env: &HashMap<String, String>,
+fn dependency_package_name(
+    metadata: &Metadata,
+    dependency: &cargo_metadata::Dependency,
+) -> Option<String> {
+    let candidates = [
+        dependency.name.as_str(),
+        dependency.rename.as_deref().unwrap_or(""),
+    ];
+    candidates.into_iter().find_map(|candidate| {
+        metadata
+            .packages
+            .iter()
+            .find(|package| {
+                metadata.workspace_members.contains(&package.id) && package.name == candidate
+            })
+            .map(|package| package.name.to_string())
+    })
+}
+
+fn feature_resolution_has_mmu(
+    package: &str,
+    metadata: &Metadata,
+    requested_features: &[String],
+    include_default_features: bool,
+) -> anyhow::Result<bool> {
+    let mut events = VecDeque::from([FeatureResolutionEvent::ActivatePackage {
+        package: package.to_string(),
+        include_default: include_default_features,
+        features: requested_features.to_vec(),
+    }]);
+    let mut activated_packages = HashSet::new();
+    let mut activated_dependencies = HashSet::new();
+    let mut visited_features = HashSet::new();
+
+    while let Some(event) = events.pop_front() {
+        match event {
+            FeatureResolutionEvent::ActivatePackage {
+                package,
+                include_default,
+                features,
+            } => {
+                let package_info = workspace_package(metadata, &package)?;
+                if activated_packages.insert(package.clone()) {
+                    if include_default && package_info.features.contains_key("default") {
+                        events.push_back(FeatureResolutionEvent::EnableFeature {
+                            package: package.clone(),
+                            feature: "default".to_string(),
+                        });
+                    }
+                    for dependency in package_info
+                        .dependencies
+                        .iter()
+                        .filter(|dependency| !dependency.optional)
+                    {
+                        events.push_back(FeatureResolutionEvent::EnableDependency {
+                            owner: package.clone(),
+                            dependency: dependency.name.clone(),
+                            feature: None,
+                        });
+                    }
+                }
+                for feature in features {
+                    if package_info.features.contains_key(&feature) {
+                        events.push_back(FeatureResolutionEvent::EnableFeature {
+                            package: package.clone(),
+                            feature,
+                        });
+                    } else if let Some((dependency, feature)) = feature.split_once('/') {
+                        events.push_back(FeatureResolutionEvent::EnableDependency {
+                            owner: package.clone(),
+                            dependency: dependency.to_string(),
+                            feature: Some(feature.to_string()),
+                        });
+                    } else if dependency_for(package_info, &feature).is_some() {
+                        events.push_back(FeatureResolutionEvent::EnableDependency {
+                            owner: package.clone(),
+                            dependency: feature,
+                            feature: None,
+                        });
+                    }
+                }
+            }
+            FeatureResolutionEvent::EnableDependency {
+                owner,
+                dependency,
+                feature,
+            } => {
+                let owner_info = workspace_package(metadata, &owner)?;
+                let optional_feature = dependency.ends_with('?');
+                let dependency_name = dependency.trim_end_matches('?');
+                let Some(dependency_info) = dependency_for(owner_info, dependency_name) else {
+                    continue;
+                };
+                let dependency_key = (owner.clone(), dependency_name.to_string());
+                if optional_feature && !activated_dependencies.contains(&dependency_key) {
+                    continue;
+                }
+                let Some(dependency_package) = dependency_package_name(metadata, dependency_info)
+                else {
+                    continue;
+                };
+                if activated_dependencies.insert(dependency_key) {
+                    events.push_back(FeatureResolutionEvent::ActivatePackage {
+                        package: dependency_package.clone(),
+                        include_default: dependency_info.uses_default_features,
+                        features: dependency_info.features.clone(),
+                    });
+                }
+                if let Some(feature) = feature {
+                    events.push_back(FeatureResolutionEvent::EnableFeature {
+                        package: dependency_package,
+                        feature,
+                    });
+                }
+            }
+            FeatureResolutionEvent::EnableFeature { package, feature } => {
+                if !visited_features.insert((package.clone(), feature.clone())) {
+                    continue;
+                }
+                if package == "ax-runtime" && feature == "paging" {
+                    return Ok(true);
+                }
+                let package_info = workspace_package(metadata, &package)?;
+                let Some(values) = package_info.features.get(&feature) else {
+                    continue;
+                };
+                for value in values {
+                    if let Some(dependency) = value.strip_prefix("dep:") {
+                        events.push_back(FeatureResolutionEvent::EnableDependency {
+                            owner: package.clone(),
+                            dependency: dependency.to_string(),
+                            feature: None,
+                        });
+                    } else if let Some((dependency, feature)) = value.split_once('/') {
+                        events.push_back(FeatureResolutionEvent::EnableDependency {
+                            owner: package.clone(),
+                            dependency: dependency.to_string(),
+                            feature: Some(feature.to_string()),
+                        });
+                    } else if package_info.features.contains_key(value) {
+                        events.push_back(FeatureResolutionEvent::EnableFeature {
+                            package: package.clone(),
+                            feature: value.clone(),
+                        });
+                    } else if dependency_for(package_info, value).is_some() {
+                        events.push_back(FeatureResolutionEvent::EnableDependency {
+                            owner: package.clone(),
+                            dependency: value.clone(),
+                            feature: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Returns whether Cargo's default and requested package features select an MMU-backed
+/// ArceOS dependency. This closes the gap between Cargo's feature resolver and the
+/// explicit `CommonConfig.features` list used to construct rustflags.
+pub(crate) fn package_enables_mmu(
+    package: &str,
+    metadata: &Metadata,
+    requested_features: &[String],
+) -> anyhow::Result<bool> {
+    package_enables_mmu_with_defaults(package, metadata, requested_features, true)
+}
+
+pub(crate) fn package_enables_mmu_with_defaults(
+    package: &str,
+    metadata: &Metadata,
+    requested_features: &[String],
+    include_default_features: bool,
+) -> anyhow::Result<bool> {
+    feature_resolution_has_mmu(
+        package,
+        metadata,
+        requested_features,
+        include_default_features,
+    )
+}
+
+/// Returns whether the selected package feature graph enables the MMU provider.
+pub(crate) fn package_mmu_enabled(
+    package: &str,
+    metadata: &Metadata,
     features: &[String],
+    include_default_features: bool,
+) -> anyhow::Result<bool> {
+    package_enables_mmu_with_defaults(package, metadata, features, include_default_features)
+}
+
+fn package_mmu_feature_marker(
+    package: &str,
+    metadata: &Metadata,
+) -> anyhow::Result<Option<String>> {
+    let package = workspace_package(metadata, package)?;
+    if package.features.contains_key("paging") {
+        return Ok(Some("paging".to_string()));
+    }
+    for dependency in ["ax-std", "ax-runtime", "ax-hal", "ax-libc", "axlibc"] {
+        if package
+            .dependencies
+            .iter()
+            .any(|candidate| candidate.name == dependency)
+        {
+            return Ok(Some(format!("{dependency}/paging")));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn toolchain_rustflags_for_mmu(
+    env: &HashMap<String, String>,
+    mmu_enabled: bool,
 ) -> Vec<String> {
     let mut flags = toolchain_rustflags(env);
-    if features_enable_stack_protector(features) {
+    if mmu_enabled {
         flags.push("-Zstack-protector=strong".to_string());
     }
     flags
@@ -54,6 +285,23 @@ pub(crate) fn toolchain_rustflags_for_features(
 /// target-specific so linker, relocation, and platform flags continue to merge
 /// with command-specific test, coverage, or profiling arguments.
 pub(crate) fn append_cargo_rustflags(cargo: &mut Cargo, flags: &[&str]) {
+    append_cargo_rustflags_from(cargo, flags, None);
+}
+
+pub(crate) fn append_cargo_rustflags_with_files(
+    cargo: &mut Cargo,
+    flags: &[&str],
+    files: &BuildFiles,
+) {
+    let source = cargo
+        .extra_config
+        .as_deref()
+        .and_then(|path| files.contents(Path::new(path)))
+        .map(str::to_owned);
+    append_cargo_rustflags_from(cargo, flags, source.as_deref());
+}
+
+fn append_cargo_rustflags_from(cargo: &mut Cargo, flags: &[&str], source: Option<&str>) {
     const ENCODED_KEY: &str = "CARGO_ENCODED_RUSTFLAGS";
     const PLAIN_KEY: &str = "RUSTFLAGS";
     const BUILD_KEY: &str = "CARGO_BUILD_RUSTFLAGS";
@@ -102,7 +350,7 @@ pub(crate) fn append_cargo_rustflags(cargo: &mut Cargo, flags: &[&str]) {
         return;
     }
 
-    if let Some(active) = extra_config_rustflags(cargo, target_scope) {
+    if let Some(active) = extra_config_rustflags(cargo, target_scope, source) {
         append_config_rustflags_overlay(cargo, target_scope, Some(active), flags);
         return;
     }
@@ -116,7 +364,7 @@ pub(crate) fn append_cargo_rustflags(cargo: &mut Cargo, flags: &[&str]) {
         return;
     }
 
-    if let Some(active) = extra_config_rustflags(cargo, build_scope) {
+    if let Some(active) = extra_config_rustflags(cargo, build_scope, source) {
         append_config_rustflags_overlay(cargo, build_scope, Some(active), flags);
         return;
     }
@@ -289,12 +537,18 @@ impl RustflagsValue {
     }
 }
 
-fn extra_config_rustflags(cargo: &Cargo, scope: RustflagsScope<'_>) -> Option<RustflagsValue> {
+fn extra_config_rustflags(
+    cargo: &Cargo,
+    scope: RustflagsScope<'_>,
+    source: Option<&str>,
+) -> Option<RustflagsValue> {
     let config = cargo.extra_config.as_deref()?;
     if config.starts_with("http://") || config.starts_with("https://") {
         return None;
     }
-    let source = fs::read_to_string(config).ok()?;
+    let source = source
+        .map(str::to_owned)
+        .or_else(|| fs::read_to_string(config).ok())?;
     let table = toml::from_str::<toml::Table>(&source).ok()?;
     RustflagsValue::parse(scope.find(&table)?)
 }
@@ -357,21 +611,6 @@ fn append_rustflag_sequence(active_flags: &mut Vec<String>, flags: &[&str]) -> b
     true
 }
 
-/// Whether the build config enables target backtrace support (frame pointers / unwind).
-///
-/// Matches [`toolchain_rustflags`]: `BACKTRACE=y` or `DWARF=y` in `[env]`.
-pub(crate) fn build_info_enables_backtrace(info: &BuildInfo) -> bool {
-    let dwarf = env_truthy(&info.env, "DWARF");
-    env_truthy(&info.env, "BACKTRACE") || dwarf
-}
-
-/// Read a per-target `build-*.toml` and check [`build_info_enables_backtrace`].
-pub(crate) fn build_info_enables_backtrace_path(path: &Path) -> bool {
-    load_build_info::<BuildInfo>(path)
-        .ok()
-        .is_some_and(|info| build_info_enables_backtrace(&info))
-}
-
 pub(super) const TARGET_JSON_ROOT: &str = "scripts/targets";
 pub(super) const PIE_TARGET_DIR: &str = "pie";
 pub(crate) const ARCEOS_LINKER_SCRIPT: &str = "linker.x";
@@ -412,312 +651,436 @@ impl BareKernelLinkMode {
     }
 }
 
-#[derive(Debug, Clone, JsonSchema, Deserialize, Serialize, PartialEq)]
-pub struct BuildInfo {
-    /// Environment variables to set during the build.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub env: HashMap<String, String>,
-    /// Cargo features to enable.
-    pub features: Vec<String>,
-    /// Log level feature to automatically enable.
-    pub log: LogLevel,
-    /// Maximum number of CPUs to expose to the build.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cpu_num: Option<usize>,
+/// Converts the shared log level to the runner's configuration contract.
+pub(crate) fn runner_log_level(log: LogLevel) -> ostool::build::config::LogLevel {
+    match log {
+        LogLevel::Trace => ostool::build::config::LogLevel::Trace,
+        LogLevel::Debug => ostool::build::config::LogLevel::Debug,
+        LogLevel::Info => ostool::build::config::LogLevel::Info,
+        LogLevel::Warn => ostool::build::config::LogLevel::Warn,
+        LogLevel::Error => ostool::build::config::LogLevel::Error,
+    }
 }
 
-impl BuildInfo {
-    pub fn with_features<T: AsRef<str>>(mut self, features: impl AsRef<[T]>) -> Self {
-        let features = features
-            .as_ref()
-            .iter()
-            .map(|feature| feature.as_ref().to_string())
-            .collect();
-        self.features = features;
-        self
+pub(crate) fn into_base_cargo_config(
+    config: CommonConfig,
+    package: String,
+    target: String,
+    args: Vec<String>,
+    runtime: RuntimeValues,
+) -> Cargo {
+    let mut env: HashMap<_, _> = config.env.into_iter().collect();
+    env.insert("AX_LOG".into(), format!("{:?}", config.log).to_lowercase());
+    env.insert("SMP".into(), runtime.cpu_capacity.to_string());
+    env.insert(
+        "AX_TASK_STACK_SIZE".into(),
+        runtime.task_stack_size.to_string(),
+    );
+    env.insert(
+        "AX_SCHEDULER_TICK_MS".into(),
+        runtime.scheduler_tick_ms.to_string(),
+    );
+    env.insert("AX_NOHZ_FULL".into(), runtime.nohz_full.to_string());
+    env.insert(
+        "AX_EXCLUSIVE_CPU_POOL".into(),
+        runtime.exclusive_cpu_pool.to_string(),
+    );
+    env.insert(
+        "AX_HOUSEKEEPING_CPUS".into(),
+        runtime.housekeeping_cpus.to_string(),
+    );
+    Cargo {
+        env,
+        target,
+        package,
+        features: config.features,
+        log: Some(runner_log_level(config.log)),
+        extra_config: None,
+        profile: None,
+        disable_someboot_build_config: true,
+        args,
+        pre_build_cmds: vec![],
+        post_build_cmds: vec![],
+        to_bin: false,
+        bin: None,
+        test: None,
     }
+}
 
-    pub(crate) fn prepare_log_env(&mut self) {
-        self.env
-            .insert("AX_LOG".into(), format!("{:?}", self.log).to_lowercase());
-    }
+pub(crate) fn into_prepared_base_cargo_config_with_metadata(
+    config: CommonConfig,
+    package: &str,
+    target: &str,
+    metadata: &Metadata,
+    axbuild_dir: &Path,
+    runtime: RuntimeValues,
+) -> anyhow::Result<Cargo> {
+    into_prepared_base_cargo_config_with_metadata_and_defaults(
+        config,
+        package,
+        target,
+        metadata,
+        axbuild_dir,
+        true,
+        runtime,
+    )
+}
 
-    pub(crate) fn prepare_max_cpu_num_env(&mut self) -> anyhow::Result<()> {
-        if let Some(max_cpu_num) = self.validated_max_cpu_num()? {
-            self.env.insert("SMP".into(), max_cpu_num.to_string());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn into_base_cargo_config(
-        self,
-        package: String,
-        target: String,
-        args: Vec<String>,
-    ) -> Cargo {
-        // Keep the Cargo artifact as ELF by default. BIN conversion is an
-        // explicit runner/config concern and must not be inferred from target.
-        self.into_base_cargo_config_with_to_bin(package, target, args, false)
-    }
-
-    pub(crate) fn into_base_cargo_config_with_to_bin(
-        self,
-        package: String,
-        target: String,
-        args: Vec<String>,
-        to_bin: bool,
-    ) -> Cargo {
-        Cargo {
-            env: self.env,
-            target,
+pub(crate) fn into_prepared_base_cargo_config_with_metadata_and_defaults(
+    config: CommonConfig,
+    package: &str,
+    target: &str,
+    metadata: &Metadata,
+    axbuild_dir: &Path,
+    include_default_features: bool,
+    runtime: RuntimeValues,
+) -> anyhow::Result<Cargo> {
+    let mut files = BuildFiles::default();
+    let cargo = resolve_std_cargo_config(
+        config,
+        StdBuildInput {
             package,
-            features: self.features,
-            log: Some(self.log),
-            extra_config: None,
-            profile: None,
-            disable_someboot_build_config: true,
-            args,
-            pre_build_cmds: vec![],
-            post_build_cmds: vec![],
-            to_bin,
-            bin: None,
-            test: None,
-        }
-    }
-
-    pub(crate) fn into_base_cargo_config_with_log(
-        mut self,
-        package: String,
-        target: String,
-        args: Vec<String>,
-    ) -> Cargo {
-        self.prepare_log_env();
-        self.prepare_max_cpu_num_env()
-            .expect("max_cpu_num validation should run before cargo config generation");
-        self.into_base_cargo_config(package, target, args)
-    }
-
-    pub(crate) fn into_prepared_base_cargo_config_with_metadata(
-        mut self,
-        package: &str,
-        target: &str,
-        metadata: &Metadata,
-    ) -> anyhow::Result<Cargo> {
-        self.validated_max_cpu_num()?;
-        self.validate_features()?;
-        self.resolve_std_features();
-        // `max_cpu_num` is an explicit build setting. Propagate SMP only when
-        // the caller requested more than one CPU; package metadata never adds
-        // features implicitly.
-        if self.max_cpu_num.is_some_and(|max_cpu_num| max_cpu_num > 1) {
-            self.features.push("smp".to_string());
-            self.resolve_std_features();
-        }
-        let std_target = std_build_target_for(target)?;
-        let fake_lib_dir = std_fake_lib_dir(&std_target.target_name)?;
-        let wrapper = std_linker_wrapper_path(&std_target.target_name, &fake_lib_dir)?;
-        let mut cargo = self.into_base_cargo_config_with_log(
-            package.to_string(),
-            std_target.target.clone(),
-            std_target.cargo_args,
-        );
-        cargo.env.extend(std_target.env);
-        // The std target wrapper needs the original kernel target. This is
-        // build context, not a Cargo feature or platform selection.
-        cargo
-            .env
-            .insert("AX_TARGET".to_string(), target.to_string());
-        let app_features = package_feature_names(package, metadata)?;
-        let axstd_features = package_feature_names(AXSTD_STD_PACKAGE, metadata)?;
-        pass_std_build_nested_features(&mut cargo.features, &app_features, &axstd_features);
-        cargo.pre_build_cmds.push(
-            std_fake_lib_prebuild_script_path(&std_target.target_name, &fake_lib_dir, &cargo.env)?
-                .display()
-                .to_string(),
-        );
-        let rustflags = toolchain_rustflags_for_features(&cargo.env, &cargo.features);
-        cargo.extra_config = Some(
-            std_cargo_config_path(&std_target.target_name, &wrapper, &rustflags)?
-                .display()
-                .to_string(),
-        );
-        Ok(cargo)
-    }
-
-    /// Builds a Rust-`std` kernel through the musl PIE target and linker wrapper.
-    pub(crate) fn into_prepared_std_cargo_config_with_metadata(
-        self,
-        package: &str,
-        target: &str,
-        metadata: &Metadata,
-    ) -> anyhow::Result<Cargo> {
-        self.into_prepared_base_cargo_config_with_metadata(package, target, metadata)
-    }
-
-    /// Builds a freestanding kernel against only `core` and `alloc`.
-    pub(crate) fn into_prepared_no_std_cargo_config_with_metadata(
-        mut self,
-        package: &str,
-        target: &str,
-        metadata: &Metadata,
-        link_mode: BareKernelLinkMode,
-    ) -> anyhow::Result<Cargo> {
-        self.validated_max_cpu_num()?;
-        self.validate_features()?;
-        self.reject_freestanding_std_compat()?;
-        self.enable_package_smp_feature(package, metadata)?;
-
-        let mut rustflags = toolchain_rustflags_for_features(&self.env, &self.features);
-        rustflags.extend(link_mode.rustflags(target));
-        let bare_target = freestanding_build_target_for(target);
-        let args = Self::build_cargo_args(target, &rustflags);
-        let mut cargo =
-            self.into_base_cargo_config_with_log(package.to_string(), bare_target.target, args);
-        cargo.env.extend(bare_target.env);
-        cargo
-            .env
-            .insert("AX_TARGET".to_string(), target.to_string());
-        cargo.to_bin = bare_target_requires_bin(target);
-        Ok(cargo)
-    }
-
-    fn reject_freestanding_std_compat(&self) -> anyhow::Result<()> {
-        if let Some(feature) = self
-            .features
-            .iter()
-            .find(|feature| feature.rsplit('/').next() == Some("std-compat"))
-        {
-            bail!("freestanding no_std build cannot enable `{feature}`");
-        }
-        Ok(())
-    }
-
-    fn enable_package_smp_feature(
-        &mut self,
-        package: &str,
-        metadata: &Metadata,
-    ) -> anyhow::Result<()> {
-        if !self.max_cpu_num.is_some_and(|max_cpu_num| max_cpu_num > 1) {
-            return Ok(());
-        }
-        if package_feature_names(package, metadata)?
-            .iter()
-            .any(|feature| feature == "smp")
-        {
-            self.features.push("smp".to_string());
-            self.features.sort();
-            self.features.dedup();
-        }
-        Ok(())
-    }
-
-    pub(super) fn resolve_std_features(&mut self) {
-        self.features = self
-            .features
-            .iter()
-            .map(|feature| normalize_std_feature(feature))
-            .collect();
-        self.features.sort();
-        self.features.dedup();
-    }
-
-    pub(crate) fn resolve_c_app_features(&mut self) -> anyhow::Result<()> {
-        self.validate_features()?;
-        // `max_cpu_num` is an explicit C build setting; expose the matching ax-std
-        // capability only when the caller requested more than one CPU.
-        if self.max_cpu_num.is_some_and(|max_cpu_num| max_cpu_num > 1) {
-            self.features.push("ax-std/smp".to_string());
-        }
-        self.features.sort();
-        self.features.dedup();
-        Ok(())
-    }
-
-    /// Reject compatibility aliases and removed platform controls instead of silently changing
-    /// the build contract selected by the caller.
-    pub(crate) fn validate_features(&self) -> anyhow::Result<()> {
-        let selects_mode = |mode: &str| {
-            self.features
-                .iter()
-                .any(|feature| feature.rsplit('/').next() == Some(mode))
-        };
-        if selects_mode("uspace") && selects_mode("tls") {
-            bail!(
-                "features `uspace` and `tls` select incompatible CPU-local register ownership \
-                 modes"
-            );
-        }
-        for feature in &self.features {
-            self.validate_feature(feature)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_feature(&self, feature: &str) -> anyhow::Result<()> {
-        if feature == "axstd" || feature.starts_with("axstd/") {
-            bail!(
-                "feature `{feature}` uses the removed `axstd` alias; use the declared Cargo \
-                 feature name instead"
-            );
-        }
-        if is_removed_dynamic_platform_feature(feature) {
-            bail!(
-                "feature `{feature}` is no longer supported; dynamic platform selection is \
-                 automatic, remove the feature from the selected configuration"
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validated_max_cpu_num(&self) -> anyhow::Result<Option<usize>> {
-        match self.max_cpu_num {
-            Some(0) => bail!("max_cpu_num must be greater than 0"),
-            Some(max_cpu_num) => Ok(Some(max_cpu_num)),
-            None => Ok(None),
-        }
-    }
-
-    pub(crate) fn build_cargo_args(target: &str, extra_rustflags: &[String]) -> Vec<String> {
-        let bare_target = freestanding_build_target_for(target);
-        let mut args = bare_target.cargo_args;
-        args.extend(Self::rustflags_cargo_args(
-            &bare_target.target,
-            extra_rustflags,
-        ));
-        args
-    }
-
-    fn rustflags_cargo_args(target: &str, extra_rustflags: &[String]) -> Vec<String> {
-        let mut args = Vec::new();
-        let target_key = Path::new(target)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or(target);
-
-        let rustflags = extra_rustflags.to_vec();
-
-        if !rustflags.is_empty() {
-            args.push("--config".to_string());
-            let rustflags_toml =
-                toml::Value::Array(rustflags.into_iter().map(toml::Value::String).collect())
-                    .to_string();
-            args.push(format!("target.{target_key}.rustflags={rustflags_toml}"));
-        }
-        args
-    }
+            target,
+            metadata,
+            axbuild_dir,
+            include_default_features,
+            runtime,
+        },
+        &mut files,
+    )?;
+    files.materialize()?;
+    Ok(cargo)
 }
 
+pub(crate) struct StdBuildInput<'a> {
+    pub(crate) package: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) metadata: &'a Metadata,
+    pub(crate) axbuild_dir: &'a Path,
+    pub(crate) include_default_features: bool,
+    pub(crate) runtime: RuntimeValues,
+}
+
+pub(crate) fn resolve_std_cargo_config(
+    mut config: CommonConfig,
+    input: StdBuildInput<'_>,
+    files: &mut BuildFiles,
+) -> anyhow::Result<Cargo> {
+    let StdBuildInput {
+        package,
+        target,
+        metadata,
+        axbuild_dir,
+        include_default_features,
+        runtime,
+    } = input;
+    normalize_mmu_feature_aliases(&mut config, package, metadata)?;
+    let mmu_enabled = package_mmu_enabled(
+        package,
+        metadata,
+        &config.features,
+        include_default_features,
+    )?;
+    config.validate()?;
+    validate_features(&config)?;
+    let app_features = package_feature_names(package, metadata)?;
+    let axstd_features = package_feature_names(AXSTD_STD_PACKAGE, metadata)?;
+    config.features = resolved_std_build_features(&config, &app_features, &axstd_features)?;
+    let std_target = std_build_target_for(target)?;
+    let fake_lib_dir = std_fake_lib_dir(axbuild_dir, &std_target.target_name, files);
+    let wrapper =
+        std_linker_wrapper_path(axbuild_dir, &std_target.target_name, &fake_lib_dir, files)?;
+    let extra_rustflags = std::mem::take(&mut config.rustflags);
+    let mut cargo = into_base_cargo_config(
+        config,
+        package.to_string(),
+        std_target.target.clone(),
+        std_target.cargo_args,
+        runtime,
+    );
+    cargo.env.extend(std_target.env);
+    // The std target wrapper needs the original kernel target. This is
+    // build context, not a Cargo feature or platform selection.
+    cargo
+        .env
+        .insert("AX_TARGET".to_string(), target.to_string());
+    cargo.pre_build_cmds.push(
+        std_fake_lib_prebuild_script_path(
+            axbuild_dir,
+            &std_target.target_name,
+            &fake_lib_dir,
+            &cargo.env,
+            files,
+        )
+        .display()
+        .to_string(),
+    );
+    let rustflags = toolchain_rustflags_for_mmu(&cargo.env, mmu_enabled);
+    cargo.extra_config = Some(
+        std_cargo_config_path(
+            axbuild_dir,
+            &std_target.target_name,
+            &wrapper,
+            &rustflags,
+            files,
+        )?
+        .display()
+        .to_string(),
+    );
+    append_cargo_rustflags_with_files(
+        &mut cargo,
+        &extra_rustflags
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        files,
+    );
+    Ok(cargo)
+}
+
+/// Builds a Rust-`std` kernel through the musl PIE target and linker wrapper.
+pub(crate) fn into_prepared_std_cargo_config_with_metadata(
+    config: CommonConfig,
+    package: &str,
+    target: &str,
+    metadata: &Metadata,
+    axbuild_dir: &Path,
+    runtime: RuntimeValues,
+) -> anyhow::Result<Cargo> {
+    into_prepared_base_cargo_config_with_metadata(
+        config,
+        package,
+        target,
+        metadata,
+        axbuild_dir,
+        runtime,
+    )
+}
+
+/// Builds a freestanding kernel against only `core` and `alloc`.
+pub(crate) fn into_prepared_no_std_cargo_config_with_metadata(
+    config: CommonConfig,
+    package: &str,
+    target: &str,
+    metadata: &Metadata,
+    link_mode: BareKernelLinkMode,
+    runtime: RuntimeValues,
+) -> anyhow::Result<Cargo> {
+    into_prepared_no_std_cargo_config_with_metadata_and_defaults(
+        config, package, target, metadata, link_mode, true, runtime,
+    )
+}
+
+pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
+    mut config: CommonConfig,
+    package: &str,
+    target: &str,
+    metadata: &Metadata,
+    link_mode: BareKernelLinkMode,
+    include_default_features: bool,
+    runtime: RuntimeValues,
+) -> anyhow::Result<Cargo> {
+    normalize_mmu_feature_aliases(&mut config, package, metadata)?;
+    let mmu_enabled = package_mmu_enabled(
+        package,
+        metadata,
+        &config.features,
+        include_default_features,
+    )?;
+    config.validate()?;
+    validate_features(&config)?;
+    reject_freestanding_std_compat(&config)?;
+    enable_package_smp_feature(&mut config, package, metadata)?;
+
+    let build_env = config
+        .env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut rustflags = toolchain_rustflags_for_mmu(&build_env, mmu_enabled);
+    rustflags.extend(link_mode.rustflags(target));
+    let bare_target = freestanding_build_target_for(target);
+    let args = build_cargo_args(target, &rustflags);
+    let extra_rustflags = std::mem::take(&mut config.rustflags);
+    let mut cargo = into_base_cargo_config(
+        config,
+        package.to_string(),
+        bare_target.target,
+        args,
+        runtime,
+    );
+    cargo.env.extend(bare_target.env);
+    cargo
+        .env
+        .insert("AX_TARGET".to_string(), target.to_string());
+    cargo.to_bin = bare_target_requires_bin(target);
+    append_cargo_rustflags(
+        &mut cargo,
+        &extra_rustflags
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    Ok(cargo)
+}
+
+fn reject_freestanding_std_compat(config: &CommonConfig) -> anyhow::Result<()> {
+    if let Some(feature) = config
+        .features
+        .iter()
+        .find(|feature| feature.rsplit('/').next() == Some("std-compat"))
+    {
+        bail!("freestanding no_std build cannot enable `{feature}`");
+    }
+    Ok(())
+}
+
+fn enable_package_smp_feature(
+    config: &mut CommonConfig,
+    package: &str,
+    metadata: &Metadata,
+) -> anyhow::Result<()> {
+    if !config
+        .max_cpu_num
+        .is_some_and(|max_cpu_num| max_cpu_num > 1)
+    {
+        return Ok(());
+    }
+    if package_feature_names(package, metadata)?
+        .iter()
+        .any(|feature| feature == "smp")
+    {
+        config.features.push("smp".to_string());
+        config.features.sort();
+        config.features.dedup();
+    }
+    Ok(())
+}
+
+fn normalize_mmu_feature_aliases(
+    config: &mut CommonConfig,
+    package: &str,
+    metadata: &Metadata,
+) -> anyhow::Result<()> {
+    if !config
+        .features
+        .iter()
+        .any(|feature| feature == "axlibc/paging")
+    {
+        return Ok(());
+    }
+
+    let marker = package_mmu_feature_marker(package, metadata)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "feature `axlibc/paging` cannot be normalized for package `{package}`; use a package \
+             with a paging capability"
+        )
+    })?;
+    for feature in &mut config.features {
+        if feature == "axlibc/paging" {
+            *feature = marker.clone();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_c_app_features(config: &mut CommonConfig) -> anyhow::Result<()> {
+    validate_features(config)?;
+    // `max_cpu_num` is an explicit C build setting; expose the matching ax-std
+    // capability only when the caller requested more than one CPU.
+    if config
+        .max_cpu_num
+        .is_some_and(|max_cpu_num| max_cpu_num > 1)
+    {
+        config.features.push("ax-std/smp".to_string());
+    }
+    config.features.sort();
+    config.features.dedup();
+    Ok(())
+}
+
+/// Reject compatibility aliases and removed platform controls instead of silently changing
+/// the build contract selected by the caller.
+pub(crate) fn validate_features(config: &CommonConfig) -> anyhow::Result<()> {
+    let selects_mode = |mode: &str| {
+        config
+            .features
+            .iter()
+            .any(|feature| feature.rsplit('/').next() == Some(mode))
+    };
+    if selects_mode("uspace") && selects_mode("tls") {
+        bail!("features `uspace` and `tls` select incompatible CPU-local register ownership modes");
+    }
+    for feature in &config.features {
+        validate_feature(feature)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_feature(feature: &str) -> anyhow::Result<()> {
+    if feature == "axstd" || feature.starts_with("axstd/") {
+        bail!(
+            "feature `{feature}` uses the removed `axstd` alias; use the declared Cargo feature \
+             name instead"
+        );
+    }
+    if is_removed_dynamic_platform_feature(feature) {
+        bail!(
+            "feature `{feature}` is no longer supported; dynamic platform selection is automatic, \
+             remove the feature from the selected configuration"
+        );
+    }
+    if is_removed_stack_hardening_feature(feature) {
+        bail!(
+            "feature `{feature}` was removed; enable the canonical `paging` capability \
+             (`ax-std/paging` for system builds) instead"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn build_cargo_args(target: &str, extra_rustflags: &[String]) -> Vec<String> {
+    let bare_target = freestanding_build_target_for(target);
+    let mut args = bare_target.cargo_args;
+    let mut rustflags = bare_target.rustflags;
+    rustflags.extend_from_slice(extra_rustflags);
+    args.extend(rustflags_cargo_args(&bare_target.target, &rustflags));
+    args
+}
+
+fn rustflags_cargo_args(target: &str, extra_rustflags: &[String]) -> Vec<String> {
+    let mut args = Vec::new();
+    let target_key = Path::new(target)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(target);
+
+    let rustflags = extra_rustflags.to_vec();
+
+    if !rustflags.is_empty() {
+        args.push("--config".to_string());
+        let rustflags_toml =
+            toml::Value::Array(rustflags.into_iter().map(toml::Value::String).collect())
+                .to_string();
+        args.push(format!("target.{target_key}.rustflags={rustflags_toml}"));
+    }
+    args
+}
 fn bare_target_requires_bin(target: &str) -> bool {
     target.starts_with("aarch64-") || target.starts_with("riscv64")
 }
 
-impl Default for BuildInfo {
-    fn default() -> Self {
-        Self {
-            env: HashMap::new(),
-            log: LogLevel::Warn,
-            features: Vec::new(),
-            max_cpu_num: None,
-        }
+/// Resolves features identically for suite planning and real std builds.
+pub(crate) fn resolved_std_build_features(
+    config: &CommonConfig,
+    app_features: &[String],
+    axstd_features: &[String],
+) -> anyhow::Result<Vec<String>> {
+    config.validate()?;
+    let mut features = config.features.clone();
+    if config.max_cpu_num.is_some_and(|cpus| cpus > 1) {
+        features.push("smp".to_owned());
     }
+    pass_std_build_nested_features(&mut features, app_features, axstd_features);
+    Ok(features)
 }

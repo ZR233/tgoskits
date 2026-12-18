@@ -17,17 +17,22 @@ mod fixed_regulator;
 #[cfg(feature = "rockchip-soc")]
 pub(crate) mod rockchip;
 #[cfg(any(feature = "rk3588-cpufreq", feature = "rockchip-dwmmc"))]
+/// Rockchip SCMI clock protocol and clock-control helpers.
 pub mod scmi;
 #[cfg(feature = "starfive-soc")]
 mod starfive;
 
+#[cfg(feature = "rk3588-cpufreq-thermal-test")]
+pub use rockchip::cpufreq::set_test_cpu_temperature_mc;
 #[cfg(feature = "rockchip-soc")]
 pub use rockchip::{RockchipFdtPinctrlParser, RockchipPinCtrl};
 
 #[cfg(not(feature = "rockchip-soc"))]
+/// Unavailable Rockchip pinctrl placeholder when the SoC backend is disabled.
 pub struct RockchipPinCtrl;
 
 #[cfg(not(feature = "rockchip-soc"))]
+/// Unavailable Rockchip FDT pinctrl parser placeholder.
 pub struct RockchipFdtPinctrlParser;
 
 #[cfg(not(feature = "rockchip-soc"))]
@@ -39,6 +44,12 @@ impl rdrive::DriverGeneric for RockchipPinCtrl {
 
 #[cfg(not(feature = "rockchip-soc"))]
 impl RockchipPinCtrl {
+    /// Reports that fixed-regulator control requires the Rockchip SoC backend.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`rdrive::probe::OnProbeError`] in this placeholder
+    /// implementation.
     pub fn enable_fixed_regulator(
         &mut self,
         phandle: fdt_edit::Phandle,
@@ -48,3 +59,6 @@ impl RockchipPinCtrl {
         )))
     }
 }
+
+#[cfg(feature = "pwm")]
+mod cv181x_clock;

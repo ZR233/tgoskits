@@ -26,9 +26,15 @@ bitflags::bitflags! {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IomapDecision {
     /// The platform already provided a valid virtual address.
-    Mapped(VirtAddr),
+    Mapped(
+        /// Virtual address of the existing platform-managed mapping.
+        VirtAddr,
+    ),
     /// Use the generic page-table-backed mapper with this physical address.
-    UseGeneric(PhysAddr),
+    UseGeneric(
+        /// Physical address that the generic mapper should map.
+        PhysAddr,
+    ),
 }
 
 /// Platform error for an MMIO mapping request.
@@ -119,6 +125,17 @@ pub enum CpuSharedMemoryModel {
     Unsupported,
 }
 
+/// Domain covered by AArch64 stage-one TLB maintenance for shared tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StageOneTlbDomain {
+    /// All CPUs that can walk a shared EL1 or EL2 stage-one table are in one
+    /// Inner Shareable domain and receive architected `TLBI ...IS` operations.
+    InnerShareable,
+    /// The platform has not established a domain that permits shared-table
+    /// break-before-make without waiting for remote software acknowledgments.
+    Unavailable,
+}
+
 bitflags::bitflags! {
     /// The flags of a physical memory region.
     #[derive(Clone, Copy)]
@@ -137,6 +154,10 @@ bitflags::bitflags! {
         const RESERVED      = 1 << 6;
         /// Free memory for allocation.
         const FREE          = 1 << 7;
+        /// This physical interval must not be included in the direct map.
+        const NO_MAP        = 1 << 8;
+        /// Archive-backed RAM released after consuming the initramfs.
+        const RECLAIMABLE   = 1 << 9;
     }
 }
 
@@ -245,23 +266,18 @@ pub trait MemIf {
     /// runtime to a single CPU; it does not request queue-local cache flushing.
     fn cpu_shared_memory_model() -> CpuSharedMemoryModel;
 
-    /// Returns all physical memory (RAM) ranges on the platform.
+    /// Returns the domain reached by synchronous AArch64 stage-one TLB
+    /// maintenance for tables shared by CPUs admitted to the runtime.
     ///
-    /// All memory ranges except reserved ranges (including the kernel loaded
-    /// range) are free for allocation.
-    fn phys_ram_ranges() -> &'static [RawRange];
+    /// The platform must establish this before the first runtime page-table
+    /// replacement and keep it true for every CPU it subsequently starts.
+    fn stage_one_tlb_domain() -> StageOneTlbDomain;
 
-    /// Returns all reserved physical memory ranges on the platform.
+    /// Returns the sorted physical memory inventory after boot handoff.
     ///
-    /// Reserved memory can be contained in [`phys_ram_ranges`], they are not
-    /// allocatable but should be mapped to kernel's address space.
-    ///
-    /// Note that the ranges returned should not include the range where the
-    /// kernel is loaded.
-    fn reserved_phys_ram_ranges() -> &'static [RawRange];
-
-    /// Returns all device memory (MMIO) ranges on the platform.
-    fn mmio_ranges() -> &'static [RawRange];
+    /// Ownership and mapping flags describe the same interval. Entries are
+    /// disjoint; excluded memory is marked with [`MemRegionFlags::NO_MAP`].
+    fn phys_memory_regions() -> &'static [PhysMemRegion];
 
     /// Prepares an MMIO mapping request.
     ///
@@ -307,12 +323,20 @@ pub trait MemIf {
     fn dma_coherent_after_mapping_update();
 }
 
-/// Returns the total size of physical memory (RAM) on the platform.
-///
-/// It should be equal to the sum of sizes of all physical memory ranges (returned
-/// by [`phys_ram_ranges`]).
+/// Projects allocator RAM, including directly mapped initramfs pages that
+/// become allocatable after consumption. Initial allocation uses only `FREE`.
+pub fn phys_ram_ranges() -> impl Iterator<Item = RawRange> {
+    phys_memory_regions().iter().filter_map(|region| {
+        region
+            .flags
+            .intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
+            .then_some((region.paddr.as_usize(), region.size))
+    })
+}
+
+/// Returns the size of free RAM and RAM reclaimed when consuming the initramfs.
 pub fn total_ram_size() -> usize {
-    phys_ram_ranges().iter().map(|range| range.1).sum()
+    phys_ram_ranges().map(|(_, size)| size).sum()
 }
 
 /// The error type for overlapping check.

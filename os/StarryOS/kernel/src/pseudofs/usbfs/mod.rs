@@ -12,53 +12,42 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    any::Any,
-    future::{Future, poll_fn},
+    cell::Cell,
+    future::poll_fn,
     mem::size_of,
-    pin::pin,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
 
-use axfs_ng_vfs::Filesystem;
+use ax_std::os::arceos::task::{executor::LocalExecutor, thread::current::current_thread_handle};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
-use crab_usb::usb_if::endpoint::{TransferCompletion, TransferRequest};
-use event_listener::Event as NotifyEvent;
+use crab_usb::usb_if::endpoint::{
+    IsoPacketResult, TransferCompletion, TransferRequest, TransferStatus,
+};
+#[cfg(feature = "uvc")]
+pub(crate) use manager::{SubmittedTransfer, SubmittedTransferInner};
 
 use self::{irq::manager, manager::UsbFsManager, tree::UsbRootDir};
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat},
+    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity},
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
-    pseudofs::{SimpleDir, SimpleFs},
-    sync::{IrqMutex, Mutex},
+    pseudofs::{DirMaker, SimpleDir, SimpleFs},
+    sync::{Mutex, RawSpinLock},
 };
 
-fn create_filesystem(manager: Arc<UsbFsManager>) -> Filesystem {
-    info!("usbfs: creating filesystem instance");
-    SimpleFs::new_with("usbfs".into(), descriptor::USBFS_MAGIC, move |fs| {
-        SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(UsbRootDir {
-                fs: fs.clone(),
-                manager: manager.clone(),
-            }),
-        )
-    })
-}
-
-pub(crate) fn new_usbfs() -> StarryResult<Option<Filesystem>> {
-    if let Some(manager) = manager() {
-        return Ok(Some(create_filesystem(manager)));
+pub(super) fn init() {
+    if manager().is_some() {
+        return;
     }
 
     info!("usbfs: initializing manager");
     let (hosts, irq_slots) = manager::discover_hosts();
     if hosts.is_empty() {
-        info!("usbfs: no USB host found, skip mounting usbfs");
-        return Ok(None);
+        info!("usbfs: no USB hosts found");
+        return;
     }
 
     let manager = Arc::new(UsbFsManager::new(hosts));
@@ -67,19 +56,18 @@ pub(crate) fn new_usbfs() -> StarryResult<Option<Filesystem>> {
     // Controller initialization may await command completions delivered by it.
     irq::start_event_pump();
 
-    let init_result = Arc::new(IrqMutex::new(None));
+    let init_result = Arc::new(RawSpinLock::new(None));
     let worker_result = init_result.clone();
     let worker_manager = manager.clone();
-    let init_worker = crate::task::spawn_kernel_thread(
-        move || {
+    let init_worker = crate::task::kernel_thread_builder("usbfs-init".to_owned())
+        .spawn(move || {
             let report = manager::initialize_hosts(&worker_manager);
-            *worker_result.lock() = Some(report);
-        },
-        "usbfs-init".to_owned(),
-    );
-    let _exit_code = crate::task::join_kernel_thread(init_worker);
+            *worker_result.lock_irqsave() = Some(report);
+        })
+        .expect("failed to spawn kernel thread");
+    let _exit_code = init_worker.join().expect("failed to join kernel thread");
     let report = init_result
-        .lock()
+        .lock_irqsave()
         .take()
         .expect("joined USB initialization worker must publish a report");
     for failure in &report.failures {
@@ -91,37 +79,68 @@ pub(crate) fn new_usbfs() -> StarryResult<Option<Filesystem>> {
 
     let initialized_hosts = report.initialized > 0;
     if !initialized_hosts {
-        info!("usbfs: no USB host initialized, skip mounting usbfs");
-        return Ok(None);
+        info!("usbfs: no USB hosts initialized");
+        return;
     }
 
     info!("usbfs: spawning refresh task");
     let refresh_manager = manager.clone();
-    crate::task::spawn_kernel_thread(
-        move || manager::usbfs_refresh_task(refresh_manager.clone()),
-        "usbfs-refresh".to_owned(),
-    );
-
-    Ok(Some(create_filesystem(manager)))
-}
-
-pub(crate) fn has_manager() -> bool {
-    manager().is_some_and(|manager| manager.has_hosts())
+    crate::task::kernel_thread_builder("usbfs-refresh".to_owned())
+        .spawn(move || manager::usbfs_refresh_task(refresh_manager.clone()))
+        .expect("failed to spawn kernel thread");
 }
 
 pub(crate) fn start_event_pump() {
     irq::start_event_pump();
 }
 
-pub(crate) fn new_bus_usb_sysfs() -> Filesystem {
-    sysfs::new_bus_usb_sysfs()
+/// Builds the live USB subtree directly in each mounted devtmpfs instance.
+pub(super) fn devtmpfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
+    let manager = manager().filter(|manager| manager.has_hosts())?;
+    Some(devtmpfs_tree(fs, manager))
+}
+
+fn devtmpfs_tree(fs: Arc<SimpleFs>, manager: Arc<UsbFsManager>) -> DirMaker {
+    SimpleDir::new_maker(fs.clone(), Arc::new(UsbRootDir { fs, manager }))
+}
+
+/// Builds USB enumeration nodes as part of sysfs.
+pub(super) fn sysfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
+    let manager = manager().filter(|manager| manager.has_hosts())?;
+    Some(sysfs::usb_directory(fs, manager))
+}
+
+/// One USB connection, including the generation of a reused bus address.
+struct UsbBinding {
+    bus: u8,
+    device: u8,
+    generation: u64,
+}
+
+impl UsbBinding {
+    fn new(snapshot: &descriptor::UsbDeviceSnapshot, generation: u64) -> Self {
+        Self {
+            bus: snapshot.bus_num,
+            device: snapshot.device_num,
+            generation,
+        }
+    }
+
+    fn current(&self, manager: &manager::UsbFsManager) -> Option<descriptor::UsbDeviceSnapshot> {
+        let (snapshot, generation) =
+            manager.device_snapshot_with_generation(self.bus, self.device)?;
+        (generation == self.generation).then_some(snapshot)
+    }
 }
 
 #[derive(Clone)]
+#[cfg_attr(feature = "uvc", derive(PartialEq, Eq))]
 pub(crate) struct UsbDeviceSnapshotInfo {
     pub(crate) bus_num: u8,
     pub(crate) device_num: u8,
     pub(crate) descriptor_blob: Vec<u8>,
+    #[cfg(feature = "uvc")]
+    pub(crate) generation: u64,
 }
 
 pub(crate) struct UsbDeviceHandle {
@@ -156,6 +175,15 @@ impl UsbDeviceHandle {
     pub(crate) fn bulk_out(&self, endpoint: u8, data: &[u8]) -> StarryResult<usize> {
         self.lease.bulk_out(endpoint, data)
     }
+
+    #[cfg(feature = "uvc")]
+    pub(crate) fn submit_endpoint_transfer(
+        &self,
+        endpoint: u8,
+        request: TransferRequest,
+    ) -> StarryResult<SubmittedTransfer> {
+        self.lease.submit_endpoint_transfer(endpoint, request)
+    }
 }
 
 pub(crate) fn usb_device_snapshots() -> Vec<UsbDeviceSnapshotInfo> {
@@ -166,78 +194,98 @@ pub(crate) fn usb_device_snapshots() -> Vec<UsbDeviceSnapshotInfo> {
     let mut snapshots = Vec::new();
     for bus_num in manager.bus_numbers() {
         for device_num in manager.device_numbers(bus_num) {
-            let Some(snapshot) = manager.device_snapshot(bus_num, device_num) else {
+            let Some((snapshot, generation)) =
+                manager.device_snapshot_with_generation(bus_num, device_num)
+            else {
                 continue;
             };
+            #[cfg(not(feature = "uvc"))]
+            let _ = generation;
             snapshots.push(UsbDeviceSnapshotInfo {
                 bus_num,
                 device_num,
                 descriptor_blob: snapshot.descriptor_blob,
+                #[cfg(feature = "uvc")]
+                generation,
             });
         }
     }
     snapshots
 }
 
+/// Checks a published USB snapshot without opening a device or copying descriptors.
+#[cfg(feature = "uvc")]
+pub(crate) fn usb_snapshot_is_current(snapshot: &UsbDeviceSnapshotInfo) -> bool {
+    manager().is_some_and(|manager| manager.snapshot_is_current(snapshot))
+}
+
 pub(crate) fn acquire_usb_device(bus_num: u8, device_num: u8) -> StarryResult<UsbDeviceHandle> {
     let manager = manager().ok_or(StarryError::NoSuchDevice)?;
     manager
-        .acquire_device(bus_num, device_num)
+        .acquire_device(bus_num, device_num, Some("usb-serial"), None)
         .map(|lease| UsbDeviceHandle { lease })
 }
 
-pub(crate) fn is_usbfs_device(inner: &dyn Any) -> bool {
-    inner.is::<tree::UsbDeviceOps>()
+#[cfg(feature = "uvc")]
+pub(crate) fn acquire_usb_device_generation(
+    bus_num: u8,
+    device_num: u8,
+    generation: u64,
+) -> StarryResult<UsbDeviceHandle> {
+    let manager = manager().ok_or(StarryError::NoSuchDevice)?;
+    manager
+        .acquire_device(bus_num, device_num, Some("uvcvideo"), Some(generation))
+        .map(|lease| UsbDeviceHandle { lease })
 }
 
-pub(crate) fn open_usbfs_file(
-    inner: &dyn Any,
+fn open_usbfs_file(
+    ops: &tree::UsbDeviceOps,
     file: ax_fs_ng::File,
     open_flags: u32,
 ) -> StarryResult<Arc<dyn FileLike>> {
-    let ops = inner
-        .downcast_ref::<tree::UsbDeviceOps>()
-        .ok_or(crate::StarryError::InvalidInput)?;
-    let manager = manager().ok_or(crate::StarryError::NoSuchDevice)?;
-    let snapshot = manager
-        .device_snapshot(ops.bus_num, ops.device_num)
+    let manager = ops.manager.clone();
+    let (snapshot, generation) = manager
+        .device_snapshot_with_generation(ops.bus_num, ops.device_num)
         .ok_or(crate::StarryError::NoSuchDevice)?;
+    if generation != ops.generation {
+        return Err(StarryError::NoSuchDevice);
+    }
     Ok(Arc::new(UsbDeviceFile {
-        base: KernelFile::new(file, open_flags),
+        base: KernelFile::open_device(file, open_flags)?,
         manager,
         bus_num: ops.bus_num,
         device_num: ops.device_num,
+        generation,
         snapshot,
         lease: Mutex::new(None),
         lifecycle_lock: Mutex::new(()),
-        claimed_interfaces: IrqMutex::new(Default::default()),
+        claimed_interfaces: RawSpinLock::new(Default::default()),
         submitted_urbs: Arc::new(Mutex::new(VecDeque::new())),
-        pending_urbs: Arc::new(IrqMutex::new(VecDeque::new())),
+        pending_urbs: Arc::new(RawSpinLock::new(VecDeque::new())),
         poll_urbs: Arc::new(PollSet::new()),
         urb_worker: Arc::new(UrbWorker::new()),
     }))
 }
 
 static USBFS_URB_LOG_BUDGET: AtomicUsize = AtomicUsize::new(96);
-const USBFS_URB_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct UsbDeviceFile {
     base: KernelFile,
     manager: Arc<UsbFsManager>,
     bus_num: u8,
     device_num: u8,
+    generation: u64,
     snapshot: descriptor::UsbDeviceSnapshot,
     lease: Mutex<Option<Arc<manager::UsbDeviceLease>>>,
     lifecycle_lock: Mutex<()>,
-    claimed_interfaces: IrqMutex<alloc::collections::BTreeMap<u8, u8>>,
+    claimed_interfaces: RawSpinLock<alloc::collections::BTreeMap<u8, u8>>,
     submitted_urbs: Arc<Mutex<VecDeque<SubmittedUrb>>>,
-    pending_urbs: Arc<IrqMutex<VecDeque<CompletedUrb>>>,
+    pending_urbs: Arc<RawSpinLock<VecDeque<CompletedUrb>>>,
     poll_urbs: Arc<PollSet>,
     urb_worker: Arc<UrbWorker>,
 }
 
 struct UrbWorker {
-    wake_event: NotifyEvent,
     running: AtomicBool,
     closed: AtomicBool,
 }
@@ -245,19 +293,14 @@ struct UrbWorker {
 impl UrbWorker {
     fn new() -> Self {
         Self {
-            wake_event: NotifyEvent::new(),
             running: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
     }
 
-    fn notify(&self) {
-        self.wake_event.notify(usize::MAX);
-    }
-
-    fn close(&self) {
+    fn close(&self, manager: &UsbFsManager) {
         self.closed.store(true, Ordering::Release);
-        self.notify();
+        manager.notify_urb_workers();
     }
 
     fn try_start(&self) -> bool {
@@ -285,6 +328,8 @@ struct SubmittedUrb {
 
 enum SubmittedUrbTransfer {
     Live(manager::SubmittedTransfer),
+    #[cfg(all(test, axtest))]
+    Injected(Mutex<Option<TransferCompletion>>),
     #[cfg(all(test, not(axtest)))]
     Test(tests::TestSubmittedTransfer),
 }
@@ -293,6 +338,8 @@ impl SubmittedUrb {
     fn queue_key(&self) -> Option<manager::SubmittedTransferQueue> {
         match &self.transfer {
             SubmittedUrbTransfer::Live(transfer) => Some(transfer.queue_key()),
+            #[cfg(all(test, axtest))]
+            SubmittedUrbTransfer::Injected(_) => None,
             #[cfg(all(test, not(axtest)))]
             SubmittedUrbTransfer::Test(_) => None,
         }
@@ -301,6 +348,8 @@ impl SubmittedUrb {
     fn try_reclaim(&self) -> StarryResult<Option<TransferCompletion>> {
         match &self.transfer {
             SubmittedUrbTransfer::Live(transfer) => transfer.try_reclaim(),
+            #[cfg(all(test, axtest))]
+            SubmittedUrbTransfer::Injected(completion) => Ok(completion.lock().take()),
             #[cfg(all(test, not(axtest)))]
             SubmittedUrbTransfer::Test(transfer) => transfer.try_reclaim(),
         }
@@ -309,6 +358,11 @@ impl SubmittedUrb {
     fn poll_reclaim(&self, cx: &mut Context<'_>) -> Poll<StarryResult<TransferCompletion>> {
         match &self.transfer {
             SubmittedUrbTransfer::Live(transfer) => transfer.poll_reclaim(cx),
+            #[cfg(all(test, axtest))]
+            SubmittedUrbTransfer::Injected(completion) => completion
+                .lock()
+                .take()
+                .map_or(Poll::Pending, |value| Poll::Ready(Ok(value))),
             #[cfg(all(test, not(axtest)))]
             SubmittedUrbTransfer::Test(_) => Poll::Pending,
         }
@@ -317,6 +371,8 @@ impl SubmittedUrb {
     fn cancel(&self) -> StarryResult<()> {
         match &self.transfer {
             SubmittedUrbTransfer::Live(transfer) => transfer.cancel(),
+            #[cfg(all(test, axtest))]
+            SubmittedUrbTransfer::Injected(_) => Ok(()),
             #[cfg(all(test, not(axtest)))]
             SubmittedUrbTransfer::Test(_) => Ok(()),
         }
@@ -333,8 +389,8 @@ struct UrbTransferResult {
     data: Vec<u8>,
     data_offset: usize,
     actual_length: usize,
-    packet_lengths: Vec<usize>,
-    packet_actual_lengths: Vec<usize>,
+    iso_packet_count: usize,
+    iso_packets: Vec<IsoPacketResult>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,13 +407,30 @@ struct ClaimedEndpoint {
 }
 
 impl UsbDeviceFile {
+    fn ensure_current(&self) -> StarryResult<()> {
+        if self
+            .manager
+            .device_snapshot_with_generation(self.bus_num, self.device_num)
+            .is_some_and(|(_, generation)| generation == self.generation)
+        {
+            Ok(())
+        } else {
+            Err(StarryError::NoSuchDevice)
+        }
+    }
+
     fn live_lease(&self) -> StarryResult<Arc<manager::UsbDeviceLease>> {
         let mut lease = self.lease.lock();
         if let Some(lease) = lease.as_ref() {
             return Ok(lease.clone());
         }
 
-        let new_lease = Arc::new(self.manager.acquire_device(self.bus_num, self.device_num)?);
+        let new_lease = Arc::new(self.manager.acquire_device(
+            self.bus_num,
+            self.device_num,
+            None,
+            Some(self.generation),
+        )?);
         *lease = Some(new_lease.clone());
         Ok(new_lease)
     }
@@ -370,6 +443,38 @@ impl UsbDeviceFile {
         f(&lease)
     }
 
+    fn claim_control_recipient(&self, request_type: u8, index: u16) -> StarryResult<Option<u8>> {
+        // Linux usbfs claims an interface on first use of an interface or
+        // endpoint control request. Vendor requests are exempt.
+        if request_type & 0x60 == 0x40 {
+            return Ok(None);
+        }
+        let interface = match request_type & 0x1f {
+            1 => Some(index as u8),
+            2 if index as u8 & 0x0f != 0 => Some(
+                snapshot_claimed_endpoint(
+                    &self.snapshot,
+                    index as u8,
+                    &self.claimed_interfaces.lock_irqsave(),
+                )
+                .map(|endpoint| endpoint.interface)
+                .or_else(|| snapshot_endpoint_interface(&self.snapshot, index as u8))
+                .ok_or(StarryError::NotFound)?,
+            ),
+            _ => None,
+        };
+        if let Some(interface) = interface {
+            let already_claimed = self
+                .claimed_interfaces
+                .lock_irqsave()
+                .contains_key(&interface);
+            if !already_claimed {
+                self.claim_interface(interface, 0, false)?;
+            }
+        }
+        Ok(interface)
+    }
+
     fn claim_interface(
         &self,
         interface: u8,
@@ -380,7 +485,13 @@ impl UsbDeviceFile {
         if !snapshot_has_interface(&self.snapshot, interface, alternate) {
             return Err(StarryError::NotFound);
         }
-        if self.claimed_interfaces.lock().get(&interface).copied() == Some(alternate) {
+        if self
+            .claimed_interfaces
+            .lock_irqsave()
+            .get(&interface)
+            .copied()
+            == Some(alternate)
+        {
             if force_reconfigure {
                 debug!(
                     "usbfs: interface {} alt {} already claimed on this fd, treating reconfigure \
@@ -397,41 +508,33 @@ impl UsbDeviceFile {
             self.submitted_urbs.lock().extend(submitted);
             return Err(err);
         }
-        let remaining = reclaim_quiesced_urbs(submitted);
-        if !remaining.is_empty() {
-            self.submitted_urbs.lock().extend(remaining);
-            return Err(StarryError::ResourceBusy);
-        }
-        self.claimed_interfaces.lock().insert(interface, alternate);
+        self.claimed_interfaces
+            .lock_irqsave()
+            .insert(interface, alternate);
+        // The alternate setting has changed and its old endpoints are quiesced.
+        // Do not return while an old URB still owns a controller request.
+        cleanup_submitted_urbs(submitted);
         Ok(0)
     }
 
     fn release_interface(&self, interface: u8) -> StarryResult<usize> {
         let _lifecycle_guard = self.lifecycle_lock.lock();
         self.claimed_interfaces
-            .lock()
+            .lock_irqsave()
             .get(&interface)
             .copied()
             .ok_or(StarryError::InvalidInput)?;
         let submitted = self.drain_submitted_urbs_for_interface(interface);
-        if let Some(lease) = self.lease.lock().as_ref().cloned() {
-            if let Err(err) = lease.release_interface(interface) {
-                self.submitted_urbs.lock().extend(submitted);
-                return Err(err);
-            }
-            let remaining = reclaim_quiesced_urbs(submitted);
-            if !remaining.is_empty() {
-                self.submitted_urbs.lock().extend(remaining);
-                return Err(StarryError::ResourceBusy);
-            }
-        } else {
-            let remaining = cleanup_submitted_urbs(submitted, Some(USBFS_URB_CANCEL_TIMEOUT));
-            if !remaining.is_empty() {
-                self.submitted_urbs.lock().extend(remaining);
-                return Err(StarryError::ResourceBusy);
-            }
+        if let Some(lease) = self.lease.lock().as_ref().cloned()
+            && let Err(err) = lease.release_interface(interface)
+        {
+            self.submitted_urbs.lock().extend(submitted);
+            return Err(err);
         }
-        self.claimed_interfaces.lock().remove(&interface);
+        self.claimed_interfaces.lock_irqsave().remove(&interface);
+        // Release quiesces the endpoint. Keep this fd alive until every URB
+        // reaches a terminal state so user buffers can be reused on return.
+        cleanup_submitted_urbs(submitted);
         Ok(0)
     }
 
@@ -446,9 +549,9 @@ impl UsbDeviceFile {
             return Err(StarryError::InvalidInput);
         }
         self.collect_submitted_urbs(None);
-        if !self.claimed_interfaces.lock().is_empty()
+        if !self.claimed_interfaces.lock_irqsave().is_empty()
             || !self.submitted_urbs.lock().is_empty()
-            || !self.pending_urbs.lock().is_empty()
+            || !self.pending_urbs.lock_irqsave().is_empty()
         {
             return Err(StarryError::ResourceBusy);
         }
@@ -499,8 +602,17 @@ impl UsbDeviceFile {
             return Err(StarryError::InvalidInput);
         }
 
+        let name = self
+            .manager
+            .kernel_driver_name(
+                self.bus_num,
+                self.device_num,
+                self.generation,
+                get_driver.interface as u8,
+            )
+            .ok_or(StarryError::from(crate::Errno::ENODATA))?;
         get_driver.driver.fill(0);
-        get_driver.driver[..5].copy_from_slice(b"usbfs");
+        get_driver.driver[..name.len()].copy_from_slice(name.as_bytes());
         (arg as *mut descriptor::UsbdevfsGetDriver).vm_write(current, get_driver)?;
         Ok(0)
     }
@@ -515,7 +627,23 @@ impl UsbDeviceFile {
             return Err(StarryError::InvalidInput);
         }
         match command.ioctl_code as u32 {
-            descriptor::USBDEVFS_DISCONNECT | descriptor::USBDEVFS_CONNECT => Ok(0),
+            descriptor::USBDEVFS_DISCONNECT => {
+                if self
+                    .manager
+                    .kernel_driver_name(
+                        self.bus_num,
+                        self.device_num,
+                        self.generation,
+                        command.ifno as u8,
+                    )
+                    .is_some()
+                {
+                    Err(StarryError::ResourceBusy)
+                } else {
+                    Err(StarryError::from(crate::Errno::ENODATA))
+                }
+            }
+            descriptor::USBDEVFS_CONNECT => Err(StarryError::Unsupported),
             _ => Err(StarryError::Unsupported),
         }
     }
@@ -533,9 +661,25 @@ impl UsbDeviceFile {
     }
 
     fn claimed_endpoint(&self, endpoint: u8) -> StarryResult<ClaimedEndpoint> {
-        let claimed = self.claimed_interfaces.lock();
+        let claimed = self.claimed_interfaces.lock_irqsave();
         snapshot_claimed_endpoint(&self.snapshot, endpoint, &claimed)
             .ok_or(StarryError::OperationNotPermitted)
+    }
+
+    fn claim_endpoint_if_needed(&self, endpoint: u8) -> StarryResult<()> {
+        if self.claimed_endpoint(endpoint).is_ok() {
+            return Ok(());
+        }
+        let interface =
+            snapshot_endpoint_interface(&self.snapshot, endpoint).ok_or(StarryError::NotFound)?;
+        if !self
+            .claimed_interfaces
+            .lock_irqsave()
+            .contains_key(&interface)
+        {
+            self.claim_interface(interface, 0, false)?;
+        }
+        Ok(())
     }
 
     fn run_endpoint_transfer(
@@ -547,6 +691,7 @@ impl UsbDeviceFile {
         len: usize,
         iso_packet_lengths: &[usize],
     ) -> StarryResult<usize> {
+        self.claim_endpoint_if_needed(endpoint)?;
         let _lifecycle_guard = self.lifecycle_lock.lock();
         let claimed_endpoint = self.claimed_endpoint(endpoint)?;
         if claimed_endpoint.transfer_type != transfer_type {
@@ -626,30 +771,13 @@ impl UsbDeviceFile {
         &self,
         current: &crate::task::UserTaskRef,
         urb_ptr: usize,
-        packet_lengths: &[usize],
-        actual_total: usize,
-        packet_actual_lengths: &[usize],
-    ) -> crate::StarryResult<()> {
-        let mut packet_descs = read_iso_packet_descs(current, urb_ptr, packet_lengths.len())?;
-        if !packet_actual_lengths.is_empty() {
-            if packet_actual_lengths.len() != packet_lengths.len() {
-                return Err(StarryError::InvalidData);
-            }
-            for (packet_desc, packet_actual) in packet_descs.iter_mut().zip(packet_actual_lengths) {
-                packet_desc.actual_length = (*packet_actual).min(u32::MAX as usize) as u32;
-                packet_desc.status = 0;
-            }
-            return write_iso_packet_descs(current, urb_ptr, &packet_descs);
-        }
-
-        let mut remaining = actual_total;
-        for (packet_desc, packet_length) in packet_descs.iter_mut().zip(packet_lengths.iter()) {
-            let packet_actual = remaining.min(*packet_length);
-            packet_desc.actual_length = packet_actual as u32;
-            packet_desc.status = 0;
-            remaining -= packet_actual;
-        }
-        write_iso_packet_descs(current, urb_ptr, &packet_descs)
+        packet_count: usize,
+        packets: &[IsoPacketResult],
+    ) -> crate::StarryResult<i32> {
+        let mut packet_descs = read_iso_packet_descs(current, urb_ptr, packet_count)?;
+        let error_count = set_iso_packet_results(&mut packet_descs, packets)?;
+        write_iso_packet_descs(current, urb_ptr, &packet_descs)?;
+        Ok(error_count)
     }
 
     fn write_completed_urb(
@@ -680,25 +808,25 @@ impl UsbDeviceFile {
                         as *mut u8;
                     vm_write_slice(current, buffer_ptr, &result.data[..copy_len])?;
                 }
-                if !result.packet_lengths.is_empty() {
+                urb.error_count = if result.iso_packet_count == 0 {
+                    0
+                } else {
                     self.write_iso_packet_results(
                         current,
                         user_urb_ptr,
-                        &result.packet_lengths,
-                        result.actual_length,
-                        &result.packet_actual_lengths,
-                    )?;
-                }
+                        result.iso_packet_count,
+                        &result.iso_packets,
+                    )?
+                };
                 urb.status = 0;
                 urb.actual_length = result.actual_length as i32;
-                urb.error_count = 0;
                 (user_urb_ptr as *mut descriptor::UsbdevfsUrb).vm_write(current, urb)?;
                 if log {
                     debug!(
                         "usbfs: reap urb ptr={:#x} status=0 actual={} packets={}",
                         user_urb_ptr,
                         result.actual_length,
-                        result.packet_lengths.len()
+                        result.iso_packets.len()
                     );
                 }
             }
@@ -733,31 +861,32 @@ impl UsbDeviceFile {
     fn transfer_completion_to_result(
         mut submitted: SubmittedUrb,
         completion: TransferCompletion,
-    ) -> UrbTransferResult {
+    ) -> StarryResult<UrbTransferResult> {
+        if completion.iso_packets.len() != submitted.packet_lengths.len() {
+            // Queue a terminal URB error instead of discovering a malformed
+            // completion only after REAPURB has removed it from the queue.
+            return Err(StarryError::InvalidData);
+        }
         let data = if submitted.is_in {
-            let actual =
-                if submitted.packet_lengths.is_empty() || completion.iso_packets.is_empty() {
-                    completion.actual_length
-                } else {
-                    iso_copy_len(&submitted.packet_lengths, &completion.iso_packets)
-                }
-                .min(submitted.buffer.len());
+            let actual = if submitted.packet_lengths.is_empty() {
+                completion.actual_length
+            } else {
+                iso_copy_len(&submitted.packet_lengths, &completion.iso_packets)
+            }
+            .min(submitted.buffer.len());
             submitted.buffer.truncate(actual);
             submitted.buffer
         } else {
             Vec::new()
         };
 
-        let packet_actual_lengths =
-            iso_packet_actual_lengths(&submitted.packet_lengths, submitted.is_in, &completion);
-
-        UrbTransferResult {
+        Ok(UrbTransferResult {
             data,
             data_offset: submitted.data_offset,
             actual_length: completion.actual_length,
-            packet_lengths: submitted.packet_lengths,
-            packet_actual_lengths,
-        }
+            iso_packet_count: submitted.packet_lengths.len(),
+            iso_packets: completion.iso_packets,
+        })
     }
 
     fn complete_submitted_urb(
@@ -829,7 +958,7 @@ impl UsbDeviceFile {
 
     fn ensure_urb_worker(&self) {
         if !self.urb_worker.try_start() {
-            self.urb_worker.notify();
+            self.manager.notify_urb_workers();
             return;
         }
         let submitted_urbs = self.submitted_urbs.clone();
@@ -837,10 +966,17 @@ impl UsbDeviceFile {
         let poll_urbs = self.poll_urbs.clone();
         let worker = self.urb_worker.clone();
         let manager = self.manager.clone();
-        crate::task::spawn_kernel_thread(
-            move || {
-                crate::task::future::block_on(async {
-                    loop {
+        crate::task::kernel_thread_builder("usbfs-urb-worker".to_owned())
+            .spawn(move || {
+                let current = current_thread_handle().expect("USB worker has no scheduler thread");
+                let executor = LocalExecutor::new(current.wake_handle())
+                    .expect("USB executor must belong to its worker");
+                let observed = Cell::new(manager.usb_activity_seq());
+                executor.run(
+                    poll_fn(|cx| {
+                        // Snapshot before inspecting transfers: a submit, close, or
+                        // completion racing this poll must prevent the next park.
+                        observed.set(manager.usb_activity_seq());
                         let mut ready = Vec::new();
                         {
                             let mut submitted = submitted_urbs.lock();
@@ -852,117 +988,45 @@ impl UsbDeviceFile {
                                     index += 1;
                                     continue;
                                 }
-                                let result = match submitted[index].try_reclaim() {
-                                    Ok(Some(completion)) => Some(Ok(completion)),
-                                    Ok(None) => None,
-                                    Err(err) => Some(Err(err)),
-                                };
-                                if let Some(result) = result {
-                                    ready.push((
-                                        submitted.remove(index).expect("submitted URB disappeared"),
-                                        result,
-                                    ));
-                                } else {
-                                    if let Some(queue_key) = queue_key {
-                                        blocked_queues.insert(queue_key);
+                                match submitted[index].poll_reclaim(cx) {
+                                    Poll::Ready(result) => {
+                                        ready.push((
+                                            submitted
+                                                .remove(index)
+                                                .expect("submitted URB disappeared"),
+                                            result,
+                                        ));
                                     }
-                                    index += 1;
+                                    Poll::Pending => {
+                                        if let Some(queue_key) = queue_key {
+                                            blocked_queues.insert(queue_key);
+                                        }
+                                        index += 1;
+                                    }
                                 }
                             }
                         }
 
+                        // Completion callbacks and task wakes run outside the URB lock.
                         for (submitted, result) in ready {
                             if let Some(completed) = terminal_completed_urb(submitted, result) {
                                 complete_urb(&pending_urbs, &poll_urbs, completed);
                             }
                         }
-
                         if worker.closed.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let activity_seq = manager.usb_activity_seq();
-                        let wake_listener = worker.wake_event.listen();
-                        let activity_listener = manager.listen_usb_activity();
-                        let mut wake_listener = pin!(wake_listener);
-                        let mut activity_listener = pin!(activity_listener);
-                        if submitted_urbs.lock().is_empty() {
-                            poll_fn(|cx| {
-                                if worker.closed.load(Ordering::Acquire)
-                                    || manager.usb_activity_seq() != activity_seq
-                                    || wake_listener.as_mut().poll(cx).is_ready()
-                                    || activity_listener.as_mut().poll(cx).is_ready()
-                                {
-                                    Poll::Ready(())
-                                } else {
-                                    Poll::Pending
-                                }
-                            })
-                            .await;
-                            continue;
-                        }
-
-                        let completed = poll_fn(|cx| {
-                            if worker.closed.load(Ordering::Acquire)
-                                || wake_listener.as_mut().poll(cx).is_ready()
-                            {
-                                return Poll::Ready(None);
-                            }
-                            let usb_activity_ready = manager.usb_activity_seq() != activity_seq
-                                || activity_listener.as_mut().poll(cx).is_ready();
-                            let mut submitted = submitted_urbs.lock();
-                            let mut blocked_queues = BTreeSet::new();
-                            let mut index = 0;
-                            while index < submitted.len() {
-                                let queue_key = submitted[index]
-                                    .queue_key()
-                                    .expect("submitted URB has no transfer queue");
-                                if blocked_queues.contains(&queue_key) {
-                                    index += 1;
-                                    continue;
-                                }
-                                match submitted[index].poll_reclaim(cx) {
-                                    Poll::Ready(result) => {
-                                        let submitted = submitted
-                                            .remove(index)
-                                            .expect("submitted URB disappeared");
-                                        return Poll::Ready(Some((submitted, result)));
-                                    }
-                                    Poll::Pending => {
-                                        blocked_queues.insert(queue_key);
-                                        index += 1;
-                                    }
-                                }
-                            }
-                            if usb_activity_ready {
-                                Poll::Ready(None)
-                            } else {
-                                Poll::Pending
-                            }
-                        })
-                        .await;
-                        if let Some((submitted, result)) = completed {
-                            if submitted.discarded {
-                                continue;
-                            }
-                            complete_urb(
-                                &pending_urbs,
-                                &poll_urbs,
-                                completed_urb_from_result(
-                                    submitted.user_urb_ptr,
-                                    submitted.log,
-                                    submitted,
-                                    result,
-                                ),
-                            );
+                            Poll::Ready(())
                         } else {
-                            crate::task::yield_now();
+                            Poll::Pending
                         }
-                    }
-                });
+                    }),
+                    |condition| {
+                        manager.wait_for_usb_activity(observed.get(), || condition.should_abort());
+                    },
+                );
+                drop(executor);
                 worker.stop();
-            },
-            "usbfs-urb-worker".to_owned(),
-        );
+            })
+            .expect("failed to spawn kernel thread");
     }
 
     fn submit_endpoint_urb_async(
@@ -984,6 +1048,8 @@ impl UsbDeviceFile {
             return Err(crate::StarryError::InvalidInput);
         }
 
+        self.claim_endpoint_if_needed(endpoint)?;
+        let _lifecycle_guard = self.lifecycle_lock.lock();
         let claimed_endpoint = self.claimed_endpoint(endpoint)?;
         if claimed_endpoint.transfer_type != transfer_type {
             return Err(StarryError::InvalidInput);
@@ -1100,6 +1166,8 @@ impl UsbDeviceFile {
         if (buffer_length as usize) < 8 + w_length {
             return Err(crate::StarryError::InvalidInput);
         }
+        let interface = self.claim_control_recipient(b_request_type, w_index)?;
+        let _lifecycle_guard = self.lifecycle_lock.lock();
 
         let log = usbfs_should_log_urb();
         if log {
@@ -1144,7 +1212,7 @@ impl UsbDeviceFile {
         let submitted = SubmittedUrb {
             user_urb_ptr: arg,
             transfer: SubmittedUrbTransfer::Live(transfer),
-            interface: None,
+            interface,
             discarded: false,
             buffer,
             is_in,
@@ -1251,10 +1319,7 @@ impl UsbDeviceFile {
         let urb = (arg as *const descriptor::UsbdevfsUrb).vm_read(current)?;
         let type_ = urb.type_;
         match type_ {
-            descriptor::USBDEVFS_URB_TYPE_CONTROL => {
-                let _lifecycle_guard = self.lifecycle_lock.lock();
-                self.submit_control_urb(current, arg)
-            }
+            descriptor::USBDEVFS_URB_TYPE_CONTROL => self.submit_control_urb(current, arg),
             descriptor::USBDEVFS_URB_TYPE_BULK => self.submit_bulk_urb(current, arg),
             descriptor::USBDEVFS_URB_TYPE_INTERRUPT => self.submit_interrupt_urb(current, arg),
             descriptor::USBDEVFS_URB_TYPE_ISO => self.submit_iso_urb(current, arg),
@@ -1271,7 +1336,7 @@ impl UsbDeviceFile {
         let completed = if nonblocking {
             self.collect_submitted_urbs(None);
             self.pending_urbs
-                .lock()
+                .lock_irqsave()
                 .pop_front()
                 .ok_or(crate::StarryError::WouldBlock)?
         } else {
@@ -1281,7 +1346,7 @@ impl UsbDeviceFile {
                     || {
                         self.collect_submitted_urbs(None);
                         self.pending_urbs
-                            .lock()
+                            .lock_irqsave()
                             .pop_front()
                             .map_or(Poll::Pending, Poll::Ready)
                     },
@@ -1304,7 +1369,14 @@ impl UsbDeviceFile {
     fn discard_urb(&self, arg: usize) -> StarryResult<usize> {
         let _lifecycle_guard = self.lifecycle_lock.lock();
         let mut submitted = self.drain_submitted_urb_by_ptr(arg)?;
-        submitted.cancel()?;
+        match submitted.cancel() {
+            Ok(()) | Err(StarryError::Unsupported) => {}
+            Err(err) => {
+                self.submitted_urbs.lock().push_back(submitted);
+                self.ensure_urb_worker();
+                return Err(err);
+            }
+        }
         submitted.discarded = true;
 
         complete_urb(
@@ -1324,11 +1396,21 @@ impl UsbDeviceFile {
 }
 
 impl FileLike for UsbDeviceFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        self.base.validate_write_access()
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
+        self.ensure_current()?;
         self.base.read(dst)
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
+        self.ensure_current()?;
         self.base.write(src)
     }
 
@@ -1350,13 +1432,12 @@ impl FileLike for UsbDeviceFile {
         cmd: u32,
         arg: usize,
     ) -> crate::StarryResult<usize> {
+        self.ensure_current()?;
         match cmd {
             descriptor::USBDEVFS_CONTROL => {
                 let log = usbfs_should_log_urb();
-                let ctrl = descriptor::read_usbdevfs_ctrltransfer(current, arg).ok();
-                if let Some(ctrl) = ctrl
-                    && log
-                {
+                let ctrl = descriptor::read_usbdevfs_ctrltransfer(current, arg)?;
+                if log {
                     debug!(
                         "usbfs: control ioctl req_type={:#04x} req={:#04x} value={:#06x} \
                          index={:#06x} len={}",
@@ -1373,6 +1454,7 @@ impl FileLike for UsbDeviceFile {
                             current,
                             self.bus_num,
                             self.device_num,
+                            self.generation,
                             cmd,
                             arg,
                         );
@@ -1384,6 +1466,8 @@ impl FileLike for UsbDeviceFile {
                     Ok(false) => {}
                     Err(err) => return Err(err),
                 }
+                self.claim_control_recipient(ctrl.b_request_type, ctrl.w_index)?;
+                let _lifecycle_guard = self.lifecycle_lock.lock();
                 let result = self.with_live_lease(|lease| lease.ioctl(current, cmd, arg));
                 if log {
                     debug!("usbfs: control ioctl result={:?}", result);
@@ -1422,16 +1506,25 @@ impl FileLike for UsbDeviceFile {
                 Ok(0)
             }
             descriptor::USBDEVFS_IOCTL => self.kernel_driver_ioctl(current, arg),
-            descriptor::USBDEVFS_DISCONNECT | descriptor::USBDEVFS_CONNECT => Ok(0),
+            descriptor::USBDEVFS_DISCONNECT | descriptor::USBDEVFS_CONNECT => {
+                Err(StarryError::Unsupported)
+            }
             descriptor::USBDEVFS_DISCONNECT_CLAIM => self.disconnect_claim_ioctl(current, arg),
             descriptor::USBDEVFS_DISCARDURB => self.discard_urb(arg),
             descriptor::USBDEVFS_BULK => self.bulk_ioctl(current, arg),
             descriptor::USBDEVFS_SUBMITURB => self.submit_urb(current, arg),
             descriptor::USBDEVFS_REAPURB => self.reap_urb(current, arg, false),
             descriptor::USBDEVFS_REAPURBNDELAY => self.reap_urb(current, arg, true),
-            descriptor::USBDEVFS_CONNECTINFO | descriptor::USBDEVFS_GET_CAPABILITIES => self
-                .manager
-                .snapshot_device_ioctl(current, self.bus_num, self.device_num, cmd, arg),
+            descriptor::USBDEVFS_CONNECTINFO | descriptor::USBDEVFS_GET_CAPABILITIES => {
+                self.manager.snapshot_device_ioctl(
+                    current,
+                    self.bus_num,
+                    self.device_num,
+                    self.generation,
+                    cmd,
+                    arg,
+                )
+            }
             _ => self.with_live_lease(|lease| lease.ioctl(current, cmd, arg)),
         }
     }
@@ -1452,7 +1545,7 @@ impl FileLike for UsbDeviceFile {
 impl Pollable for UsbDeviceFile {
     fn poll(&self) -> IoEvents {
         self.collect_submitted_urbs(None);
-        if self.pending_urbs.lock().is_empty() {
+        if self.pending_urbs.lock_irqsave().is_empty() {
             IoEvents::empty()
         } else {
             IoEvents::IN | IoEvents::OUT
@@ -1466,7 +1559,7 @@ impl Pollable for UsbDeviceFile {
         }
         unsafe { sink.register_shared(&self.poll_urbs, interests) };
         self.collect_submitted_urbs(None);
-        if !self.pending_urbs.lock().is_empty() {
+        if !self.pending_urbs.lock_irqsave().is_empty() {
             unsafe { self.poll_urbs.wake(IoEvents::IN | IoEvents::OUT) };
         }
     }
@@ -1482,7 +1575,7 @@ impl Pollable for UsbDeviceFile {
         }
         unsafe { sink.register_exclusive(&self.poll_urbs, interests) };
         self.collect_submitted_urbs(None);
-        if !self.pending_urbs.lock().is_empty() {
+        if !self.pending_urbs.lock_irqsave().is_empty() {
             unsafe { self.poll_urbs.wake(IoEvents::IN | IoEvents::OUT) };
         }
     }
@@ -1490,13 +1583,13 @@ impl Pollable for UsbDeviceFile {
 
 impl Drop for UsbDeviceFile {
     fn drop(&mut self) {
-        self.urb_worker.close();
+        self.urb_worker.close(&self.manager);
         let lease = self.lease.lock().take();
         let mut submitted = self.drain_all_submitted_urbs();
         if let Some(lease) = lease.as_ref() {
             let interfaces = self
                 .claimed_interfaces
-                .lock()
+                .lock_irqsave()
                 .keys()
                 .copied()
                 .collect::<Vec<_>>();
@@ -1517,29 +1610,28 @@ impl Drop for UsbDeviceFile {
                 }
             }
         }
-        self.pending_urbs.lock().clear();
+        self.pending_urbs.lock_irqsave().clear();
         if submitted.is_empty() {
             drop(lease);
             return;
         }
 
-        crate::task::spawn_kernel_thread(
-            move || {
+        crate::task::kernel_thread_builder("usbfs-urb-cleanup".to_owned())
+            .spawn(move || {
                 let _lease = lease;
-                cleanup_submitted_urbs(submitted, None);
-            },
-            "usbfs-urb-cleanup".to_owned(),
-        );
+                cleanup_submitted_urbs(submitted);
+            })
+            .expect("failed to spawn kernel thread");
     }
 }
 
 fn complete_urb(
-    pending_urbs: &Arc<IrqMutex<VecDeque<CompletedUrb>>>,
+    pending_urbs: &Arc<RawSpinLock<VecDeque<CompletedUrb>>>,
     poll_urbs: &Arc<PollSet>,
     completed: CompletedUrb,
 ) {
     {
-        pending_urbs.lock().push_back(completed);
+        pending_urbs.lock_irqsave().push_back(completed);
     }
     // Completed URB is queued before waking poll/reap waiters.
     unsafe { poll_urbs.wake(IoEvents::IN | IoEvents::OUT) };
@@ -1553,8 +1645,9 @@ fn completed_urb_from_result(
 ) -> CompletedUrb {
     CompletedUrb {
         user_urb_ptr,
-        result: result
-            .map(|completion| UsbDeviceFile::transfer_completion_to_result(submitted, completion)),
+        result: result.and_then(|completion| {
+            UsbDeviceFile::transfer_completion_to_result(submitted, completion)
+        }),
         log,
     }
 }
@@ -1574,11 +1667,7 @@ fn terminal_completed_urb(
     ))
 }
 
-fn cleanup_submitted_urbs(
-    mut submitted_urbs: Vec<SubmittedUrb>,
-    timeout: Option<Duration>,
-) -> Vec<SubmittedUrb> {
-    let deadline = timeout.map(|timeout| ax_runtime::hal::time::monotonic_time() + timeout);
+fn cleanup_submitted_urbs(mut submitted_urbs: Vec<SubmittedUrb>) {
     for submitted in &submitted_urbs {
         if let Err(err) = submitted.cancel() {
             debug!(
@@ -1602,15 +1691,9 @@ fn cleanup_submitted_urbs(
         }
 
         if !submitted_urbs.is_empty() {
-            if deadline.is_some_and(|deadline| ax_runtime::hal::time::monotonic_time() >= deadline)
-            {
-                break;
-            }
             crate::task::sleep(Duration::from_millis(1));
         }
     }
-
-    submitted_urbs
 }
 
 fn reclaim_quiesced_urbs(submitted_urbs: Vec<SubmittedUrb>) -> Vec<SubmittedUrb> {
@@ -1653,6 +1736,36 @@ fn snapshot_has_interface(
         cursor += length;
     }
     false
+}
+
+fn snapshot_endpoint_interface(
+    snapshot: &descriptor::UsbDeviceSnapshot,
+    endpoint: u8,
+) -> Option<u8> {
+    let mut cursor = 18usize;
+    let mut interface = None;
+    let mut alternate = 0;
+    while cursor + 2 <= snapshot.descriptor_blob.len() {
+        let length = snapshot.descriptor_blob[cursor] as usize;
+        if length < 2 || cursor + length > snapshot.descriptor_blob.len() {
+            return None;
+        }
+        match snapshot.descriptor_blob[cursor + 1] {
+            0x04 if length >= 9 => {
+                interface = Some(snapshot.descriptor_blob[cursor + 2]);
+                alternate = snapshot.descriptor_blob[cursor + 3];
+            }
+            0x05 if length >= 7
+                && snapshot.descriptor_blob[cursor + 2] == endpoint
+                && alternate == 0 =>
+            {
+                return interface;
+            }
+            _ => {}
+        }
+        cursor += length;
+    }
+    None
 }
 
 fn snapshot_claimed_endpoint(
@@ -1703,10 +1816,6 @@ fn iso_copy_len(
     packet_lengths: &[usize],
     packet_results: &[crab_usb::usb_if::endpoint::IsoPacketResult],
 ) -> usize {
-    if packet_results.len() != packet_lengths.len() {
-        return packet_lengths.iter().sum();
-    }
-
     let mut offset = 0usize;
     let mut copy_len = 0usize;
     for (requested, packet) in packet_lengths.iter().copied().zip(packet_results.iter()) {
@@ -1719,24 +1828,33 @@ fn iso_copy_len(
     copy_len
 }
 
-fn iso_packet_actual_lengths(
-    packet_lengths: &[usize],
-    is_in: bool,
-    completion: &TransferCompletion,
-) -> Vec<usize> {
-    if packet_lengths.is_empty() {
-        return Vec::new();
+fn set_iso_packet_results(
+    descs: &mut [descriptor::UsbdevfsIsoPacketDesc],
+    packets: &[IsoPacketResult],
+) -> StarryResult<i32> {
+    if descs.len() != packets.len() {
+        return Err(StarryError::InvalidData);
     }
-
-    if !is_in && completion.iso_packets.len() == packet_lengths.len() {
-        return packet_lengths.to_vec();
+    let mut error_count = 0;
+    for (desc, packet) in descs.iter_mut().zip(packets) {
+        desc.actual_length = packet
+            .actual_length
+            .min(packet.requested_length)
+            .min(u32::MAX as usize) as u32;
+        desc.status = match packet.status {
+            TransferStatus::Completed => 0,
+            TransferStatus::Stalled => -Errno::EPIPE.into_raw(),
+            TransferStatus::Cancelled => -Errno::ECONNRESET.into_raw(),
+            TransferStatus::MissedService => -Errno::EXDEV.into_raw(),
+            TransferStatus::Overflow => -Errno::EOVERFLOW.into_raw(),
+            TransferStatus::ProtocolError => -Errno::EPROTO.into_raw(),
+            TransferStatus::Error => -Errno::EIO.into_raw(),
+        } as u32;
+        if desc.status != 0 {
+            error_count += 1;
+        }
     }
-
-    completion
-        .iso_packets
-        .iter()
-        .map(|packet| packet.actual_length)
-        .collect()
+    Ok(error_count)
 }
 
 fn iso_packet_descs_ptr(urb_ptr: usize) -> StarryResult<*mut descriptor::UsbdevfsIsoPacketDesc> {
@@ -1803,7 +1921,6 @@ mod tests {
 
     use crab_usb::usb_if::endpoint::{RequestId, TransferStatus};
 
-    use self::std::sync::Mutex as TestMutex;
     use super::*;
 
     struct TestTransferState {
@@ -1812,11 +1929,11 @@ mod tests {
         completion_reclaims: usize,
     }
 
-    struct TestUsbfsAdapter(Arc<TestMutex<TestTransferState>>);
+    struct TestUsbfsAdapter(Arc<std::sync::Mutex<TestTransferState>>);
 
     impl TestUsbfsAdapter {
         fn new() -> Self {
-            Self(Arc::new(TestMutex::new(TestTransferState {
+            Self(Arc::new(std::sync::Mutex::new(TestTransferState {
                 inflight_requests: 0,
                 completion_pending: false,
                 completion_reclaims: 0,
@@ -1846,7 +1963,7 @@ mod tests {
         }
     }
 
-    pub(super) struct TestSubmittedTransfer(Arc<TestMutex<TestTransferState>>);
+    pub(super) struct TestSubmittedTransfer(Arc<std::sync::Mutex<TestTransferState>>);
 
     impl TestSubmittedTransfer {
         pub(super) fn try_reclaim(&self) -> StarryResult<Option<TransferCompletion>> {
@@ -1863,6 +1980,70 @@ mod tests {
                 actual_length: 0,
                 iso_packets: Vec::new(),
             }))
+        }
+    }
+
+    #[test]
+    fn iso_output_completion_does_not_invent_successful_packet_bytes() {
+        use crab_usb::usb_if::endpoint::IsoPacketResult;
+
+        let completion = TransferCompletion {
+            request_id: RequestId::new(1),
+            status: TransferStatus::Completed,
+            actual_length: 12,
+            iso_packets: vec![
+                IsoPacketResult {
+                    requested_length: 64,
+                    actual_length: 0,
+                    status: TransferStatus::Error,
+                },
+                IsoPacketResult {
+                    requested_length: 64,
+                    actual_length: 12,
+                    status: TransferStatus::Completed,
+                },
+            ],
+        };
+        let adapter = TestUsbfsAdapter::new();
+        let mut submitted = adapter.submit_async_urb(1);
+        submitted.packet_lengths = vec![64, 64];
+        let result = UsbDeviceFile::transfer_completion_to_result(submitted, completion).unwrap();
+        let mut descs = vec![descriptor::UsbdevfsIsoPacketDesc::default(); 2];
+        assert_eq!(
+            set_iso_packet_results(&mut descs, &result.iso_packets).unwrap(),
+            1
+        );
+        assert_eq!(result.actual_length, 12);
+        assert!(set_iso_packet_results(&mut descs[..1], &result.iso_packets).is_err());
+        assert_eq!(descs[0].actual_length, 0);
+        assert_eq!(descs[0].status as i32, -Errno::EIO.into_raw());
+        assert_eq!(descs[1].actual_length, 12);
+        assert_eq!(descs[1].status, 0);
+    }
+
+    #[test]
+    fn malformed_iso_completion_keeps_a_terminal_urb_error() {
+        let adapter = TestUsbfsAdapter::new();
+        for returned_packets in [1, 3] {
+            let mut submitted = adapter.submit_async_urb(1);
+            submitted.packet_lengths = vec![64, 64];
+            let completion = TransferCompletion {
+                request_id: RequestId::new(1),
+                status: TransferStatus::Completed,
+                actual_length: 0,
+                iso_packets: vec![
+                    IsoPacketResult {
+                        requested_length: 64,
+                        actual_length: 0,
+                        status: TransferStatus::MissedService,
+                    };
+                    returned_packets
+                ],
+            };
+            let user_urb_ptr = submitted.user_urb_ptr;
+            let completed = terminal_completed_urb(submitted, Ok(completion)).unwrap();
+            assert_eq!(completed.user_urb_ptr, user_urb_ptr);
+            assert!(matches!(completed.result, Err(StarryError::InvalidData)));
         }
     }
 
@@ -1913,5 +2094,346 @@ mod tests {
         let state = adapter.0.lock().unwrap();
         assert_eq!(state.inflight_requests, 0);
         assert_eq!(state.completion_reclaims, 1);
+    }
+}
+
+#[cfg(all(test, axtest))]
+mod wait_tests {
+    use alloc::{sync::Arc, vec::Vec};
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use ax_std::os::arceos::task::{
+        sched::{CpuId, CpuSet, RtPriority, SchedulePolicy},
+        thread::current,
+    };
+
+    use super::{UrbWorker, manager::UsbFsManager};
+
+    #[axtest::axtest]
+    fn usb_activity_publication_and_worker_close_do_not_strand_waiters() {
+        let current = current::current_thread_handle().unwrap();
+        let original_affinity = current.affinity().unwrap();
+        let original_policy = current.base_policy();
+        let mut affinity = CpuSet::empty(ax_hal::cpu_num());
+        assert!(affinity.insert(CpuId::new(ax_hal::percpu::this_cpu_id() as u32)));
+        current::set_current_thread_affinity(affinity.clone()).unwrap();
+        current
+            .set_policy(SchedulePolicy::fifo(RtPriority::new(10).unwrap()))
+            .unwrap();
+
+        let manager = Arc::new(UsbFsManager::new(Vec::new()));
+        let observed = manager.usb_activity_seq();
+        manager.notify_urb_workers();
+        // Publication before waiter registration must remain observable.
+        manager.wait_for_usb_activity(observed, || false);
+
+        for close in [false, true] {
+            let worker = Arc::new(UrbWorker::new());
+            let entered = Arc::new(AtomicBool::new(false));
+            let completed = Arc::new(AtomicBool::new(false));
+            let waiter = crate::task::kernel_thread_builder("usb-activity-wait".into())
+                .affinity(affinity.clone())
+                .policy(SchedulePolicy::fifo(RtPriority::new(80).unwrap()))
+                .spawn({
+                    let manager = Arc::clone(&manager);
+                    let worker = Arc::clone(&worker);
+                    let entered = Arc::clone(&entered);
+                    let completed = Arc::clone(&completed);
+                    move || {
+                        let observed = manager.usb_activity_seq();
+                        manager.wait_for_usb_activity(observed, || {
+                            entered.store(true, Ordering::Release);
+                            worker.closed.load(Ordering::Acquire)
+                        });
+                        if close {
+                            assert!(worker.closed.load(Ordering::Acquire));
+                        }
+                        completed.store(true, Ordering::Release);
+                    }
+                })
+                .unwrap();
+
+            // The higher-priority waiter shares this CPU. Once it has entered,
+            // this lower-priority publisher can run only after it has parked.
+            assert!(entered.load(Ordering::Acquire));
+            assert!(!completed.load(Ordering::Acquire));
+            if close {
+                worker.close(&manager);
+            } else {
+                manager.notify_urb_workers();
+            }
+            // Wake may preempt the publisher before returning. No notification
+            // lock may remain held while the waiter resumes or drops its wait.
+            waiter.join().unwrap();
+            assert!(completed.load(Ordering::Acquire));
+        }
+
+        let worker = UrbWorker::new();
+        worker.close(&manager);
+        // Even a generation sampled after close must not put the worker to sleep.
+        manager.wait_for_usb_activity(manager.usb_activity_seq(), || {
+            worker.closed.load(Ordering::Acquire)
+        });
+        manager.notify_urb_workers();
+
+        current.set_policy(original_policy).unwrap();
+        current::set_current_thread_affinity(original_affinity).unwrap();
+    }
+}
+
+#[cfg(all(test, axtest))]
+mod reap_tests {
+    use alloc::{sync::Arc, vec};
+
+    use ax_fs_ng::vfs::FsContext;
+    use axfs_ng_vfs::Mountpoint;
+    use crab_usb::usb_if::{endpoint::RequestId, host::hub::Speed};
+    use linux_raw_sys::general::{
+        MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE,
+    };
+
+    use super::*;
+    use crate::{
+        file::{FD_TABLE, FileTable, add_file_like, new_file_table_scope},
+        sync::RawSpinRwLock,
+        syscall::{sys_close, sys_ioctl, sys_mmap, sys_munmap},
+        task::{
+            self, PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit,
+            ProcessImage, Tgid, Thread, Tid, TidNumber, UserThreadOptions,
+        },
+    };
+
+    // Only the controller result is synthetic. The file, fd table, user MM,
+    // completion collection, ioctl dispatch and user copies are real.
+    fn device_file() -> Arc<UsbDeviceFile> {
+        let manager = Arc::new(UsbFsManager::new(vec![manager::UsbHostState {
+            device_id: rdrive::DeviceId::from(0),
+            bus_num: 1,
+            root_hub_speed: Speed::High,
+            refresh: Default::default(),
+            next_device_num: 2,
+            stable_id_to_device_num: Default::default(),
+        }]));
+        let fs = SimpleFs::new_with(
+            ax_fs_ng::filesystem_domain(),
+            "devtmpfs".into(),
+            0x0102_1994,
+            |fs| devtmpfs_tree(fs, manager.clone()),
+        );
+        let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
+        let base = KernelFile::open_device(
+            ax_fs_ng::File::open(&context, "/001/001").unwrap(),
+            O_RDONLY,
+        )
+        .unwrap();
+        let (snapshot, generation) = manager.device_snapshot_with_generation(1, 1).unwrap();
+        Arc::new(UsbDeviceFile {
+            base,
+            manager,
+            bus_num: 1,
+            device_num: 1,
+            generation,
+            snapshot,
+            lease: Mutex::new(None),
+            lifecycle_lock: Mutex::new(()),
+            claimed_interfaces: RawSpinLock::new(Default::default()),
+            submitted_urbs: Arc::new(Mutex::new(VecDeque::new())),
+            pending_urbs: Arc::new(RawSpinLock::new(VecDeque::new())),
+            poll_urbs: Arc::new(PollSet::new()),
+            urb_worker: Arc::new(UrbWorker::new()),
+        })
+    }
+
+    fn check_reap_writeback() {
+        use descriptor::{
+            USBDEVFS_REAPURB, USBDEVFS_REAPURBNDELAY, UsbdevfsIsoPacketDesc, UsbdevfsUrb,
+        };
+
+        let current = task::current_user_task();
+        let memory = sys_mmap(
+            &current,
+            0x10000,
+            4096,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            -1,
+            0,
+        )
+        .unwrap() as usize;
+        let urb_ptr = memory as *mut UsbdevfsUrb;
+        let returned_ptr = (memory + 256) as *mut usize;
+        let buffer = (memory + 512) as *mut u8;
+        let file = device_file();
+        let fd = add_file_like(file.clone(), false).unwrap();
+
+        for cmd in [USBDEVFS_REAPURB, USBDEVFS_REAPURBNDELAY] {
+            for is_in in [false, true] {
+                // Too few and too many packets must both yield one terminal
+                // error, not an ioctl failure that loses the original URB.
+                for packet_count in [3, 2, 4] {
+                    let urb = UsbdevfsUrb {
+                        type_: descriptor::USBDEVFS_URB_TYPE_ISO,
+                        endpoint: if is_in { 0x81 } else { 1 },
+                        buffer,
+                        buffer_length: 96,
+                        number_of_packets: 3,
+                        status: -999,
+                        actual_length: -999,
+                        error_count: -999,
+                        usercontext: (memory + 1024) as *mut u8,
+                        ..Default::default()
+                    };
+                    urb_ptr.vm_write(&current, urb).unwrap();
+                    write_iso_packet_descs(
+                        &current,
+                        memory,
+                        &[UsbdevfsIsoPacketDesc {
+                            length: 32,
+                            actual_length: u32::MAX,
+                            status: u32::MAX,
+                        }; 3],
+                    )
+                    .unwrap();
+                    returned_ptr.vm_write(&current, 0).unwrap();
+                    vm_write_slice(&current, buffer, &[0xa5u8; 96]).unwrap();
+                    let mut packets = vec![
+                        IsoPacketResult {
+                            requested_length: 32,
+                            actual_length: 12,
+                            status: TransferStatus::Completed,
+                        },
+                        IsoPacketResult {
+                            requested_length: 32,
+                            actual_length: 8,
+                            status: TransferStatus::MissedService,
+                        },
+                        IsoPacketResult {
+                            requested_length: 32,
+                            actual_length: 0,
+                            status: TransferStatus::Overflow,
+                        },
+                    ];
+                    packets.resize(packet_count, packets[2]);
+                    let completion = TransferCompletion {
+                        request_id: RequestId::new(1),
+                        status: TransferStatus::Completed,
+                        actual_length: 20,
+                        iso_packets: packets,
+                    };
+                    let mut payload = vec![0x31; 32];
+                    payload.extend_from_slice(&[0x52; 32]);
+                    payload.extend_from_slice(&[0x73; 32]);
+                    file.submitted_urbs.lock().push_back(SubmittedUrb {
+                        user_urb_ptr: memory,
+                        transfer: SubmittedUrbTransfer::Injected(Mutex::new(Some(completion))),
+                        interface: None,
+                        discarded: false,
+                        buffer: payload,
+                        is_in,
+                        data_offset: 0,
+                        packet_lengths: vec![32; 3],
+                        log: false,
+                    });
+
+                    assert_eq!(
+                        sys_ioctl(&current, fd, cmd, returned_ptr as usize).unwrap(),
+                        0
+                    );
+                    assert_eq!(returned_ptr.vm_read(&current).unwrap(), memory);
+                    let actual = urb_ptr.vm_read(&current).unwrap();
+                    assert_eq!(actual.usercontext, urb.usercontext);
+                    assert_eq!(actual.number_of_packets, 3);
+                    let descs = read_iso_packet_descs(&current, memory, 3).unwrap();
+                    let bytes = read_user_bytes(&current, buffer, 96).unwrap();
+                    if packet_count == 3 {
+                        assert_eq!(actual.status, 0);
+                        assert_eq!(actual.actual_length, 20);
+                        assert_eq!(actual.error_count, 2, "REAPURB lost the error count");
+                        for (desc, (length, status)) in descs.iter().zip([
+                            (12, 0),
+                            (8, -Errno::EXDEV.into_raw()),
+                            (0, -Errno::EOVERFLOW.into_raw()),
+                        ]) {
+                            assert_eq!(desc.length, 32);
+                            assert_eq!(desc.actual_length, length);
+                            assert_eq!(desc.status as i32, status);
+                        }
+                        if is_in {
+                            assert_eq!(&bytes[..12], &[0x31; 12]);
+                            assert_eq!(&bytes[32..40], &[0x52; 8]);
+                            assert_eq!(&bytes[40..], &[0xa5; 56]);
+                        } else {
+                            assert_eq!(bytes, [0xa5; 96]);
+                        }
+                    } else {
+                        assert_eq!(actual.status, -Errno::EINVAL.into_raw());
+                        assert_eq!(actual.actual_length, 0);
+                        assert_eq!(actual.error_count, 1);
+                        assert_eq!(bytes, [0xa5; 96]);
+                    }
+                    // Neither a successful nor a malformed completion may be
+                    // returned twice. An empty nonblocking reap leaves its output alone.
+                    returned_ptr.vm_write(&current, usize::MAX).unwrap();
+                    assert_eq!(
+                        sys_ioctl(&current, fd, USBDEVFS_REAPURBNDELAY, returned_ptr as usize)
+                            .unwrap_err()
+                            .linux_errno(),
+                        Errno::EAGAIN
+                    );
+                    assert_eq!(returned_ptr.vm_read(&current).unwrap(), usize::MAX);
+                }
+            }
+        }
+        sys_close(fd).unwrap();
+        drop(file);
+        sys_munmap(&current, memory, 4096).unwrap();
+    }
+
+    #[axtest::axtest]
+    fn iso_reap_writes_packet_results_to_user_memory_once() {
+        let reservation =
+            PidReservation::reserve(&task::ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
+        let identity = reservation.identity();
+        let tid = identity.acquire_role::<Tid>().unwrap();
+        let tgid = identity.acquire_role::<Tgid>().unwrap();
+        let mut aspace = crate::mm::new_user_aspace_empty().unwrap();
+        // This thread actually installs its MM, unlike metadata-only host tests.
+        crate::mm::copy_from_kernel(&mut aspace).unwrap();
+        let mm = crate::mm::MmHandle::from_arc(Arc::new(Mutex::new(aspace))).unwrap();
+        let process = ProcessData::new(
+            Process::new_for_axtest(identity.clone()),
+            identity.clone(),
+            tgid,
+            ProcessDataInit::new(
+                ProcessImage::new(
+                    Default::default(),
+                    Arc::default(),
+                    Arc::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                ),
+                mm,
+                Arc::default(),
+                crate::namespace::NsProxy::new_root(),
+                None,
+                TidNumber::from(identity.root_number()),
+            ),
+        );
+        let mut scope = scope_local::Scope::new();
+        FD_TABLE
+            .scope_mut(&mut scope)
+            .clone_from(&new_file_table_scope(Arc::new(RawSpinRwLock::new(
+                FileTable::new(),
+            ))));
+        let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
+        let prepared = task::prepare_user_thread(
+            check_reap_writeback,
+            thread,
+            UserThreadOptions::new("usbfs-reap-writeback").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prepared.stage().unwrap().activate().join(), 0);
+        drop(reservation);
     }
 }

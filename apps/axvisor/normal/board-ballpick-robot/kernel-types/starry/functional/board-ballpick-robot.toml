@@ -1,0 +1,74 @@
+board_type = "BallPick-Robot"
+timeout = 3600
+uboot_cmd = ["setenv bootargs root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"]
+fail_regex = ["exited with a fault", "panicked at", "Kernel panic - not syncing", "Failed to initialize guest VM", "Failed to start VM", "(?m)^CASE_FAILED\\b"]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm list"
+success_regex = ['(?m)^1[ \t]+starry[ \t]+running\b']
+timeout = 30
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+# Match the start of the actual prompt. The echoed cmdline also contains PS1.
+success_regex = ['(?m)^root@starry:']
+timeout = 60
+
+[[shell_check_steps]]
+# The preceding step consumed the first part of the same prompt.
+shell_prefix = "~#"
+shell_cmd = '''
+sh -s -- www.baidu.com <<'GUEST_CASE'
+#!/bin/sh
+# Run inside the selected guest. Exit status and result data both gate success.
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+case_name=starry-functional
+ping_target=${1:?Missing ping target}
+mkdir -p /var/tmp/kernel-types
+results=$(mktemp -d "/var/tmp/kernel-types/$case_name.XXXXXX")
+cleanup() {
+    sync
+}
+on_exit() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    cleanup || status=1
+    if [ "$status" -ne 0 ]; then
+        for logfile in "$results"/*.log; do
+            if [ -f "$logfile" ]; then
+                printf "LOG %s\n" "$logfile"
+                timeout -k 2 5 tail -n 30 "$logfile" || printf "Log unavailable: %s\n" "$logfile"
+            fi
+        done
+        printf '\nCASE_%s case=%s exit=%s results=%s\n' FAILED "$case_name" "$status" "$results"
+    fi
+    exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+
+uname -a
+cat /proc/cpuinfo
+grep -q '^processor' /proc/cpuinfo
+echo 'Hello, StarryOS!' >"$results/file.txt"
+test "$(cat "$results/file.txt")" = 'Hello, StarryOS!'
+sync
+ip -brief address
+ip route
+ping -n -c 5 -W 2 -w 15 "$ping_target" >"$results/ping.log" 2>&1
+cat "$results/ping.log"
+grep -Eq '(^|[ ,])0% packet loss' "$results/ping.log"
+
+cleanup
+trap - EXIT HUP INT TERM
+printf '\nCASE_%s case=%s results=%s\n' PASSED "$case_name" "$results"
+
+GUEST_CASE
+'''
+success_regex = ["(?m)^CASE_PASSED case=starry-functional results="]
+timeout = 1200

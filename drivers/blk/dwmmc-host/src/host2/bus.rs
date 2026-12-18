@@ -1,5 +1,6 @@
 use super::*;
 
+/// Pending DW MMC bus-management operation with owner and generation tracking.
 pub struct BusRequest {
     pub(super) owner: usize,
     pub(super) id: u64,
@@ -117,6 +118,9 @@ impl DwMmc {
                 Ok(_) => Ok(BusRequestState::SetSignalVoltage(voltage)),
                 Err(err) => Err(map_protocol_error(err)),
             },
+            sdmmc_host::BusOp::SwitchSdVoltage => {
+                Ok(BusRequestState::SetSignalVoltage(SignalVoltage::V180))
+            }
             sdmmc_host::BusOp::ExecuteTuning { .. } => Err(sdmmc_host::Error::Unsupported),
             _ => Err(sdmmc_host::Error::Unsupported),
         }

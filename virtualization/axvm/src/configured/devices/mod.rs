@@ -1,24 +1,35 @@
 //! AxVM-owned configurable virtual-device models.
 
-mod ivc;
+mod guest_cpufreq;
+mod ivshmem_pci;
+mod pci_memory_test;
 mod virtio_blk;
-mod virtio_net;
-#[cfg(feature = "vpci-test-device")]
-mod vpci_test;
+pub(crate) mod virtio_net;
+pub(crate) mod virtio_pci;
 
-#[cfg(test)]
-pub(super) use ivc::IVC_CHANNEL_SHARED_RANGE_SIZE;
+/// Placement granularity of one AxVisor-emulated MMIO window.
+///
+/// The guest layout owns an emulated device by the guest page containing its
+/// window (`VmRegionKind::EmulatedDevice`), so two emulated devices must never
+/// share a page. A model declares its real register-block `size` but requests
+/// this page alignment, so the shared MMIO allocator hands the next device a
+/// different page.
+pub(super) const EMULATED_MMIO_PLACEMENT_ALIGNMENT: u64 = ax_memory_addr::PAGE_SIZE_4K as u64;
 
 pub(super) fn register_devices(
     catalog: &mut crate::ConfiguredDeviceCatalog,
 ) -> Result<(), crate::ConfiguredDeviceError> {
-    ivc::register(catalog)?;
+    guest_cpufreq::register(catalog)?;
+    pci_memory_test::register(catalog)?;
+    ivshmem_pci::register(catalog)?;
     virtio_blk::register(catalog)?;
     virtio_net::register(catalog)?;
-    #[cfg(feature = "vpci-test-device")]
-    vpci_test::register(catalog)?;
     Ok(())
 }
+
+pub use guest_cpufreq::{
+    VIRTUAL_CPUFREQ_MAX_PERFORMANCE, VIRTUAL_CPUFREQ_MODEL, VirtualCpuFreqOptions,
+};
 
 #[cfg(test)]
 mod gated_visibility_tests {
@@ -26,7 +37,7 @@ mod gated_visibility_tests {
 
     use super::*;
 
-    fn probe_model_is_known(model: &str) -> bool {
+    fn probe_model_is_registered(model: &str) -> bool {
         let mut catalog = crate::ConfiguredDeviceCatalog::new();
         register_devices(&mut catalog).unwrap();
         let request = VirtualDeviceRequest {
@@ -34,9 +45,12 @@ mod gated_visibility_tests {
             model: model.into(),
             options: Default::default(),
         };
-        catalog
-            .instantiate_node(&request, &crate::DeviceInstantiationContext::new())
-            .is_ok()
+        // Model-specific validation may reject this deliberately empty probe
+        // request. Only lookup failure proves that the model is unregistered.
+        !matches!(
+            catalog.instantiate_node(&request, &crate::DeviceInstantiationContext::new()),
+            Err(crate::ConfiguredDeviceError::UnknownVirtualDeviceModel { .. })
+        )
     }
 
     fn unknown_model_error(model: &str) -> crate::ConfiguredDeviceError {
@@ -53,23 +67,14 @@ mod gated_visibility_tests {
         }
     }
 
-    #[cfg(feature = "vpci-test-device")]
     #[test]
-    fn vpci_test_model_registers_under_its_feature() {
-        assert!(probe_model_is_known("vpci-test"));
+    fn configured_models_register_only_current_names() {
+        assert!(probe_model_is_registered("virtual-cpufreq"));
         assert!(matches!(
             unknown_model_error("not-a-model"),
             crate::ConfiguredDeviceError::UnknownVirtualDeviceModel { .. }
         ));
-    }
-
-    #[cfg(not(feature = "vpci-test-device"))]
-    #[test]
-    fn vpci_test_model_stays_unknown_without_its_feature() {
-        assert!(!probe_model_is_known("vpci-test"));
-        assert!(matches!(
-            unknown_model_error("vpci-test"),
-            crate::ConfiguredDeviceError::UnknownVirtualDeviceModel { .. }
-        ));
+        assert!(probe_model_is_registered("pci-memory-test"));
+        assert!(probe_model_is_registered("ivshmem-pci"));
     }
 }

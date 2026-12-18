@@ -7,25 +7,39 @@ args = [
   "-smp",
   "4",
   "-drive",
-  "if=ide,index=0,id=disk0,format=raw,file=${workspace}/tmp/axbuild/rootfs/rootfs-x86_64-alpine.img",
+  "if=ide,index=0,id=disk0,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
   "-drive",
   "if=ide,index=1,format=raw,file=fat:rw:${workspace}/tmp/axbuild/ahci-dual-ncq-rw-20m-data",
 ]
 uefi = true
 to_bin = true
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)kernel panic",
+  "(?m)ahci-pci-.*-p0: ready with .* NCQ depth 1\\s*$",
+  "(?m)ahci-pci-.*-p1: ready with .* NCQ depth 1\\s*$",
+  "(?m)^AHCI_DUAL_NCQ_RW_20M_FAILED\\s*$",
+]
+timeout = 900
+
+[[shell_check_steps]]
 shell_prefix = "root@starry:"
-shell_init_cmd = '''
+shell_cmd = '''
 fail() {
     echo 'AHCI_DUAL_NCQ_RW_20M_FAILED'
     exit 1
 }
 
 attempt=0
-while [ ! -d /partition ] && [ "$attempt" -lt 5 ]; do
+while [ ! -b /dev/sdb1 ] && [ "$attempt" -lt 5 ]; do
     sleep 1
     attempt=$((attempt + 1))
 done
-[ -d /partition ] || fail
+[ -b /dev/sdb1 ] || fail
+
+# Automatic boot-volume discovery is ext4-only, so mount the vfat data disk explicitly.
+mkdir -p /partition || fail
+mount -t vfat /dev/sdb1 /partition || fail
 
 exercise_disk() {
     path=$1
@@ -51,11 +65,3 @@ echo 'AHCI_DUAL_NCQ_RW_20M_PASSED'
 success_regex = [
   "(?m)^AHCI_DUAL_NCQ_RW_20M_PASSED\\s*$",
 ]
-fail_regex = [
-  "(?i)\\bpanic(?:ked)?\\b",
-  "(?i)kernel panic",
-  "(?m)ahci-pci-.*-p0: ready with .* NCQ depth 1\\s*$",
-  "(?m)ahci-pci-.*-p1: ready with .* NCQ depth 1\\s*$",
-  "(?m)^AHCI_DUAL_NCQ_RW_20M_FAILED\\s*$",
-]
-timeout = 900

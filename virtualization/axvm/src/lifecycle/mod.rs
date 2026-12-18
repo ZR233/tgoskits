@@ -1,7 +1,6 @@
-//! VM lifecycle state machine.
+//! Lifecycle states published by the VM control owner.
 
-pub mod machine;
+/// VM lifecycle states and stop-reason definitions.
 pub mod status;
 
-pub(crate) use machine::Machine;
-pub use status::{StopReason, VmStatus};
+pub use status::{RunRetirement, StopReason, VmStatus};

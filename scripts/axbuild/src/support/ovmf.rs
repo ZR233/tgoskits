@@ -47,9 +47,14 @@ impl OvmfFirmware {
         &self.vars
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_paths(code: PathBuf, vars: PathBuf) -> Self {
-        Self { code, vars }
+    pub(crate) fn from_paths(code: PathBuf, vars: PathBuf) -> anyhow::Result<Self> {
+        ensure!(
+            code.is_file() && vars.is_file(),
+            "explicit UEFI firmware pair is missing: code={}, vars={}",
+            code.display(),
+            vars.display()
+        );
+        Ok(Self { code, vars })
     }
 }
 
@@ -78,29 +83,5 @@ fn parse_arch(value: &str) -> Result<Arch, String> {
         "loongarch64" => Ok(Arch::LoongArch64),
         "i386" | "ia32" => Ok(Arch::Ia32),
         _ => Err(format!("unsupported OVMF architecture '{value}'")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn override_and_json_contract_are_stable() {
-        let override_dir = PathBuf::from("/cache/ovmf");
-        assert_eq!(
-            selected_cache_dir(Some(override_dir.clone().into_os_string())).unwrap(),
-            override_dir
-        );
-        assert_eq!(selected_cache_dir(None).unwrap(), default_cache_dir());
-        assert!(selected_cache_dir(Some(OsString::new())).is_err());
-
-        let json = serde_json::to_value(OvmfFirmware {
-            code: PathBuf::from("/cache/ovmf/x64/code.fd"),
-            vars: PathBuf::from("/cache/ovmf/x64/vars.fd"),
-        })
-        .unwrap();
-        assert_eq!(json["code"], "/cache/ovmf/x64/code.fd");
-        assert_eq!(json["vars"], "/cache/ovmf/x64/vars.fd");
     }
 }

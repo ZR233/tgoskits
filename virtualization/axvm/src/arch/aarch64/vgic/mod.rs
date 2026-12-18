@@ -3,23 +3,39 @@
 mod guest_memory;
 mod plan;
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, Weak},
+};
 
 use arm_vgic::*;
-use ax_std::os::arceos::sync::IrqSafeMutex;
+use ax_std::os::arceos::sync::RawSpinLock;
 use axdevice::*;
-use axdevice_base::{MessageInterruptController, VirtualInterruptController};
+use axdevice_base::{
+    ControllerInputId, InterruptControllerId, InterruptEndpoint, InterruptTriggerMode, IrqError,
+    IrqResult, MessageInterruptController, VirtualInterruptController, WiredIrqInput, WiredIrqSink,
+};
 pub(super) use plan::VgicConstructionPlan;
 
 use super::{
     gic::{self, AssignedSpiRoutes},
     vtimer,
 };
-use crate::{irq::deferred::*, machine::*, *};
+use crate::{
+    AxVmResult, RunId,
+    guest_memory::GuestMemoryPort,
+    irq::model::{
+        InterruptControllerEndpoint, InterruptControllerOwner, InterruptSourceId, SourceEvent,
+    },
+    machine::*,
+    services::{RunSignals, SignalError},
+    sync::MutexExt,
+    *,
+};
 
 /// vCPU-local VGIC resources derived from the machine timer profile.
 pub(crate) struct Aarch64VcpuIrqBinding {
-    pub(crate) gic: GicV3VcpuBinding,
+    pub(crate) gic: VcpuInterruptBinding,
     pub(crate) backend: Arc<gic::AxvmVgicBackend>,
     pub(crate) virtual_timer_ppi: PpiId,
     pub(crate) physical_timer_ppi: PpiId,
@@ -45,11 +61,29 @@ enum RuntimePhase {
 
 /// VM-owned control-plane state that is deliberately separate from IRQ state.
 pub(crate) struct Aarch64VgicRuntime {
+    vm_id: VMId,
     core: Arc<VgicCore>,
+    /// Native delivery/CPU-interface port. Hardware-facing holders (the run
+    /// entry, vCPU backends, and the fixed host-IRQ route slots) keep this
+    /// instead of the full `VgicCore`, so they never transitively retain the
+    /// sleepable software-ITS state.
+    native: GicV3Native,
     backend: Arc<gic::AxvmVgicBackend>,
-    kick: Arc<DeferredVcpuKick>,
+    /// Task-only software-ITS guest-memory adapter. It stays out of the hardware
+    /// entry so the sleepable guest-memory capability is reachable only from the
+    /// run's task-context GITS write path.
+    its_memory: Option<Arc<guest_memory::AxvmGuestMemory>>,
     host_virtual_timer_intid: u32,
-    phase: IrqSafeMutex<RuntimePhase>,
+    /// Lifecycle transitions run on the control owner and may take sleepable
+    /// host locks, so the transition phase uses an ordinary task-context mutex.
+    phase: Mutex<RuntimePhase>,
+    /// Run-bound kick target published before any vCPU can run. It is read from
+    /// the VGIC host-IRQ wake path, so the value uses a raw lock and the guard
+    /// is released before the deferred kick is published. The wake callback
+    /// shares only this raw slot, never the full runtime.
+    run: Arc<RawSpinLock<Option<Arc<RunSignals>>>>,
+    inputs: Mutex<BTreeMap<usize, (InterruptTriggerMode, WiredIrqInput)>>,
+    wired_sink: Arc<Aarch64VgicWiredSink>,
 }
 
 impl Aarch64VgicRuntime {
@@ -57,19 +91,83 @@ impl Aarch64VgicRuntime {
         vm_id: usize,
         core: Arc<VgicCore>,
         backend: Arc<gic::AxvmVgicBackend>,
+        its_memory: Option<Arc<guest_memory::AxvmGuestMemory>>,
         host_virtual_timer_intid: u32,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let native = core.controller().native_port();
+        Arc::new_cyclic(|runtime| Self {
+            vm_id,
             core,
+            native,
             backend,
-            kick: DeferredVcpuKick::new(vm_id),
+            its_memory,
             host_virtual_timer_intid,
-            phase: IrqSafeMutex::new(RuntimePhase::Inactive),
+            phase: Mutex::new(RuntimePhase::Inactive),
+            run: Arc::new(RawSpinLock::new(None)),
+            inputs: Mutex::new(BTreeMap::new()),
+            wired_sink: Arc::new(Aarch64VgicWiredSink {
+                runtime: runtime.clone(),
+            }),
         })
     }
 
-    pub(crate) fn core(&self) -> &Arc<VgicCore> {
-        &self.core
+    pub(crate) fn native(&self) -> &GicV3Native {
+        &self.native
+    }
+
+    /// Binds the run's guest-memory capability into the task-only ITS adapter.
+    ///
+    /// Task-context only and exactly once per run. A VM without an ITS has no
+    /// adapter, so the capability is simply unused.
+    pub(crate) fn bind_task_memory(&self, memory: GuestMemoryPort) -> AxVmResult {
+        match &self.its_memory {
+            Some(adapter) => adapter.bind(memory),
+            None => Ok(()),
+        }
+    }
+
+    /// Seals this runtime to exactly one execution period.
+    ///
+    /// The binding records the run identity, so a stale port or a retired run
+    /// can never re-target the controller of a newer run.
+    pub(crate) fn bind_run(&self, signals: &Arc<RunSignals>) -> AxVmResult {
+        let conflict = {
+            let mut bound = self.run.lock_irqsave();
+            match bound.as_ref() {
+                Some(existing) if existing.run_id() == signals.run_id() => false,
+                Some(_) => true,
+                None => {
+                    *bound = Some(signals.clone());
+                    false
+                }
+            }
+        };
+        if conflict {
+            // The raw guard is released before the error allocates a message.
+            return Err(AxVmError::resource_conflict(
+                "bind AArch64 VGIC run",
+                "the runtime is already bound to another execution period",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clears the binding only when `run` still owns it.
+    pub(crate) fn unbind_run(&self, run: RunId) -> AxVmResult {
+        // The retired target is dropped after the raw guard is released.
+        let removed = {
+            let mut bound = self.run.lock_irqsave();
+            if bound
+                .as_ref()
+                .is_some_and(|signals| signals.run_id() == run)
+            {
+                bound.take()
+            } else {
+                None
+            }
+        };
+        drop(removed);
+        Ok(())
     }
 
     pub(crate) fn attach_vcpu(
@@ -80,7 +178,8 @@ impl Aarch64VgicRuntime {
         let gic = self.core.attach_vcpu(
             vcpu_id,
             Arc::new(Aarch64VcpuWake {
-                kick: self.kick.clone(),
+                run: Arc::clone(&self.run),
+                vm_id: self.vm_id,
                 vcpu_id,
             }),
         )?;
@@ -105,7 +204,7 @@ impl Aarch64VgicRuntime {
     /// Claims host sources and publishes their fixed hard-IRQ routes.
     pub(crate) fn activate(&self) -> AxVmResult {
         {
-            let mut phase = self.phase.lock();
+            let mut phase = self.phase.lock_unpoisoned();
             match &*phase {
                 RuntimePhase::Inactive => *phase = RuntimePhase::Activating,
                 RuntimePhase::Active(_) => return Ok(()),
@@ -119,63 +218,43 @@ impl Aarch64VgicRuntime {
         }
 
         if let Err(error) = vtimer::ensure_host_timer_ppi(self.host_virtual_timer_intid) {
-            *self.phase.lock() = RuntimePhase::Inactive;
+            *self.phase.lock_unpoisoned() = RuntimePhase::Inactive;
             return Err(error);
         }
 
-        if let Err(error) = self.kick.start() {
-            *self.phase.lock() = RuntimePhase::Inactive;
-            return Err(error);
-        }
         if let Err(error) = self.core.bind_assigned_spis() {
             let primary = AxVmError::interrupt("bind assigned physical SPIs", error);
-            let rollback = self.kick.stop();
-            *self.phase.lock() = RuntimePhase::Inactive;
-            return match rollback {
-                Ok(()) => Err(primary),
-                Err(rollback) => Err(AxVmError::lifecycle_rollback(
-                    "activate AArch64 VGIC runtime",
-                    primary,
-                    rollback,
-                )),
-            };
+            *self.phase.lock_unpoisoned() = RuntimePhase::Inactive;
+            return Err(primary);
         }
 
-        let routes = match gic::register_assigned_spi_routes(&self.core) {
+        let routes = match gic::register_assigned_spi_routes(
+            &self.native,
+            self.core.config().assigned_spis(),
+        ) {
             Ok(routes) => routes,
             Err(error) => {
                 let primary = AxVmError::interrupt("register assigned physical SPI routes", error);
                 let unbind = self.core.unbind_assigned_spis();
-                let stop = self.kick.stop();
-                *self.phase.lock() = RuntimePhase::Inactive;
-                return match (unbind, stop) {
-                    (Ok(()), Ok(())) => Err(primary),
-                    (Err(rollback), Ok(())) => Err(AxVmError::lifecycle_rollback(
+                *self.phase.lock_unpoisoned() = RuntimePhase::Inactive;
+                return match unbind {
+                    Ok(()) => Err(primary),
+                    Err(rollback) => Err(AxVmError::lifecycle_rollback(
                         "activate AArch64 VGIC runtime",
                         primary,
                         rollback,
-                    )),
-                    (Ok(()), Err(rollback)) => Err(AxVmError::lifecycle_rollback(
-                        "activate AArch64 VGIC runtime",
-                        primary,
-                        rollback,
-                    )),
-                    (Err(unbind), Err(stop)) => Err(AxVmError::lifecycle_rollback(
-                        "activate AArch64 VGIC runtime",
-                        primary,
-                        std::format_args!("{unbind}; {stop}"),
                     )),
                 };
             }
         };
-        *self.phase.lock() = RuntimePhase::Active(routes);
+        *self.phase.lock_unpoisoned() = RuntimePhase::Active(routes);
         Ok(())
     }
 
     /// Removes routes only after every physical delivery is quiescent.
     pub(crate) fn deactivate(&self) -> AxVmResult {
         let routes = {
-            let mut phase = self.phase.lock();
+            let mut phase = self.phase.lock_unpoisoned();
             match std::mem::replace(&mut *phase, RuntimePhase::Deactivating) {
                 RuntimePhase::Inactive => {
                     *phase = RuntimePhase::Inactive;
@@ -195,7 +274,7 @@ impl Aarch64VgicRuntime {
         routes.quiesce();
         if let Err(error) = self.core.teardown_assigned_spis() {
             routes.resume();
-            *self.phase.lock() = RuntimePhase::Active(routes);
+            *self.phase.lock_unpoisoned() = RuntimePhase::Active(routes);
             return Err(AxVmError::interrupt(
                 "tear down assigned physical SPIs",
                 error,
@@ -203,11 +282,10 @@ impl Aarch64VgicRuntime {
         }
 
         // Dropping the route handles removes the static hard-IRQ lookup before
-        // the task-context kick worker is stopped.
+        // the run binding is released by the control owner.
         drop(routes);
-        let stop = self.kick.stop();
-        *self.phase.lock() = RuntimePhase::Inactive;
-        stop
+        *self.phase.lock_unpoisoned() = RuntimePhase::Inactive;
+        Ok(())
     }
 }
 
@@ -224,19 +302,341 @@ impl Drop for Aarch64VgicRuntime {
     }
 }
 
+impl InterruptControllerEndpoint for Aarch64VgicRuntime {
+    type Error = AxVmError;
+
+    fn id(&self) -> InterruptControllerId {
+        <VgicCore as VirtualInterruptController>::id(self.core.as_ref())
+    }
+
+    fn wired_input(
+        &self,
+        input: ControllerInputId,
+        trigger: InterruptTriggerMode,
+    ) -> IrqResult<WiredIrqInput> {
+        let spi = u32::try_from(input.value())
+            .ok()
+            .and_then(|value| SpiId::new(value).ok())
+            .ok_or_else(|| IrqError::InvalidInput {
+                endpoint: InterruptEndpoint::Wired {
+                    controller: <Self as InterruptControllerEndpoint>::id(self),
+                    input,
+                },
+                operation: "open AArch64 VGIC input",
+                detail: "the input is outside the VGIC SPI range".into(),
+            })?;
+
+        if let Some((actual, existing)) = self.inputs.lock_unpoisoned().get(&input.value()) {
+            if *actual != trigger {
+                return Err(IrqError::InvalidTriggerMode {
+                    endpoint: InterruptEndpoint::Wired {
+                        controller: <Self as InterruptControllerEndpoint>::id(self),
+                        input,
+                    },
+                    operation: "open AArch64 VGIC input",
+                    expected: *actual,
+                    actual: trigger,
+                });
+            }
+            return Ok(existing.clone());
+        }
+
+        let trigger_mode = match trigger {
+            InterruptTriggerMode::EdgeTriggered => TriggerMode::Edge,
+            InterruptTriggerMode::LevelTriggered => TriggerMode::Level,
+        };
+        self.core
+            .controller()
+            .configure_spi_input(spi, trigger_mode)
+            .map_err(|error| IrqError::Backend {
+                endpoint: InterruptEndpoint::Wired {
+                    controller: <Self as InterruptControllerEndpoint>::id(self),
+                    input,
+                },
+                operation: "configure AArch64 VGIC input",
+                detail: error.to_string(),
+            })?;
+
+        let wired = WiredIrqInput::new(
+            <Self as InterruptControllerEndpoint>::id(self),
+            input,
+            trigger,
+            self.wired_sink.clone(),
+        );
+        let mut inputs = self.inputs.lock_unpoisoned();
+        if let Some((actual, existing)) = inputs.get(&input.value()) {
+            if *actual != trigger {
+                return Err(IrqError::InvalidTriggerMode {
+                    endpoint: InterruptEndpoint::Wired {
+                        controller: <Self as InterruptControllerEndpoint>::id(self),
+                        input,
+                    },
+                    operation: "open AArch64 VGIC input",
+                    expected: *actual,
+                    actual: trigger,
+                });
+            }
+            return Ok(existing.clone());
+        }
+        inputs.insert(input.value(), (trigger, wired.clone()));
+        Ok(wired)
+    }
+
+    fn submit(&self, event: SourceEvent) -> AxVmResult {
+        let epoch = match event {
+            SourceEvent::Pulse { epoch, .. }
+            | SourceEvent::Level { epoch, .. }
+            | SourceEvent::Eoi { epoch, .. } => epoch,
+        };
+        let signals = self
+            .run
+            .lock_irqsave()
+            .as_ref()
+            .cloned()
+            .ok_or(AxVmError::StaleRun {
+                expected: epoch.run(),
+                current: None,
+            })?;
+        if signals.epoch() != epoch {
+            return Err(AxVmError::StaleRun {
+                expected: epoch.run(),
+                current: Some(signals.run_id()),
+            });
+        }
+        match signals.publish_controller_event(event) {
+            Ok(()) | Err(SignalError::Closed) => Ok(()),
+            Err(error) => Err(AxVmError::interrupt("queue AArch64 interrupt event", error)),
+        }
+    }
+}
+
+struct Aarch64VgicWiredSink {
+    runtime: Weak<Aarch64VgicRuntime>,
+}
+
+impl Aarch64VgicWiredSink {
+    fn endpoint(runtime: &Aarch64VgicRuntime, input: ControllerInputId) -> InterruptEndpoint {
+        InterruptEndpoint::Wired {
+            controller: <Aarch64VgicRuntime as InterruptControllerEndpoint>::id(runtime),
+            input,
+        }
+    }
+
+    fn submit(
+        &self,
+        input: ControllerInputId,
+        event: SourceEvent,
+        operation: &'static str,
+    ) -> IrqResult {
+        let runtime = self.runtime.upgrade().ok_or_else(|| IrqError::Backend {
+            endpoint: InterruptEndpoint::Wired {
+                controller: InterruptControllerId::new(0),
+                input,
+            },
+            operation,
+            detail: "AArch64 VGIC runtime is closed".into(),
+        })?;
+        InterruptControllerEndpoint::submit(runtime.as_ref(), event).map_err(|error| {
+            IrqError::Backend {
+                endpoint: Self::endpoint(runtime.as_ref(), input),
+                operation,
+                detail: error.to_string(),
+            }
+        })
+    }
+}
+
+impl WiredIrqSink for Aarch64VgicWiredSink {
+    fn set_level(&self, input: ControllerInputId, asserted: bool) -> IrqResult {
+        let runtime = self.runtime.upgrade().ok_or_else(|| IrqError::Backend {
+            endpoint: InterruptEndpoint::Wired {
+                controller: InterruptControllerId::new(0),
+                input,
+            },
+            operation: "submit AArch64 VGIC line level",
+            detail: "AArch64 VGIC runtime is closed".into(),
+        })?;
+        let signals = runtime
+            .run
+            .lock_irqsave()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| IrqError::Backend {
+                endpoint: Self::endpoint(runtime.as_ref(), input),
+                operation: "submit AArch64 VGIC line level",
+                detail: "AArch64 VGIC has no active run".into(),
+            })?;
+        self.submit(
+            input,
+            SourceEvent::Level {
+                epoch: signals.epoch(),
+                source: InterruptSourceId::new(
+                    <Aarch64VgicRuntime as InterruptControllerEndpoint>::id(runtime.as_ref()),
+                    input.value() as u32,
+                    None,
+                ),
+                asserted,
+            },
+            "submit AArch64 VGIC line level",
+        )
+    }
+
+    fn pulse(&self, input: ControllerInputId) -> IrqResult {
+        let runtime = self.runtime.upgrade().ok_or_else(|| IrqError::Backend {
+            endpoint: InterruptEndpoint::Wired {
+                controller: InterruptControllerId::new(0),
+                input,
+            },
+            operation: "submit AArch64 VGIC line pulse",
+            detail: "AArch64 VGIC runtime is closed".into(),
+        })?;
+        let signals = runtime
+            .run
+            .lock_irqsave()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| IrqError::Backend {
+                endpoint: Self::endpoint(runtime.as_ref(), input),
+                operation: "submit AArch64 VGIC line pulse",
+                detail: "AArch64 VGIC has no active run".into(),
+            })?;
+        self.submit(
+            input,
+            SourceEvent::Pulse {
+                epoch: signals.epoch(),
+                source: InterruptSourceId::new(
+                    <Aarch64VgicRuntime as InterruptControllerEndpoint>::id(runtime.as_ref()),
+                    input.value() as u32,
+                    None,
+                ),
+            },
+            "submit AArch64 VGIC line pulse",
+        )
+    }
+}
+
+impl InterruptControllerOwner for Aarch64VgicRuntime {
+    type Error = AxVmError;
+
+    fn apply_source(&self, event: SourceEvent) -> AxVmResult {
+        let epoch = match event {
+            SourceEvent::Pulse { epoch, .. }
+            | SourceEvent::Level { epoch, .. }
+            | SourceEvent::Eoi { epoch, .. } => epoch,
+        };
+        let Some(signals) = self.run.lock_irqsave().as_ref().cloned() else {
+            // Teardown clears the run binding before late mailbox events are
+            // necessarily consumed. Their epoch is retired and cannot target
+            // a successor run, so dropping them is the owner-level result.
+            return Ok(());
+        };
+        if signals.epoch() != epoch {
+            return Err(AxVmError::StaleRun {
+                expected: epoch.run(),
+                current: Some(signals.run_id()),
+            });
+        }
+        let source = match event {
+            SourceEvent::Pulse { source, .. } | SourceEvent::Level { source, .. } => source,
+            SourceEvent::Eoi { token, .. } => token.source,
+        };
+        if source.controller != <Self as InterruptControllerEndpoint>::id(self) {
+            return Err(AxVmError::invalid_input(
+                "submit AArch64 interrupt",
+                "source belongs to another controller",
+            ));
+        }
+        let spi = arm_vgic::SpiId::new(source.source)
+            .map_err(|error| AxVmError::interrupt("validate AArch64 SPI source", error))?;
+        match event {
+            SourceEvent::Pulse { .. } => self
+                .core
+                .controller()
+                .pulse_spi(spi)
+                .map_err(|error| AxVmError::interrupt("pulse AArch64 SPI", error))?,
+            SourceEvent::Level { asserted, .. } => self
+                .core
+                .controller()
+                .set_spi_level(spi, asserted)
+                .map_err(|error| AxVmError::interrupt("set AArch64 SPI level", error))?,
+            SourceEvent::Eoi { token, .. } => {
+                if token.target.run != epoch.run {
+                    return Err(AxVmError::invalid_input(
+                        "complete AArch64 interrupt",
+                        "delivery token belongs to another run",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VirtualInterruptController for Aarch64VgicRuntime {
+    fn id(&self) -> InterruptControllerId {
+        <Self as InterruptControllerEndpoint>::id(self)
+    }
+
+    fn wired_input(
+        &self,
+        input: ControllerInputId,
+        trigger: InterruptTriggerMode,
+    ) -> IrqResult<WiredIrqInput> {
+        <Self as InterruptControllerEndpoint>::wired_input(self, input, trigger)
+    }
+}
+
 struct Aarch64VcpuWake {
-    kick: Arc<DeferredVcpuKick>,
+    run: Arc<RawSpinLock<Option<Arc<RunSignals>>>>,
+    vm_id: VMId,
     vcpu_id: usize,
 }
 
 impl GicV3VcpuWake for Aarch64VcpuWake {
     fn wake(&self) -> VgicResult {
-        self.kick
-            .publish_from_irq(self.vcpu_id)
-            .map_err(|error| VgicError::Backend {
-                operation: "publish deferred AArch64 vCPU kick",
-                detail: std::format!("{error}"),
+        if crate::vcpu::with_current_execution(|current| {
+            current.is_some_and(|execution| {
+                execution.vm_id() == self.vm_id
+                    && execution.vcpu_id() == self.vcpu_id
+                    && execution.entry_loop_is_active()
             })
+        }) {
+            // Canonical VGIC state was published before this callback. The
+            // owner loads it with local IRQs masked immediately before guest
+            // entry; IRQs stay masked through guest exit and VGIC save. Thus
+            // a local callback either precedes that load or follows the exit.
+            // The scoped publication excludes migration and sleeping vCPUs.
+            // Nonlocal and control-plane callbacks retain the deferred path.
+            return Ok(());
+        }
+        publish_irq_kick(&self.run, self.vcpu_id)
+    }
+}
+
+/// Publishes one deferred vCPU kick from a hard-IRQ or device callback.
+///
+/// The raw guard is released before the deferred worker is notified.
+fn publish_irq_kick(run: &RawSpinLock<Option<Arc<RunSignals>>>, vcpu_id: usize) -> VgicResult {
+    let signals = run.lock_irqsave().clone();
+    let Some(signals) = signals else {
+        return Err(VgicError::Backend {
+            operation: "kick AArch64 vCPU from IRQ",
+            source: arm_vgic::GicV3BackendError::new(
+                "kick AArch64 vCPU from IRQ",
+                "the VGIC runtime is not bound to a run",
+            ),
+        });
+    };
+    match signals.kick_from_irq(vcpu_id) {
+        Ok(()) | Err(SignalError::Closed) => Ok(()),
+        Err(_) => Err(VgicError::Backend {
+            operation: "kick AArch64 vCPU from IRQ",
+            source: arm_vgic::GicV3BackendError::value(
+                "kick AArch64 vCPU from IRQ",
+                "the bound signal target rejected publication",
+                vcpu_id as u64,
+            ),
+        }),
     }
 }
 
@@ -309,8 +709,11 @@ impl DeviceModel for Aarch64VgicFactory {
         for device in devices.into_devices() {
             bundle.push(DeviceRegistration::Device(device));
         }
-        let controller: Arc<dyn VirtualInterruptController> = runtime.core.clone();
-        let mut registration = ControllerRegistration::new(runtime.core.id(), controller);
+        let controller: Arc<dyn VirtualInterruptController> = runtime.clone();
+        let mut registration = ControllerRegistration::new(
+            <Aarch64VgicRuntime as VirtualInterruptController>::id(&runtime),
+            controller,
+        );
         if matches!(
             runtime.core.config(),
             ArmVgicConfig::V3(config) if !config.its().is_empty()
@@ -336,16 +739,25 @@ fn create_runtime(
     plan: &Arc<VgicConstructionPlan>,
 ) -> AxVmResult<Arc<Aarch64VgicRuntime>> {
     let backend = plan.backend();
-    let guest_memory = matches!(
+    let its_memory = matches!(
         plan.config(),
         ArmVgicConfig::V3(config) if !config.its().is_empty()
     )
-    .then(|| Arc::new(guest_memory::AxvmGuestMemory::new(vm_id)) as Arc<dyn arm_vgic::GuestMemory>);
+    .then(|| Arc::new(guest_memory::AxvmGuestMemory::new()));
+    let guest_memory: Option<Arc<dyn arm_vgic::GuestMemory>> = its_memory
+        .clone()
+        .map(|memory| memory as Arc<dyn arm_vgic::GuestMemory>);
     let core = Arc::new(
         VgicCore::new_with_guest_memory(plan.config().clone(), backend.clone(), guest_memory)
             .map_err(|error| AxVmError::interrupt("create AArch64 virtual GIC", error))?,
     );
-    let runtime = Aarch64VgicRuntime::new(vm_id, core, backend, plan.host_virtual_timer_intid());
+    let runtime = Aarch64VgicRuntime::new(
+        vm_id,
+        core,
+        backend,
+        its_memory,
+        plan.host_virtual_timer_intid(),
+    );
 
     Ok(runtime)
 }

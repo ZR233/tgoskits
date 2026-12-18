@@ -1,6 +1,8 @@
 //! x86_64 VM resource creation and initialization.
 
 use ax_memory_addr::PAGE_SIZE_4K;
+#[cfg(all(test, feature = "host-fs"))]
+use axdevice::FwCfgPayloadSlot;
 use axdevice::{DeviceFirmwareBinding, DeviceNodeId, DeviceNodeSpec};
 
 use super::*;
@@ -8,7 +10,7 @@ use crate::{
     config::*,
     layout::*,
     vm::{
-        prepare::{device_plan::*, devices::*, vcpus::*, *},
+        prepare::{address_space::HostMappingInstall, device_plan::*, devices::*, vcpus::*, *},
         *,
     },
 };
@@ -21,18 +23,22 @@ const ARCH_OWNED_REGIONS: [GuestOwnedRegion; 1] = [GuestOwnedRegion::new(
     crate::layout::VmRegionKind::Reserved,
 )];
 
+/// AMD FCH fixed system-management register aperture.
+const AMD_FCH_MMIO_BASE: usize = 0xfed8_0000;
+const AMD_FCH_MMIO_SIZE: usize = 0x1_0000;
+
 impl X86_64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
         #[cfg(feature = "host-fs")]
         apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = nested_paging::NestedPageTable::new(levels)?;
-        AxVMResources::from_page_table(config.id(), page_table, device_plan, |root_paddr| {
+        AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
             let gpa_bits = match levels {
                 3 => 39,
                 4 => 48,
@@ -44,15 +50,47 @@ impl X86_64Arch {
         })
     }
 
-    pub(crate) fn init_vm(vm: &AxVM) -> AxVmResult {
+    pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
+        let key = vm.key();
+        let vm_id = key.vm_id();
+        let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let placements = resources.vcpu_placements(config);
-            let vcpus = PreparedVcpus::create(vm.id(), &placements, |_| Ok(X86VcpuCreateConfig))?;
-            let devices = PreparedDevices::build_planned(resources, vm.device_access_ports())?;
+            let placements = &resources.vcpu_placements;
+            let devices = PreparedDevices::build_planned(resources, ports)?;
             let interrupt_controller = devices
                 .devices()
                 .interrupt_controller(axdevice_base::InterruptControllerId::new(0))?;
-            resources.prepare_guest_address_space(vm.id(), config, &ARCH_OWNED_REGIONS)?;
+            // Every vCPU-owned x86 interrupt device (vLAPIC, PIT) shares the
+            // run-scoped port owned by the IOAPIC interrupt domain, so timers and
+            // IPIs resolve a pre-bound run binding instead of a global VM lookup.
+            let binding = devices
+                .devices()
+                .services()
+                .require::<X86InterruptDomainRuntimeKey>()?
+                .run_binding();
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
+                Ok(X86VcpuCreateConfig::new(AxvmX86VlapicRuntime::new(
+                    vm_id,
+                    placement.id,
+                    std::sync::Arc::clone(&binding),
+                )))
+            })?;
+            // Defer implicit mappings only if there are no explicit assignments.
+            let install = if config.pass_through_devices().is_empty()
+                && config.pass_through_addresses().is_empty()
+                && config.pass_through_ports().is_empty()
+            {
+                HostMappingInstall::OnFirstFault
+            } else {
+                HostMappingInstall::Immediate
+            };
+            resources.prepare_guest_address_space(
+                key,
+                config,
+                &ARCH_OWNED_REGIONS,
+                devices.devices(),
+                install,
+            )?;
             resources.map_arch_address_space()?;
             let intercepted_ports = resources.resolved_port_intercepts()?;
             let intercepted_mmio = resources.resolved_mmio_intercepts()?;
@@ -93,10 +131,23 @@ fn plan_devices(
 ) -> AxVmResult<X86VmPlan> {
     let low_memory_size = super::cmos::guest_low_memory_size(config)?;
     let controller_id = DeviceNodeId::new("ioapic")?;
+    // One run binding is shared by the IOAPIC interrupt domain, the PIT and
+    // every vCPU-owned interrupt device, so each device resolves this run's
+    // signal target instead of looking up a VM identity by number.
+    let interrupt_binding = std::sync::Arc::new(super::X86RunBinding::new());
     let mut nodes = std::vec![
         DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("amd-fch-mmio")?,
+            super::unassigned_mmio_model(AMD_FCH_MMIO_BASE, AMD_FCH_MMIO_SIZE),
+        ),
+        DeviceNodeSpec::virtual_device(
             controller_id.clone(),
-            super::ioapic_model(config.id(), 0xfec0_0000, 0x1000),
+            super::ioapic_model(
+                config.id(),
+                0xfec0_0000,
+                0x1000,
+                std::sync::Arc::clone(&interrupt_binding),
+            ),
         )
         .with_firmware_binding(DeviceFirmwareBinding::AcpiDevice("IOAPIC".into())),
         DeviceNodeSpec::virtual_device(
@@ -108,7 +159,10 @@ fn plan_devices(
             )),
         )
         .with_firmware_binding(DeviceFirmwareBinding::AcpiDevice("\\_SB.FWCF".into())),
-        DeviceNodeSpec::virtual_device(DeviceNodeId::new("pit")?, super::pit_model(config.id()),),
+        DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("pit")?,
+            super::pit_model(config.id(), std::sync::Arc::clone(&interrupt_binding)),
+        ),
         DeviceNodeSpec::virtual_device(
             DeviceNodeId::new("pic")?,
             std::sync::Arc::new(super::pic::X86PicModel),
@@ -123,6 +177,19 @@ fn plan_devices(
         )
         .with_dependency(controller_id.clone()),
     ];
+    let ovmf = matches!(
+        config.boot_policy(),
+        GuestBootPolicy::AdjustKernelForBootProtocol {
+            protocol: axvmconfig::VMBootProtocol::Uefi,
+        }
+    );
+    if ovmf {
+        // Q35 has no virtual TPM. Keep firmware discovery off the host TPM.
+        nodes.push(DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("unassigned-tpm")?,
+            super::unassigned_mmio_model(0xfed4_0000, 0x1_0000),
+        ));
+    }
     for port in config.pass_through_ports() {
         let id = DeviceNodeId::new(std::format!("host-port-{:x}", port.base))?;
         nodes.push(DeviceNodeSpec::virtual_device(
@@ -138,14 +205,21 @@ fn plan_devices(
         &mut nodes,
         &controller_id,
         axdevice_base::InterruptControllerId::new(0),
+        Some(super::pci_config::host_key()),
+        None,
     )?;
     Ok(SimpleVmPlan::new(VmDevicePlan::with_pci_host_for_vm(
         config,
         nodes,
         &[],
         super::resource_pools::create(config)?,
-        super::pci_config::provider()?,
+        super::pci_config::provider(ovmf)?,
     )?))
+}
+
+#[cfg(all(test, feature = "host-fs"))]
+pub(crate) fn test_plan_devices(config: &AxVMConfig) -> AxVmResult<X86VmPlan> {
+    plan_devices(config, std::sync::Arc::new(FwCfgPayloadSlot::new()))
 }
 
 fn build_vcpu_setup_config(
@@ -212,6 +286,7 @@ impl AxVMResources {
         if x86_requires_apic_access_page()? {
             let gpa = x86_apic_access_page_gpa()?;
             self.address_space
+                .lock_irqsave()
                 .map_linear(
                     gpa,
                     x86_apic_access_page_addr()?,
@@ -246,6 +321,48 @@ fn guest_page_table_levels(vcpu_mappings: &[(usize, Option<usize>, usize)]) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x86_device_plan_intercepts_the_amd_fch_mmio_window() {
+        use crate::vm::prepare::device_plan::ArchitectureVmPlan;
+
+        let mut catalog = crate::ConfiguredDeviceCatalog::new();
+        crate::machine::register_devices(&mut catalog).unwrap();
+        let config = AxVMConfig::new(AxVMConfigParams {
+            id: 1,
+            name: "x86-amd-fch-mmio-test".into(),
+            phys_cpu_ls: PhysCpuList::new(1, None, None),
+            memory_regions: std::vec![VmMemConfig {
+                gpa: 0,
+                size: 0x2000_0000,
+                flags: 0x7,
+                map_type: VmMemMappingType::MapAlloc,
+            }],
+            virtual_device_catalog: std::sync::Arc::new(catalog),
+            ..Default::default()
+        });
+        let device_plan = plan_devices(
+            &config,
+            std::sync::Arc::new(axdevice::FwCfgPayloadSlot::new()),
+        )
+        .unwrap();
+        let graph = ArchitectureVmPlan::devices(&device_plan).graph();
+        let resources = graph
+            .resources_for(&DeviceNodeId::new("amd-fch-mmio").unwrap())
+            .unwrap();
+
+        assert_eq!(
+            resources
+                .mmio_ranges()
+                .map(|(slot, base, size)| (slot.clone(), base, size))
+                .collect::<std::vec::Vec<_>>(),
+            std::vec![(
+                ResourceSlot::new("registers").unwrap(),
+                AMD_FCH_MMIO_BASE as u64,
+                AMD_FCH_MMIO_SIZE as u64,
+            )]
+        );
+    }
 
     #[test]
     fn svm_reserves_the_local_apic_trap_region() {
@@ -284,9 +401,7 @@ mod tests {
         let setup_config =
             build_vcpu_setup_config(&config, &[], &[], &[(bar0_base, bar0_size)]).unwrap();
 
-        let ranges = setup_config
-            .intercepted_mmio_ranges()
-            .collect::<std::vec::Vec<_>>();
+        let ranges = setup_config.intercepted_mmio;
         assert_eq!(
             ranges,
             std::vec![X86InterceptedMmioRange {

@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.6...axvirtio-common-v0.2.7) - 2026-09-22
+
+### Other
+
+- updated the following local packages: ax-runtime
+
+## [0.2.6](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.5...axvirtio-common-v0.2.6) - 2026-09-21
+
+### Other
+
+- updated the following local packages: ax-runtime
+
+## [0.2.5](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.4...axvirtio-common-v0.2.5) - 2026-09-18
+
+### Added
+
+- *(axvm)* support x86 virtio-blk file backends ([#2390](https://github.com/rcore-os/tgoskits/pull/2390))
+
+## [0.2.4](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.3...axvirtio-common-v0.2.4) - 2026-09-13
+
+### Other
+
+- updated the following local packages: ax-runtime
+
+## [0.2.3](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.2...axvirtio-common-v0.2.3) - 2026-09-12
+
+### Other
+
+- updated the following local packages: ax-runtime
+
+## [0.2.2](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.1...axvirtio-common-v0.2.2) - 2026-09-11
+
+### Added
+
+- *(virtio)* add synchronized VirtIO block PCI ramdisk ([#2070](https://github.com/rcore-os/tgoskits/pull/2070))
+
 ## [0.2.1](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.0...axvirtio-common-v0.2.1) - 2026-09-09
 
 ### Added

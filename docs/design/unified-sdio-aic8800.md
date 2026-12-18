@@ -76,6 +76,25 @@ masked window 内已经 latch 的状态，并把状态发布到 hard IRQ 使用�
 拥有型 `PreparedDma`，完成或 abort 后才恢复 `CompletedDma`。RDIF
 `DmaBuffer` 只通过有界 SPSC 转移，提交失败原样归还 token。
 
+发送方向一笔 CMD53 可以携带多帧。固件把写内容当作帧流遍历：逐帧按
+`4 + align4(声明长度)` 步进，读到长度为 0 即结束；因此每帧只按发送对齐补齐，
+整笔写只在末尾补到 SDIO block。`ethernet_tx_frame()` 返回编码后的帧和它在流内的长度，
+`ActiveTx::append_frame()` 用这个长度把后续帧接在流尾，`ActiveTx::wire_bytes()` 只为
+整笔写添加尾部补齐。帧长放不进 SDIO 头的 12-bit 长度字段时编码直接失败，不从已编码
+字节里重新解析长度。
+
+一笔写的帧数和字节上限由 `TxAggregation` 承载：`packets` 是帧数上限，`bytes` 是每次
+追加前检查的软目标，因此一笔写最多越界一帧，它不是发送环容量硬上限。最近一次
+flow-control 读数还会按固件可用 packet buffer 数量收窄帧数上限。写按当前已排队帧
+立即成形，不人为等待后续帧。
+
+`AicOwner::submit_one_tx()` 按 `TxAggregation` 从 RDIF 环交出有界批次；核心再以
+flow-control credit 收窄帧数。写完成时，单帧写发出 `TransmitComplete`，多帧写发出一个
+`TransmitAggregateComplete` 携带本次所有 token，`OwnerOutputs` 逐个归还缓冲区；完成环
+满时保留待完成 token 并让 owner 继续处理。事件队列已满时 token 先暂存，随后逐个发布，
+此时不再保持聚合事件形态。批次入队未被核心接受、取消或停机时，尚未提交的帧和 token
+也按各自唯一所有者路径回收。
+
 协议侧 `QueueFramePort` 拥有设备级 `TxQueueDiscipline`。当前 `axruntime` 为 AIC 和
 其它生产网卡显式选择 `Fifo { max_frames: 64 }`：短暂耗尽 TX token 时按顺序保留帧，
 queue completion 触发下一轮 protocol poll 后继续 flush，达到设备自己的上限才返回
@@ -97,7 +116,7 @@ signal-enable 字段始终通过单次 32-bit MMIO 访问；不能拆成两次
 16-bit 交易，否则 DWC MSHC 集成可能丢失 command completion 而在卡识别阶段
 超时。
 
-## 启动、等待和回滚
+## 启动、等待和发送流控
 
 固定硬件拓扑采用板级绑定、owner 延后确认的启动方式。板级 feature 和设备树
 选择 AIC 平台适配，`AicRdifDevice` 持有准备好的 host；平台登记的 `wlan0` 是
@@ -140,14 +159,22 @@ signal-enable 字段始终通过单次 32-bit MMIO 访问；不能拆成两次
 等待原因必须由类型区分，不能再用一个 `rearm_ready` 布尔值同时表示定时器和
 设备中断：
 
-- `RetryAt(deadline)` 只表示 timer deadline。reset settle、vendor settle、flow-control
-  backoff 等纯定时等待保持 `CARD_INT` masked；到期由 runtime 在 owner CPU 继续。
+- `RetryAt(deadline)` 只表示 timer deadline。reset settle、vendor settle 和启动 mailbox 的
+  flow-control backoff 等纯定时等待保持 `CARD_INT` masked；到期由 runtime 在 owner CPU 继续。
 - `WaitForInterrupt` 表示只等待下一次设备中断；
   `WaitForInterruptUntil(deadline)` 表示等待设备中断或绝对超时，mailbox
-  confirmation 使用后者。只有这两种等待允许 task-context 执行 card-level
-  `rearm_and_check()`。
+  confirmation 使用后者。这两种等待允许 task-context 执行 card-level
+  `rearm_and_check()`；发送完成也沿 `CardIrqWait::complete_event()` 返回 rearm 边界，
+  避免连续 TX 遮蔽 RX。
 - 活动 CMD52/CMD53 的 controller completion IRQ 独立于 card-level IRQ，始终按
   host transaction 生命周期 enable/ack；它不能因为核心正在 timer wait 而被关闭。
+
+运行期的数据包退避由 `ActiveTx::retry_at` 持有，随发送对象一起释放；它不再占用
+`LifecycleState::retry_at`。`drive_ready()` 先处理 IRQ 已请求的 RX scan，再检查该包的
+重试期限，并返回 `WaitForInterruptUntil`。运行期 mailbox 的 credit backoff 同样允许
+IRQ 驱动的 RX scan，但启动 mailbox 的 credit backoff 仍返回 `RetryAt`。这样既不会
+提前反复读取 credit，也不会在等待发送空间时阻止接收；owner 保留 `CardIrqWait`
+和发送完成后的 rearm 边界，不根据 ready 状态无条件重开 CARD_INT。
 
 该区分也固定 AIC 启动时序：Function enable、block size 和 vendor register setup
 可以在 card IRQ masked 时推进；只有 mailbox 已写入且进入 confirmation wait 后才
@@ -158,6 +185,16 @@ Function 1/2 安装 handler 再写两条 `intr_config_reg = 0x07`，而 RX handl
 `sdio_claim_host()`，但保留同样的“已建立 IRQ consumer 后才允许设备 IRQ 驱动
 FIFO drain”语义；固件 settle 的 timer 不能冒充这个 consumer-ready 状态。
 
+发送方向另有一档等待：flow-control 读数高于命令保留量、但低于按 `TxAggregation`
+算出的批次阈值时，数据面最多按 `DATA_TX_CREDIT_WAIT_BUDGET` 次、每次
+`DATA_TX_CREDIT_WAIT` 等待后重读，超过预算就用当前 credit 发出，避免薄池造成无限等待。
+它只作用于仍有排队帧、且当前写尚未越过字节目标的用户写；生命周期帧和单帧策略直接使用
+可用 credit。RX scan 不因这项等待而延迟。
+
+发送写完成后，`IoPurpose::TransmitData` 的完成分支通过 `continue_transmit_pipeline()`
+尝试排出下一笔；`IoState::chain_used` 将每次 owner 推进限制为最多一次续接，因而
+mailbox、接收扫描和 credit 处理仍能获得执行机会。`discard_pending_transmit()` 在取消
+或停机时丢弃尚未提交的 continuation，活动写和聚合中的 token 由统一回收路径归还。
 卡初始化完成后，owner 以 Function 1 effective identity 选择唯一 `ChipProfile`，再
 构造 `AicDevice`。FDT 和 `AicRdifOptions` 不携带芯片型号，不允许板级配置与 CIS
 形成两个身份源。完整 `(VID,DID)` 必须匹配支持表；DC 的 Function 1 无 MANFID 时
@@ -187,6 +224,19 @@ FIFO drain”语义；固件 settle 的 timer 不能冒充这个 consumer-ready 
   wire-equivalence 测试证明的 MAC/reset/ME/channel/interface/start/filter 流程。
 
 成功的 add-interface confirmation 返回的 `inst_nbr` 是唯一 firmware VIF 来源。
+AP 控制也复用 `parse_add_interface()`，要求完整两字节响应并拒绝 `0xff`；
+`ControlState::assign_ap_interface()` 将合法索引写入 beacon 和 AP start 请求，
+通过 `pop_command()` 维护队列字节预算。`parse_ap_start()` 按 vendor 的四字节
+`apm_start_cfm` 校验状态、VIF 匹配和有效 channel/BCMC 索引，异常不能发布控制成功。
+这保证 AP 启动确认可信，不代表已经实现或验证 AP 客户端关联及完整 AP 数据面。
+
+D80 上传后的补丁配置由 `startup/d80.rs` 的 `D80PatchStage` 独占，复用唯一 debug
+mailbox。它先读取配置、patch structure 和版本；版本超过 `0x06090100` 时读取
+重定位 buffer，否则使用 BSP 的 `0x0016f800`。`PatchLayout` 在首笔写入前检查
+指针非零、对齐与地址溢出，再按 `aic_patch_t` 顺序写 header、三组配置和四个
+零 block size。请求生成和响应校验使用同一写入计划；任意失败阻止 `StartApplication`。
+配置采用 2.4 GHz、AMSDU_RX 与 power calibration/channel power flags，与 pinned
+Sipeed BSP 的对应编译选项一致。
 
 LMAC payload 按 vendor Linux C ABI 的自然对齐构造，包括尾部 padding；不能用字段
 长度之和替代 `sizeof(struct ...)`。confirmation 的声明长度、消息 ID、精确 payload
@@ -248,6 +298,11 @@ DC 使用 V1 SDIO profile 和两个 Function，但仍只有一个 owner：Functi
 Function 2 不产生第二个线程、锁或 executor。DC RX 以 V1 `block_cnt` 读取 512-byte
 块数并分别 drain 两条 FIFO；D80 继续使用 V3 misc-status、byte/block mode 和 header
 CRC。transport/profile 必须显式选择这些差异，未知变体不能落入 V1 默认分支。
+`RegisterMap` 集中解释 V1/V3 差异：D80 的 flow credit 保留全部八位，DC 只取低七位；
+普通数据以一个完整包消耗一个 buffer，并保留两个 command buffer，不能按 SDIO
+块数折算 credit。V3 RX 使用 BSP 的组合编码：119/120/127 表示 byte mode，
+113..118/121..126 表示第二队列的 1..6 个块。OTHER 触发独立的 pending read/clear
+事务，清除 bit 0 后在同一路径重新读取状态。所有操作仍由同一个核心串行推进。
 
 硬件只向 host 暴露 card-level IRQ，不能把它压缩成“仅 Function 1 有数据”。core
 在每次新 `CARD_INT` 上启动一次有界 RX scan：按 profile 的唯一 RX Function 集合
@@ -298,7 +353,11 @@ probe 显式失败，不回退到写死物理地址。
 通用 SD/MMC 属性 `bus-width`、`min-frequency`、`max-frequency`、`no-1-8-v`、
 `cd-gpios` 与 clock/reset/power-domain 由 rdrive 统一解析。AIC 附加策略使用
 `dma-address-bits`、`post-power-on-delay-ms`、`aic,startup-timeout-ms`、
-`aic,control-timeout-ms`、`aic,queue-size` 和 `aic,max-frame-size`。可选启动 AP
+`aic,control-timeout-ms`、`aic,queue-size`、`aic,max-frame-size`、
+`aic,tx-aggregation` 和 `aic,tx-aggregate-bytes`。两者分别给出每笔写的帧数上限和
+追加前的软字节目标；解析只覆盖显式写出的属性，未写出的属性保留 adapter 默认值，
+显式写出的零值被拒绝。LicheeRV Nano 板级 DTB 当前选择 32 帧和 49152 字节；这是该板
+的策略值，核心和 adapter 仍保留较小的通用默认值。可选启动 AP
 必须显式配置 `aic,startup-mode = "access-point"` 及 `aic,ap-ssid`、
 `aic,ap-channel`、`aic,ap-ipv4`、`aic,ap-prefix-length`；未配置时只注册
 `wlan0`。AKA 的 station 产品策略来自上述编译期环境变量；若同时配置 FDT 启动
@@ -339,6 +398,11 @@ hash 不符或 profile 文件不完整均在构建时失败。Cargo package 继�
 源文件末尾，`tests/` 只调用公开 API。必须启动 ArceOS/QEMU 的路径使用
 axtest。FDT、真实 IRQ、CIS、固件、持续收发和吞吐最终以
 `AKA-00-SG2002` 实板结果为准，QEMU 不能替代。
+
+有两项依赖厂商固件的假设无法由 host 测试证明：一是写内容按帧流遍历（逐帧步进、
+零长度结束），二是每个写入 packet 消耗一个固件 packet buffer。host 测试只能证明
+驱动自身的编码与计数自洽，不能证明固件采用同一规则；真实 SDIO 中止后的 DMA 回收
+同样只有实板能证明。
 
 参考资料：
 

@@ -30,6 +30,8 @@ mod host_link_symbols {
 
 mod cgroup;
 mod config;
+mod cpu_capabilities;
+mod device;
 mod ebpf;
 mod error;
 mod file;
@@ -40,6 +42,7 @@ mod mm;
 mod namespace;
 mod perf;
 mod pseudofs;
+mod rdrive_osal;
 mod stop_machine;
 mod sync;
 mod syscall;
@@ -48,6 +51,17 @@ mod time;
 mod tracepoint;
 mod trap;
 mod uprobe;
+
+#[cfg(all(test, axtest))]
+mod alloc_audit_axtest;
+#[cfg(all(test, axtest))]
+mod block_runtime_axtest;
+#[cfg(any(test, axtest))]
+mod block_scratch_policy;
+#[cfg(all(test, axtest))]
+mod thread_lifecycle_axtest;
+#[cfg(all(test, axtest))]
+mod vsock_event_axtest;
 
 pub use error::{DmaOperation, StarryError, StarryResult};
 // The staged MM ownership and transaction types are intentionally reachable
@@ -62,9 +76,8 @@ pub use mm::{
     MmState, MutationError, MutationGate, MutationReceipt, MutationState, PageId, PageObject,
     PageOffset, PageOrder, PageSizePolicy, PageState, PinError, PreparedMutation, PteDelta,
     PublishEvent, PublishedMutation, PublishedPendingTlb, QuarantineError, QuarantineFailure,
-    ReclaimError, RepairPermit, ResidentDelta, RetirePermit, RmapSet, SlotState, SwapError,
-    SwapProvider, SwapToken, TagMode, TlbQuarantine, TlbRange, TlbRequest, UnsupportedSwap, Vma,
-    VmaDelta, VmaId, VmaMap, VmaSnapshot, WritebackError, WritebackLease, allocate_vma_id,
-    request_repair_retry, take_repair_candidates,
+    ReclaimError, RepairPermit, ResidentDelta, RetirePermit, RmapSet, SlotState, TagMode,
+    TlbQuarantine, TlbRange, TlbRequest, Vma, VmaDelta, VmaId, VmaMap, VmaSnapshot, WritebackError,
+    WritebackLease, allocate_vma_id, request_repair_retry, take_repair_candidates,
 };
 pub use syscalls::Errno;

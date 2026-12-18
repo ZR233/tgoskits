@@ -31,7 +31,8 @@ const MAX_RECLAIM_ATTEMPTS: usize = 4;
 /// clean file-backed page cache pages). Returns the number of pages freed.
 pub type PageReclaimFn = fn(num_pages: usize) -> usize;
 
-static PAGE_RECLAIM_FN: ax_sync::SpinLock<Option<PageReclaimFn>> = ax_sync::SpinLock::new(None);
+static PAGE_RECLAIM_FN: ax_sync::RawSpinLock<Option<PageReclaimFn>> =
+    ax_sync::RawSpinLock::new(None);
 static PAGE_RECLAIM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct PageReclaimLease;
@@ -117,6 +118,24 @@ pub(crate) const fn layout_reclaim_pages(layout: Layout) -> usize {
 
 mod page;
 pub use page::GlobalPage;
+
+/// Test-only counting wrapper around the selected backend allocator.
+///
+/// Kernel axtests use it to prove that a call path never allocates: probe
+/// context may run with the heap allocator's lock already held by the
+/// interrupted code, so a whole call chain must stay off the heap. Enabled
+/// with the `alloc-audit` feature; nothing here is compiled into production
+/// builds.
+#[cfg(feature = "alloc-audit")]
+pub mod alloc_audit;
+
+#[cfg(all(
+    feature = "alloc-audit",
+    any(target_os = "none", feature = "global-allocator"),
+    not(test)
+))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR_AUDIT: alloc_audit::AuditAllocator = alloc_audit::AuditAllocator;
 
 /// Tracking of memory usage, enabled with the `tracking` feature.
 #[cfg(feature = "tracking")]
@@ -281,6 +300,8 @@ mod tlsf_impl;
 
 #[cfg(buddy_slab)]
 use buddy_slab as imp;
+#[cfg(buddy_slab)]
+pub use imp::global_add_memory_compact;
 pub use imp::{
     DefaultByteAllocator, GlobalAllocator, global_add_memory, global_init, init_percpu_slab,
 };
@@ -292,6 +313,27 @@ use tlsf_impl as imp;
 /// Returns the reference to the global allocator.
 pub fn global_allocator() -> &'static GlobalAllocator {
     imp::global_allocator()
+}
+
+/// Adds reclaimed memory and reports allocator-visible bytes in TLSF mode.
+///
+/// # Safety
+/// The address range must be writable, uniquely owned, and remain mapped for
+/// the allocator lifetime. It must not overlap managed memory.
+#[cfg(tlsf)]
+pub unsafe fn global_add_memory_compact(start_vaddr: usize, size: usize) -> AllocResult<usize> {
+    global_add_memory(start_vaddr, size)?;
+    Ok(size)
+}
+
+/// Stub for builds without an allocator backend.
+///
+/// # Safety
+/// The address range must be writable, uniquely owned, and remain mapped for
+/// the allocator lifetime. It must not overlap managed memory.
+#[cfg(not(any(tlsf, buddy_slab)))]
+pub unsafe fn global_add_memory_compact(_start_vaddr: usize, _size: usize) -> AllocResult<usize> {
+    unimplemented!("no allocator backend enabled")
 }
 
 #[cfg(test)]

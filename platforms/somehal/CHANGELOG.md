@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.3](https://github.com/rcore-os/tgoskits/compare/somehal-v0.11.2...somehal-v0.11.3) - 2026-09-22
+
+### Other
+
+- *(ax-runtime)* retain tagged TLB entries across lazy switches ([#2464](https://github.com/rcore-os/tgoskits/pull/2464))
+
+## [0.11.2](https://github.com/rcore-os/tgoskits/compare/somehal-v0.11.1...somehal-v0.11.2) - 2026-09-18
+
+### Other
+
+- updated the following local packages: ax-cpu, cpu-local, someboot
+
+## [0.11.1](https://github.com/rcore-os/tgoskits/compare/somehal-v0.11.0...somehal-v0.11.1) - 2026-09-13
+
+### Other
+
+- *(rdrive)* bind device borrows to guard lifetimes ([#2387](https://github.com/rcore-os/tgoskits/pull/2387))
+
+## [0.11.0](https://github.com/rcore-os/tgoskits/compare/somehal-v0.10.1...somehal-v0.11.0) - 2026-09-11
+
+### Other
+
+- *(ax-cpu)* [**breaking**] centralize CPU mechanisms and architecture backends ([#2363](https://github.com/rcore-os/tgoskits/pull/2363))
+
 ## [0.10.1](https://github.com/rcore-os/tgoskits/compare/somehal-v0.10.0...somehal-v0.10.1) - 2026-09-09
 
 ### Fixed

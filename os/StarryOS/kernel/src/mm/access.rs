@@ -12,8 +12,11 @@ use ax_io::prelude::*;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ax_runtime::hal::{
     cpu::{
-        UserAccessError, UserAccessType, UserAtomicError, UserAtomicU32Op, asm::user_copy,
-        trap::PageFaultFlags, user_atomic_u32, user_read_u32,
+        trap::PageFaultFlags,
+        user::{
+            UserAccessError, UserAccessType, UserAtomicError, UserAtomicU32Op, user_atomic_u32,
+            user_cmpxchg_u32, user_copy, user_read_u32,
+        },
     },
     paging::MappingFlags,
 };
@@ -34,7 +37,7 @@ fn access_user_memory<R>(task: &UserTaskRef, f: impl FnOnce() -> R) -> VmResult<
         return Err(VmError::AccessDenied);
     }
     assert!(
-        ax_runtime::hal::cpu::asm::irqs_enabled(),
+        ax_runtime::hal::cpu::interrupt::irqs_enabled(),
         "faultable user memory access requires IRQs enabled"
     );
     let _scope = task.as_thread().enter_user_memory_access();
@@ -268,6 +271,20 @@ impl UserAccess<NoFault> {
         unsafe { user_read_u32(self.range.start.as_usize() as *const u32) }
     }
 
+    fn cmpxchg_u32(self, expected: u32, replacement: u32) -> Result<u32, UserAtomicError> {
+        debug_assert_eq!(self.intent, UserAccessIntent::ReadWrite);
+        // SAFETY: construction checked alignment and the active user range.
+        // The architecture exception table handles faults and concurrent unmaps;
+        // no Rust reference to user memory is constructed or retained.
+        unsafe {
+            user_cmpxchg_u32(
+                self.range.start.as_usize() as *mut u32,
+                expected,
+                replacement,
+            )
+        }
+    }
+
     fn atomic_u32(self, operation: UserAtomicU32Op, argument: u32) -> Result<u32, UserAtomicError> {
         debug_assert_eq!(self.intent, UserAccessIntent::ReadWrite);
         // SAFETY: construction checked alignment and the architecture user
@@ -307,13 +324,13 @@ fn user_range_probe_ready(range: UserAccessRange, intent: UserAccessIntent) -> b
     // IRQs guarantees no other `AT` runs on this CPU between our `AT` and the
     // `mrs` that reads the result. The range is capped, so the window is a
     // handful of instructions.
-    let _guard = crate::sync::NoPreemptIrqSave::new();
+    let _guard = crate::sync::PreemptIrqSaveGuard::new();
     let mut page = span.start;
     while page < span.end {
         // SAFETY: IRQs are disabled for the whole loop by the guard above, which
         // is `user_access_ok_page`'s precondition (`PAR_EL1` not clobbered by a
         // concurrent `AT` on this CPU).
-        if !unsafe { ax_runtime::hal::cpu::asm::user_access_ok_page(page, architecture_access) } {
+        if !unsafe { ax_runtime::hal::cpu::user::user_access_ok_page(page, architecture_access) } {
             return false;
         }
         page += PAGE_SIZE_4K;
@@ -604,6 +621,18 @@ pub fn atomic_update_user_u32_nofault(
         .atomic_u32(operation, argument)
 }
 
+/// Returns the observed user word, replacing it only if it equals `expected`.
+/// Fault handling and contention rescheduling belong to the task-context caller.
+pub fn compare_exchange_user_u32_nofault(
+    ptr: *mut u32,
+    expected: u32,
+    replacement: u32,
+) -> Result<u32, UserAtomicError> {
+    UserAccess::<NoFault>::aligned_u32(ptr.addr(), UserAccessIntent::ReadWrite)
+        .ok_or(UserAtomicError::Fault)?
+        .cmpxchg_u32(expected, replacement)
+}
+
 pub fn read_user_u32_nofault(ptr: *const u32) -> Result<u32, UserAccessError> {
     UserAccess::<NoFault>::aligned_u32(ptr.addr(), UserAccessIntent::Read)
         .ok_or(UserAccessError::Fault)?
@@ -754,10 +783,20 @@ static PAGE_FAULT_IDENTITY_FAILURES: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "axtest")]
 const _: fn(&UserTaskRef, &str, usize, usize, MappingFlags) -> VmResult = prepare_user_memory;
 
+/// Whether a user page fault on `thr` may enter the faultable service path.
+///
+/// A no-fault user read in progress outranks an outer faultable user-memory
+/// access scope: the interrupted thread may still hold one from a
+/// `copy_from_user` that a probe exception fired inside, but a fault from the
+/// marked read must be reported as a failed copy instead of being serviced
+/// with local IRQs disabled.
+fn user_page_fault_may_be_serviced(thr: &crate::task::Thread) -> bool {
+    !thr.in_no_fault_user_read() && thr.has_active_user_memory_access()
+}
+
 pub(crate) fn handle_page_fault(vaddr: VirtAddr, access_flags: PageFaultFlags) -> bool {
-    #[cfg(feature = "stack-guard-page")]
-    if ax_runtime::diagnostics::diagnose_current_stack_guard_page_fault(vaddr) {
-        return false;
+    if let Some(fault) = ax_runtime::diagnostics::diagnose_current_stack_guard_page_fault(vaddr) {
+        panic!("{fault}");
     }
 
     // This callback handles only faults caused by a user mapping or by the
@@ -788,7 +827,7 @@ pub(crate) fn handle_page_fault(vaddr: VirtAddr, access_flags: PageFaultFlags) -
     };
     let thr = curr.as_thread();
 
-    if !thr.has_active_user_memory_access() {
+    if !user_page_fault_may_be_serviced(thr) {
         return false;
     }
 
@@ -802,6 +841,7 @@ pub(crate) fn handle_page_fault(vaddr: VirtAddr, access_flags: PageFaultFlags) -
         return false;
     }
     PAGE_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+    crate::perf::sw::on_page_fault(thr, false);
     aspace_arc.handle_page_fault(vaddr, access_flags)
 }
 
@@ -825,6 +865,59 @@ pub fn vm_load_string(task: &UserTaskRef, ptr: *const c_char) -> crate::StarryRe
     #[allow(clippy::unnecessary_cast)]
     let bytes = vm_load_until_nul(task, ptr as *const u8)?;
     String::from_utf8(bytes).map_err(|_| crate::StarryError::IllegalBytes)
+}
+
+/// Loads a NUL-terminated user string without servicing page faults.
+///
+/// For callers that cannot sleep, such as BPF helpers run from a probe
+/// exception with local IRQs disabled. A non-resident or invalid page fails
+/// the read instead of being faulted in, whatever user-memory access scope
+/// the interrupted thread holds (see [`vm_read_user_chunk_nofault`]).
+pub fn vm_load_string_nofault(ptr: *const c_char) -> crate::StarryResult<String> {
+    let bytes = with_no_fault_user_read(|vm| starry_vm::vm_load_until_nul(vm, ptr.cast::<u8>()))?;
+    String::from_utf8(bytes).map_err(|_| crate::StarryError::IllegalBytes)
+}
+
+/// Reads one bounded chunk of user memory without servicing page faults and
+/// without heap allocation.
+///
+/// A building block for probe-context readers (see
+/// [`crate::ebpf`]'s `bpf_probe_read_user_str`): their call chain may run with
+/// the heap allocator's lock held by the interrupted code, so the caller's
+/// buffer is the only scratch. The chunk never crosses a page boundary and is
+/// bounded by `max` and the scratch size, so bytes past `start + max` are
+/// never touched and a string that ends anywhere in a resident page reads
+/// successfully at the same granularity as Linux's word-at-a-time
+/// `strncpy_from_user_nofault`. Returns the bytes read, or
+/// [`VmError::AccessDenied`] when the range is not accessible.
+pub(crate) fn vm_read_user_chunk_nofault(
+    start: usize,
+    max: usize,
+    scratch: &mut [MaybeUninit<u8>],
+) -> VmResult<&[u8]> {
+    debug_assert!(!scratch.is_empty());
+    let to_page_end = PAGE_SIZE_4K - start % PAGE_SIZE_4K;
+    let len = max.min(scratch.len()).min(to_page_end);
+    let buf = &mut scratch[..len];
+    with_no_fault_user_read(|vm| vm.read(start, buf))?;
+    // SAFETY: the read initialized the whole chunk or failed.
+    Ok(unsafe { buf.assume_init_ref() })
+}
+
+/// Runs `f` with the current thread marked as performing a no-fault user read.
+///
+/// The marker makes `handle_page_fault` decline faults from the read even
+/// when the interrupted thread holds an outer faultable user-memory access
+/// scope, so the architecture exception table reports the failed copy. A
+/// thread without a Starry extension has no scope to outrank, so lookup
+/// failures simply skip the marker.
+fn with_no_fault_user_read<R>(f: impl FnOnce(&mut NoFaultUserReader) -> R) -> R {
+    let task = try_current_user_task().ok().flatten();
+    let _no_fault = task
+        .as_ref()
+        .map(|task| task.as_thread().enter_no_fault_user_read());
+    let mut reader = NoFaultUserReader;
+    f(&mut reader)
 }
 
 pub fn vm_load_path_string(task: &UserTaskRef, ptr: *const c_char) -> crate::StarryResult<String> {
@@ -862,17 +955,6 @@ fn prepare_user_memory(
         UserAccessIntent::Read
     };
     UserAccess::<Faultable>::new(start, len, intent)?.prepare(task, op)
-}
-
-/// Faults in and validates a userspace output range without modifying it.
-///
-/// Transactions use this before their publication point so copyout is the
-/// only remaining userspace operation after kernel resources are prepared.
-pub(crate) fn prepare_user_write(task: &UserTaskRef, start: usize, len: usize) -> VmResult {
-    if len == 0 {
-        return Ok(());
-    }
-    prepare_user_memory(task, "write", start, len, MappingFlags::WRITE)
 }
 
 /// Validates a transaction's captured source range before publication.
@@ -913,6 +995,44 @@ unsafe impl VmIo for UserMemoryProvider<'_> {
         }
         UserAccess::<Faultable>::new(start, buf.len(), UserAccessIntent::Write)?
             .copy_to_user(self.task, buf)
+    }
+}
+
+/// Read-only user-memory access that does not service page faults.
+///
+/// It enters no user-memory access scope. Reads run under
+/// [`with_no_fault_user_read`], whose marker makes the page-fault handler
+/// decline faults on user addresses even when the interrupted thread already
+/// holds a faultable scope; the architecture exception table then reports
+/// them as a failed copy.
+struct NoFaultUserReader;
+
+// SAFETY: reads validate the user range and recover faults through the
+// architecture exception table; no borrowed user reference escapes.
+unsafe impl VmIo for NoFaultUserReader {
+    fn read(&mut self, start: usize, buf: &mut [MaybeUninit<u8>]) -> VmResult {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let range = UserAccessRange::new(start, buf.len())?;
+        // SAFETY: the checked range is user memory, the kernel buffer is valid
+        // for its declared length, and the exception table resolves faults.
+        let failed_at = unsafe {
+            user_copy(
+                buf.as_mut_ptr().cast(),
+                range.start.as_usize() as *const u8,
+                buf.len(),
+            )
+        };
+        if failed_at != 0 {
+            Err(VmError::AccessDenied)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write(&mut self, _start: usize, _buf: &[u8]) -> VmResult {
+        Err(VmError::AccessDenied)
     }
 }
 
@@ -1006,53 +1126,73 @@ where
         return Ok(());
     }
 
+    let cache_range =
+        ax_cpu::cache::CacheRange::new(addr, len).map_err(|_| StarryError::BadAddress)?;
     let aligned_addr = addr.align_down_4k();
     let aligned_length = (addr + len).align_up_4k() - aligned_addr;
 
-    // Take the IRQ-safe kernel address-space lock inside the stopped action.
-    // stop_machine first acquires a sleeping serialization mutex and allocates
-    // its command state, then pins the coordinator and enters the IRQ-off
-    // phase. Holding kernel_aspace across that preparation could sleep in
-    // atomic context; nesting it here also preserves LIFO IRQ restoration.
+    // Write through a temporary writable alias of the text frames, as Linux
+    // text_poke does, and leave the text mapping itself untouched. Changing
+    // its permissions would first split a block mapping by break-before-make,
+    // and a CPU fetching from that block in the window, including an exception
+    // vector placed there, takes a translation fault it cannot recover from.
+    // The alias is mapped and removed in task context, because both may
+    // allocate and wait for TLB shootdown acknowledgements, which CPUs parked
+    // by stop_machine with IRQs disabled can never send.
+    let alias = map_kernel_text_alias(aligned_addr, aligned_length)?;
+
+    // LoongArch64 kernel text may execute from the 0x9000... DMW direct-map
+    // window. DMW translations do not consult PTEs, so there are no page
+    // permissions to relax there. Patch directly while all other CPUs are
+    // parked, then rely on the per-CPU sync callback to flush instruction state.
+    #[cfg(not(target_arch = "loongarch64"))]
+    if alias.is_none() {
+        return Err(StarryError::BadAddress);
+    }
+
+    let target = match alias {
+        Some(alias) => alias + addr.align_offset_4k(),
+        None => addr,
+    };
     crate::stop_machine::stop_machine(
-        move || -> StarryResult<()> {
-            let mut guard = ax_mm::kernel_aspace().lock();
-            if guard.contains_range(aligned_addr, aligned_length) {
-                let original_flags = guard.mapping_flags(aligned_addr)?;
-
-                guard.protect(
-                    aligned_addr,
-                    aligned_length,
-                    original_flags | MappingFlags::WRITE,
-                )?;
-
-                flush_tlb_range(aligned_addr, aligned_length);
-                action(addr.as_mut_ptr());
-
-                ax_runtime::hal::cache::clean_dcache_to_pou(addr, len);
-
-                guard.protect(aligned_addr, aligned_length, original_flags)?;
-                return Ok(());
-            }
-
-            #[cfg(target_arch = "loongarch64")]
-            {
-                // LoongArch64 kernel text may execute from the 0x9000... DMW
-                // direct-map window. DMW translations do not consult PTEs, so
-                // there are no page permissions to relax here. Patch directly
-                // while all other CPUs are parked, then rely on the per-CPU
-                // sync callback to flush instruction state.
-                action(addr.as_mut_ptr());
-                Ok(())
-            }
-
-            #[cfg(not(target_arch = "loongarch64"))]
-            {
-                Err(StarryError::BadAddress)
+        move || {
+            action(target.as_mut_ptr());
+            if alias.is_some() {
+                // SAFETY: the kernel mapping covers the range, and stop_machine
+                // excludes concurrent text execution and writes.
+                unsafe { ax_cpu::cache::clean_dcache_range_to_pou(cache_range) };
             }
         },
         move || sync_modified_kernel_text(aligned_addr, aligned_length),
-    )
+    );
+
+    if let Some(alias) = alias {
+        ax_runtime::kernel_mapping::unmap_kernel_range(alias, aligned_length)?;
+    }
+    Ok(())
+}
+
+/// Maps the frames behind a page-aligned kernel text range at a fresh,
+/// writable, non-executable kernel address. Returns `None` if the range is not
+/// translated by the kernel page table.
+fn map_kernel_text_alias(start: VirtAddr, size: usize) -> StarryResult<Option<VirtAddr>> {
+    let mut frames = Vec::with_capacity(size / PAGE_SIZE_4K);
+    let hint = {
+        let aspace = ax_mm::kernel_aspace().lock();
+        if !aspace.contains_range(start, size) {
+            return Ok(None);
+        }
+        for offset in (0..size).step_by(PAGE_SIZE_4K) {
+            frames.push(aspace.translate(start + offset)?);
+        }
+        aspace.base()
+    };
+    let alias = ax_runtime::kernel_mapping::map_kernel_pages(
+        hint,
+        &frames,
+        MappingFlags::READ | MappingFlags::WRITE,
+    )?;
+    Ok(Some(alias))
 }
 
 /// Writes data to kernel text, ensuring the page permissions are properly handled.
@@ -1060,10 +1200,6 @@ pub fn write_kernel_text(addr: VirtAddr, data: &[u8]) -> StarryResult<()> {
     patch_kernel_text(addr, data.len(), |dst| unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
     })
-}
-
-pub fn flush_tlb_range(start: VirtAddr, size: usize) {
-    ax_runtime::hal::cache::flush_tlb_range(start, size);
 }
 
 pub fn flush_tlb_range_sync(start: VirtAddr, size: usize) -> StarryResult {
@@ -1079,7 +1215,7 @@ pub fn flush_tlb_range_sync(start: VirtAddr, size: usize) -> StarryResult {
 }
 
 fn sync_modified_kernel_text(start: VirtAddr, size: usize) {
-    ax_runtime::hal::cache::sync_kernel_text(start, size);
+    ax_cpu::cache::sync_kernel_text(start, size);
 }
 
 #[cfg(all(test, not(axtest)))]
@@ -1165,6 +1301,78 @@ mod tests {
             unsafe { user_read_u32(crate::config::USER_SPACE_BASE as *const u32) },
             Err(UserAccessError::Fault)
         ));
+    }
+
+    #[cfg(all(test, axtest))]
+    #[inline(never)]
+    fn kernel_text_patch_target() -> usize {
+        core::hint::black_box(0x5a5a)
+    }
+
+    #[cfg(all(test, axtest))]
+    #[axtest::axtest]
+    fn kernel_text_patch_leaves_the_text_mapping_unchanged() {
+        // A block mapping split by break-before-make is briefly absent for
+        // every CPU, so patching must not reshape the mapping it executes from.
+        let target = VirtAddr::from(kernel_text_patch_target as *const () as usize);
+        let mapping = || {
+            ax_mm::kernel_aspace()
+                .lock()
+                .mapping_attributes(target)
+                .unwrap()
+        };
+        let before = mapping();
+        let mut original = [0u8; 4];
+        // SAFETY: the target is a mapped, readable function in kernel text.
+        unsafe { ptr::copy_nonoverlapping(target.as_ptr(), original.as_mut_ptr(), 4) };
+
+        write_kernel_text(target, &original).unwrap();
+
+        assert_eq!(
+            mapping(),
+            before,
+            "patching kernel text changed the mapping of the patched page"
+        );
+        assert_eq!(kernel_text_patch_target(), 0x5a5a);
+    }
+
+    #[cfg(all(test, axtest))]
+    #[axtest::axtest]
+    fn no_fault_read_marker_outranks_active_user_memory_scope() {
+        use crate::task::{PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid};
+
+        // A synthetic thread with a real process, as in the clone axtests.
+        let reservation =
+            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
+        let identity = reservation.identity();
+        let tid = identity.acquire_role::<Tid>().unwrap();
+        let tgid = identity.acquire_role::<Tgid>().unwrap();
+        let process = crate::task::new_test_process_data(identity.clone(), tgid);
+        let thread = Thread::new(
+            identity,
+            tid,
+            process,
+            None,
+            Default::default(),
+            scope_local::Scope::new(),
+        )
+        .unwrap();
+
+        // An outer faultable scope alone allows the faultable service path.
+        let _scope = thread.enter_user_memory_access();
+        assert!(user_page_fault_may_be_serviced(&thread));
+
+        // A no-fault read in progress outranks it: a probe exception that
+        // fired inside an in-progress user copy must not have the copy's
+        // scope service the helper's faults.
+        let _no_fault = thread.enter_no_fault_user_read();
+        assert!(thread.in_no_fault_user_read());
+        assert!(!user_page_fault_may_be_serviced(&thread));
+
+        // Dropping the marker restores the outer scope's service path.
+        drop(_no_fault);
+        assert!(!thread.in_no_fault_user_read());
+        assert!(user_page_fault_may_be_serviced(&thread));
     }
 
     #[cfg(all(test, not(axtest)))]

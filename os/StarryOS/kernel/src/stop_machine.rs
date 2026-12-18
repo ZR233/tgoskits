@@ -9,11 +9,12 @@ use ax_runtime::{
     hal::{cpu_num, percpu::this_cpu_id},
     task::{
         sched::{CpuId, CpuSet, SchedulePolicy},
-        sync::WaitQueue,
+        sync::irq::{IrqWaitCell, IrqWorkerWaiter},
+        thread::current::current_thread_handle,
     },
 };
 
-use crate::sync::{IrqMutex, Mutex, NoPreemptIrqSave, PreemptGuard};
+use crate::sync::{Mutex, PreemptGuard, PreemptIrqSaveGuard, RawSpinLock};
 
 static STOP_MACHINE_LOCK: Mutex<()> = Mutex::new(());
 static CPU_STOPPERS: LazyInit<Vec<Arc<CpuStopper>>> = LazyInit::new();
@@ -47,35 +48,33 @@ impl StopMachineState {
 }
 
 struct CpuStopper {
-    command: IrqMutex<Option<Arc<StopMachineState>>>,
-    ready: WaitQueue,
+    command: RawSpinLock<Option<Arc<StopMachineState>>>,
+    ready: IrqWaitCell,
 }
 
 impl CpuStopper {
     const fn new() -> Self {
         Self {
-            command: IrqMutex::new(None),
-            ready: WaitQueue::new(),
+            command: RawSpinLock::new(None),
+            ready: IrqWaitCell::new(),
         }
     }
 
     fn submit(&self, state: Arc<StopMachineState>) {
-        let replaced = self.command.lock().replace(state);
+        let replaced = self.command.lock_irqsave().replace(state);
         assert!(
             replaced.is_none(),
             "CPU stopper accepted overlapping commands"
         );
-        self.ready.notify_one();
+        self.ready.notify();
     }
 
     fn run(&self) -> ! {
+        let current = current_thread_handle().expect("CPU stopper requires a scheduler thread");
+        let waiter = IrqWorkerWaiter::new(current.into_wake_handle());
         loop {
-            self.ready.wait_until(|| self.command.lock().is_some());
-            let state = self
-                .command
-                .lock()
-                .take()
-                .expect("notified CPU stopper lost its command");
+            waiter.wait(&self.ready).expect("CPU stopper failed to idle");
+            let state = self.command.lock_irqsave().take().expect("CPU stopper lost its command");
             park_remote_cpu(&state);
         }
     }
@@ -90,7 +89,7 @@ fn park_remote_cpu(state: &StopMachineState) {
         spin_loop();
     }
 
-    let _guard = NoPreemptIrqSave::new();
+    let _guard = PreemptIrqSaveGuard::new();
     state.parked.fetch_add(1, Ordering::Release);
     while state.stage.load(Ordering::Acquire) == STAGE_DISABLE_IRQ {
         spin_loop();
@@ -117,12 +116,11 @@ pub(crate) fn init() {
         let stopper = Arc::clone(&CPU_STOPPERS[cpu]);
         let mut affinity = CpuSet::empty(cpu_count);
         assert!(affinity.insert(CpuId::new(cpu as u32)));
-        crate::task::spawn_kernel_thread_with_policy_and_affinity(
-            move || stopper.run(),
-            format!("migration/{cpu}"),
-            SchedulePolicy::kernel_stop(),
-            affinity,
-        );
+        crate::task::kernel_thread_builder(format!("migration/{cpu}"))
+            .policy(SchedulePolicy::kernel_stop())
+            .affinity(affinity)
+            .spawn(move || stopper.run())
+            .expect("failed to spawn kernel thread");
     }
 }
 
@@ -139,7 +137,7 @@ where
     let total_cpus = cpu_num();
 
     if total_cpus <= 1 {
-        let _local_stop = NoPreemptIrqSave::new();
+        let _local_stop = PreemptIrqSaveGuard::new();
         let result = action();
         per_cpu_sync();
         return result;
@@ -175,7 +173,7 @@ where
     }
 
     {
-        let _local_stop = NoPreemptIrqSave::new();
+        let _local_stop = PreemptIrqSaveGuard::new();
         state.stage.store(STAGE_DISABLE_IRQ, Ordering::Release);
         while state.parked.load(Ordering::Acquire) != remote_cpu_count {
             spin_loop();

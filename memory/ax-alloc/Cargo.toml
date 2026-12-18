@@ -1,6 +1,6 @@
 [package]
 name = "ax-alloc"
-version = "0.9.0"
+version = "0.9.2"
 repository = "https://github.com/rcore-os/tgoskits"
 edition.workspace = true
 authors = ["Yuekai Jia <equation618@gmail.com>"]
@@ -10,13 +10,16 @@ license.workspace = true
 [features]
 default = []
 global-allocator = []
-tlsf = []
+tlsf = ["dep:rlsf"]
 buddy-slab = [
   "dep:ax-crate-interface",
   "dep:buddy-slab-allocator",
   "dep:ax-percpu",
   "dep:ax-plat",
 ]
+# Wrap the selected backend with a counting allocator and expose
+# [`alloc_audit`], so kernel tests can prove a call path never allocates.
+alloc-audit = ["dep:ax-percpu", "global-allocator"]
 tracking = ["dep:ax-percpu", "dep:axbacktrace"]
 
 [package.metadata.docs.rs]
@@ -24,7 +27,7 @@ all-features = true
 rustdoc-args = ["--cfg", "doc_cfg"]
 
 [dependencies]
-rlsf = "0.2"
+rlsf = { version = "0.2", optional = true }
 ax-crate-interface = { workspace = true, optional = true }
 ax-sync.workspace = true
 ax-memory-addr.workspace = true
@@ -34,5 +37,5 @@ axbacktrace = { workspace = true, optional = true }
 buddy-slab-allocator = { workspace = true, optional = true }
 cfg-if.workspace = true
 log.workspace = true
-strum = { version = "0.27.2", default-features = false, features = ["derive"] }
+strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true

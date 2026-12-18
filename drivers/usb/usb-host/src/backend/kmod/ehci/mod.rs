@@ -6,7 +6,7 @@ use core::{
     time::Duration,
 };
 
-use ax_sync::SpinLock as Mutex;
+use ax_sync::RawSpinLock;
 use dma_api::{CoherentArray, CoherentBox, DeviceDma};
 use futures::{
     FutureExt,
@@ -349,18 +349,22 @@ impl EhciRegisters {
     }
 }
 
+/// Construction parameters for an EHCI host controller.
 #[derive(Clone)]
 pub struct EhciNewParams {
+    /// Memory-mapped EHCI capability and operational register window.
     pub mmio: Mmio,
+    /// DMA device used for queue heads, transfer descriptors, and data buffers.
     pub dma: DeviceDma,
+    /// Operating-system hooks used for timing and waiting during controller setup.
     pub kernel: &'static dyn KernelOp,
 }
 
 #[derive(Clone)]
 struct AsyncSchedule {
-    inner: Arc<Mutex<AsyncScheduleInner>>,
+    inner: Arc<RawSpinLock<AsyncScheduleInner>>,
     advance: Arc<AsyncAdvanceState>,
-    periodic: Arc<Mutex<PeriodicScheduleInner>>,
+    periodic: Arc<RawSpinLock<PeriodicScheduleInner>>,
     regs: EhciRegisters,
 }
 
@@ -399,7 +403,7 @@ impl AsyncSchedule {
             .map_err(HostError::from)?;
         frame_list.write_with_cpu(1024, |entries| entries.fill(EHCI_LINK_TERMINATE));
         Ok(Self {
-            inner: Arc::new(Mutex::new(AsyncScheduleInner {
+            inner: Arc::new(RawSpinLock::new(AsyncScheduleInner {
                 head,
                 active_qhs: BTreeMap::new(),
             })),
@@ -409,7 +413,7 @@ impl AsyncSchedule {
                 in_progress: AtomicBool::new(false),
                 waker: AtomicWaker::new(),
             }),
-            periodic: Arc::new(Mutex::new(PeriodicScheduleInner {
+            periodic: Arc::new(RawSpinLock::new(PeriodicScheduleInner {
                 frame_list,
                 active_qhs: BTreeMap::new(),
             })),
@@ -1991,7 +1995,7 @@ mod tests {
 
     #[test]
     fn ehci_dma_narrowing_preserves_domain_and_coherency() {
-        let domain = DmaDomainId::Translated(core::num::NonZeroU64::new(7).unwrap());
+        let domain = DmaDomainId::Direct;
         let supplied = DeviceDma::new(
             DmaDeviceInfo::new(
                 domain,

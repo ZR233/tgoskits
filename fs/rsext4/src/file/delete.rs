@@ -21,15 +21,6 @@ const REAP_MAX_TRANSACTION_DATA: u64 = 64;
 // one group-descriptor block, and the superblock.
 const EMPTY_REAP_TRANSACTION_CREDITS: usize = 5;
 
-/// A directory entry located by a single parent-directory scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ParentDirEntry {
-    pub ino: InodeNumber,
-    pub phys: AbsoluteBN,
-    pub offset: usize,
-    pub file_type: u8,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DentryReplacement {
     pub inode: InodeNumber,
@@ -44,11 +35,16 @@ pub(crate) struct DentryReplacement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub struct UnlinkOutcome {
+    /// Inode whose directory entry was removed.
     pub inode: InodeNumber,
+    /// Hard-link count remaining after removal; zero means the inode must be
+    /// reaped once its final live reference is dropped.
     pub remaining_links: u16,
 }
 
 impl UnlinkOutcome {
+    /// Returns whether the removed inode has no remaining links and requires
+    /// deferred reaping.
     pub const fn requires_reap(self) -> bool {
         self.remaining_links == 0
     }
@@ -224,6 +220,9 @@ fn free_inode<B: BlockIo>(
     *inode = updated_inode;
     inode.i_links_count = 0;
     inode.i_block = [0; 15];
+    // A cleared i_block is not an extent tree, even in a freed inode.
+    // Offline fsck also inspects free inode records for table corruption.
+    inode.i_flags &= !Ext4Inode::EXT4_EXTENTS_FL;
     inode.i_blocks_lo = 0;
     inode.l_i_blocks_high = 0;
     inode.i_size_lo = 0;
@@ -282,6 +281,7 @@ pub fn reap_unlinked_inode<B: BlockIo>(
         // Keep i_dtime intact while the inode is on the orphan chain: it is
         // the next-inode pointer, not a wall-clock deletion time.
         inode.i_block = [0; 15];
+        inode.i_flags &= !Ext4Inode::EXT4_EXTENTS_FL;
         inode.i_blocks_lo = 0;
         inode.l_i_blocks_high = 0;
         inode.i_size_lo = 0;
@@ -309,12 +309,68 @@ pub fn reap_unlinked_inode<B: BlockIo>(
     })
 }
 
+/// Effect on the named slot, independent from later orphan cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveEffect {
+    /// No directory entry was removed from the slot.
+    Unchanged,
+    /// The selected name was removed; the outcome records the inode and its
+    /// remaining link count.
+    Removed(UnlinkOutcome),
+    /// Editing began, but a journal abort makes rollback unprovable, so the
+    /// slot state is unknown.
+    Indeterminate,
+}
+
+impl NamespaceOutcome<RemoveEffect> {
+    pub(crate) fn into_unlink_result(self) -> Ext4Result<UnlinkOutcome> {
+        self.completion?;
+        match self.effect {
+            RemoveEffect::Removed(outcome) => Ok(outcome),
+            _ => Err(Ext4Error::corrupted().with_operation("unlink:missing_effect")),
+        }
+    }
+}
+
+pub(crate) fn unlink_inode_at_with_effect<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    parent: InodeNumber,
+    name: FileName<'_>,
+) -> NamespaceOutcome<RemoveEffect> {
+    NamespaceOutcome::from_atomic_attempt(
+        device,
+        RemoveEffect::Unchanged,
+        RemoveEffect::Indeterminate,
+        |device, editing| {
+            unlink_inode_at(fs, device, parent, name, editing).map(RemoveEffect::Removed)
+        },
+    )
+}
+
+pub(crate) fn unlink_empty_directory_at_with_effect<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    parent: InodeNumber,
+    name: FileName<'_>,
+) -> NamespaceOutcome<RemoveEffect> {
+    NamespaceOutcome::from_atomic_attempt(
+        device,
+        RemoveEffect::Unchanged,
+        RemoveEffect::Indeterminate,
+        |device, editing| {
+            unlink_empty_directory_at(fs, device, parent, name, editing).map(RemoveEffect::Removed)
+        },
+    )
+}
+
 /// Removes one raw name below an already resolved parent directory.
-pub(crate) fn unlink_inode_at<B: BlockIo>(
+fn unlink_inode_at<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
     parent: InodeNumber,
     name: FileName<'_>,
+    editing: &mut bool,
 ) -> Ext4Result<UnlinkOutcome> {
     if name.is_reserved() {
         return Err(Ext4Error::invalid_input().with_operation("unlink:reserved_name"));
@@ -331,6 +387,7 @@ pub(crate) fn unlink_inode_at<B: BlockIo>(
         preflight_inode_free(fs, block_dev, entry.ino, &target_inode)?;
     }
     fs.with_metadata_transaction(block_dev, UNLINK_TRANSACTION_CREDITS, |fs, block_dev| {
+        *editing = true;
         remove_named_entry_at(fs, block_dev, parent, &parent_inode, entry, name.as_bytes())?;
         fs.touch_parent_dir_for_entry_change(block_dev, parent)?;
         fs.set_inode_links_count(block_dev, entry.ino, new_links)?;
@@ -352,11 +409,12 @@ pub(crate) fn unlink_inode_at<B: BlockIo>(
 
 /// Removes an empty directory name while retaining its zero-link inode on the
 /// orphan chain until the embedding VFS releases its final live reference.
-pub(crate) fn unlink_empty_directory_at<B: BlockIo>(
+fn unlink_empty_directory_at<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
     parent: InodeNumber,
     name: FileName<'_>,
+    editing: &mut bool,
 ) -> Ext4Result<UnlinkOutcome> {
     if name.is_reserved() {
         return Err(Ext4Error::invalid_input().with_operation("rmdir:reserved_name"));
@@ -378,6 +436,7 @@ pub(crate) fn unlink_empty_directory_at<B: BlockIo>(
     let parent_new_links = parent_inode.links_count_after_removing_directories(1)?;
 
     fs.with_metadata_transaction(block_dev, UNLINK_TRANSACTION_CREDITS, |fs, block_dev| {
+        *editing = true;
         remove_named_entry_at(fs, block_dev, parent, &parent_inode, entry, name.as_bytes())?;
         let mut unlinked_target = target_inode;
         unlinked_target.i_links_count = 0;
@@ -428,50 +487,13 @@ pub fn unlink<B: BlockIo>(
         Some(v) => v,
         None => return Err(Ext4Error::not_found()),
     };
-    unlink_inode_at(
+    unlink_inode_at_with_effect(
         fs,
         block_dev,
         parent_ino,
         FileName::new(child_name.as_bytes())?,
     )
-}
-
-fn find_dentry_in_dir_block(data: &[u8], name_bytes: &[u8]) -> Option<(u32, u8, usize)> {
-    let block_bytes = data.len();
-    let mut offset: usize = 0;
-    while offset + 8 <= block_bytes {
-        let inode = u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]);
-        let rec_len = decode_directory_record_length(
-            u16::from_le_bytes([data[offset + 4], data[offset + 5]]),
-            block_bytes,
-        );
-        if rec_len < 8 || !rec_len.is_multiple_of(4) {
-            break;
-        }
-        let name_len = data[offset + 6] as usize;
-        let Some(entry_end) = offset.checked_add(rec_len) else {
-            break;
-        };
-        if entry_end > block_bytes {
-            break;
-        }
-        if name_len > 0 && offset + 8 + name_len <= entry_end {
-            let name = &data[offset + 8..offset + 8 + name_len];
-            if inode != 0 && name == name_bytes {
-                return Some((inode, data[offset + 7], offset));
-            }
-        }
-        if entry_end >= block_bytes {
-            break;
-        }
-        offset = entry_end;
-    }
-    None
+    .into_unlink_result()
 }
 
 fn remove_dentry_in_dir_block(
@@ -587,40 +609,6 @@ fn try_remove_dentry_in_block<B: BlockIo>(
     Ok(removed)
 }
 
-fn parent_dir_data_blocks<B: BlockIo>(
-    fs: &mut Ext4FileSystem,
-    block_dev: &mut Jbd2Dev<B>,
-    parent_ino: InodeNumber,
-    parent_inode: &mut Ext4Inode,
-) -> Ext4Result<alloc::vec::Vec<AbsoluteBN>> {
-    let mut blocks: alloc::vec::Vec<AbsoluteBN> = if parent_inode.uses_extents() {
-        resolve_inode_blocks(fs, block_dev, parent_ino, parent_inode)?
-            .into_values()
-            .collect()
-    } else {
-        let total_size = usize::try_from(fs.inode_size(parent_inode))
-            .map_err(|_| Ext4Error::file_too_large())?;
-        let block_bytes = fs.block_size();
-        let total_blocks = if total_size == 0 {
-            0
-        } else {
-            total_size.div_ceil(block_bytes)
-        };
-        let mut collected = alloc::vec::Vec::new();
-        for lbn in 0..total_blocks {
-            if let Some(phys) =
-                resolve_inode_block(fs, block_dev, parent_ino, parent_inode, lbn as u32)?
-            {
-                collected.push(phys);
-            }
-        }
-        collected
-    };
-    blocks.sort_unstable();
-    blocks.dedup();
-    Ok(blocks)
-}
-
 /// Finds a child name in `parent_inode` with one directory scan (htree or linear).
 pub(crate) fn find_named_entry_in_parent<B: BlockIo>(
     fs: &mut Ext4FileSystem,
@@ -629,69 +617,8 @@ pub(crate) fn find_named_entry_in_parent<B: BlockIo>(
     parent_inode: &Ext4Inode,
     name_bytes: &[u8],
 ) -> Ext4Result<ParentDirEntry> {
-    use crate::hashtree::{Ext4InodeHashTreeExt, HashTreeError, lookup_directory_entry};
-
-    if !parent_inode.is_dir() {
-        return Err(Ext4Error::not_dir());
-    }
-
-    if parent_inode.is_htree_indexed() {
-        match lookup_directory_entry(fs, block_dev, parent_ino, parent_inode, name_bytes) {
-            Ok(result) => {
-                return Ok(ParentDirEntry {
-                    ino: result.inode,
-                    phys: result.block_num,
-                    offset: result.offset,
-                    file_type: result.file_type,
-                });
-            }
-            Err(HashTreeError::EntryNotFound) => return Err(Ext4Error::not_found()),
-            Err(error) => return Err(error.into_ext4("htree:parent_lookup")),
-        }
-    }
-
-    let mut parent_inode = *parent_inode;
-    for phys in parent_dir_data_blocks(fs, block_dev, parent_ino, &mut parent_inode)? {
-        let cached = fs.datablock_cache.get_or_load(block_dev, phys)?;
-        let data = &cached.data;
-        let checksum_ok = if parent_inode.is_htree_indexed() {
-            crate::checksum::verify_ext4_dx_checksum(
-                &fs.superblock,
-                parent_ino.raw(),
-                parent_inode.i_generation,
-                data,
-            )
-            .unwrap_or_else(|| {
-                crate::checksum::verify_ext4_dirblock_checksum(
-                    &fs.superblock,
-                    parent_ino.raw(),
-                    parent_inode.i_generation,
-                    data,
-                )
-            })
-        } else {
-            crate::checksum::verify_ext4_dirblock_checksum(
-                &fs.superblock,
-                parent_ino.raw(),
-                parent_inode.i_generation,
-                data,
-            )
-        };
-        if !checksum_ok {
-            return Err(Ext4Error::checksum().with_operation("directory:lookup_block"));
-        }
-        if let Some((inode, file_type, offset)) = find_dentry_in_dir_block(data, name_bytes) {
-            let ino = InodeNumber::new(inode).map_err(|_| Ext4Error::corrupted())?;
-            return Ok(ParentDirEntry {
-                ino,
-                phys,
-                offset,
-                file_type,
-            });
-        }
-    }
-
-    Err(Ext4Error::not_found())
+    let mut reader = MountedDirectoryRead::new(fs, block_dev, parent_ino, *parent_inode);
+    find_named_entry(&mut reader, name_bytes)
 }
 
 /// Removes a dentry on a block returned by [`find_named_entry_in_parent`].
@@ -751,12 +678,27 @@ pub(crate) fn replace_named_entry_at<B: BlockIo>(
 
             data[offset..offset + 4].copy_from_slice(&replacement.inode.raw().to_le_bytes());
             data[offset + 7] = replacement.file_type;
-            update_ext4_dirblock_csum32(
-                superblock,
-                parent_ino.raw(),
-                parent_inode.i_generation,
-                data,
-            );
+            if parent_inode.is_htree_indexed() && (name_bytes == b"." || name_bytes == b"..") {
+                // Dot entries live in the index root, whose checksum is not
+                // the ordinary leaf dirent-tail checksum.
+                if !crate::checksum::update_ext4_dx_checksum(
+                    superblock,
+                    parent_ino.raw(),
+                    parent_inode.i_generation,
+                    data,
+                ) {
+                    data[offset..offset + 4].copy_from_slice(&entry.ino.raw().to_le_bytes());
+                    data[offset + 7] = entry.file_type;
+                    return;
+                }
+            } else {
+                update_ext4_dirblock_csum32(
+                    superblock,
+                    parent_ino.raw(),
+                    parent_inode.i_generation,
+                    data,
+                );
+            }
             replaced = true;
         })?;
     if replaced {
@@ -1015,6 +957,11 @@ fn checked_directory_record(
     Ok((inode, &data[offset + HEADER_LEN..name_end], record_end))
 }
 
+/// Returns whether a directory contains only `.` and `..` entries.
+///
+/// Validates directory-block checksums and the leading `.` and `..`
+/// records. Returns false on the first other live entry, and errors when
+/// `inode_num` is not a directory or its metadata is corrupted.
 pub fn is_dir_empty<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,

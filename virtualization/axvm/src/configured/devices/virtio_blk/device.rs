@@ -1,11 +1,12 @@
-//! Configured VirtIO MMIO block device backed by memory or a file.
+//! Configured VirtIO block device with MMIO and modern PCI transports.
+//!
+//! MMIO and PCI devices may use memory or file-backed storage.
 
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "fs")]
-use std::string::String;
 use std::{
     boxed::Box,
     format,
+    string::String,
     sync::{Arc, Mutex},
     vec,
     vec::Vec,
@@ -16,16 +17,20 @@ use axdevice_base::{
     BusKind, Device, DeviceAccess, DeviceContext, DeviceError, DmaGrant, InterruptSharing,
     InterruptTrigger, IrqLine, IrqResult, Resource,
 };
-use axvirtio_blk::{BlockBackend, BlockDeviceEvent, VirtioBlockConfig, VirtioMmioBlockDevice};
-use axvirtio_common::{GuestMemory, NoGuestMemoryAccessor, VirtioError, VirtioResult};
+use axvirtio_blk::{
+    BlockBackend, BlockDeviceEvent, VirtioBlockConfig, VirtioBlockPciAdapter, VirtioMmioBlockDevice,
+};
+use axvirtio_common::{
+    GuestMemory, NoGuestMemoryAccessor, VirtioError, VirtioResult, map_virtio_error,
+};
 use axvm_types::GuestPhysAddr;
 use axvmconfig::VirtualDeviceRequest;
 
-use super::options::{BackendConfig, FilesystemFormat, parse_backend};
-#[cfg(feature = "fs")]
 use super::{
+    super::virtio_pci::{VirtioPciFunction, virtio_capabilities},
     file::FileBackend,
     image::{ImageReader, inspect_file_image},
+    options::{BackendConfig, FilesystemFormat, parse_backend},
 };
 use crate::{ConfiguredDeviceError, ConfiguredModelRegistration, DeviceInstantiationContext};
 
@@ -34,6 +39,8 @@ const IRQ_SLOT: &str = "irq";
 const MMIO_SIZE: u64 = 0x200;
 const SECTOR_SIZE: usize = 512;
 const DEFAULT_CAPACITY_BYTES: u64 = 2 * 1024 * 1024;
+const PCI_BAR_SIZE: u64 = 0x1000;
+const PCI_INTX_SLOT: &str = "virtio-intx";
 pub(crate) const VIRTIO_BLK_IRQ_TRIGGER: InterruptTrigger = InterruptTrigger::LevelTriggered;
 
 const fn interrupt_line_should_be_asserted(interrupt_status: u32) -> bool {
@@ -59,32 +66,25 @@ fn create_device_node(
     request: &VirtualDeviceRequest,
     context: &DeviceInstantiationContext,
 ) -> Result<DeviceNodeSpec, ConfiguredDeviceError> {
-    let backend_config =
-        parse_backend(request).map_err(|detail| invalid_options(request, detail))?;
+    validate_known_options(request)?;
+    let transport = parse_transport(request)?;
     let capacity_bytes =
         parse_capacity(request).map_err(|detail| invalid_options(request, detail))?;
-    let vm_id = match &backend_config {
-        BackendConfig::RamDisk => None,
-        BackendConfig::File { .. } => {
-            Some(
-                context
-                    .vm_id()
-                    .ok_or_else(|| ConfiguredDeviceError::Instantiation {
-                        device: request.id.clone(),
-                        model: request.model.clone(),
-                        detail: "virtio-blk file backend requires a VM identity".into(),
-                    })?,
-            )
+    let backend_config =
+        parse_backend(request).map_err(|detail| invalid_options(request, detail))?;
+    let read_only = parse_read_only(request)?;
+    let host = match transport {
+        VirtioBlkTransport::Mmio => None,
+        VirtioBlkTransport::Pci => {
+            Some(context.default_pci_host_key().cloned().ok_or_else(|| {
+                ConfiguredDeviceError::Instantiation {
+                    device: request.id.clone(),
+                    model: request.model.clone(),
+                    detail: "virtio-blk PCI transport requires a configured PCI host".into(),
+                }
+            })?)
         }
     };
-    let backend =
-        VirtioBlkBackend::open(&backend_config, capacity_bytes, vm_id).map_err(|error| {
-            ConfiguredDeviceError::Instantiation {
-                device: request.id.clone(),
-                model: request.model.clone(),
-                detail: format!("failed to initialize backing storage: {error}"),
-            }
-        })?;
     let controller =
         context
             .default_wired_controller()
@@ -94,14 +94,71 @@ fn create_device_node(
                 detail: "virtio-blk requires a wired interrupt controller".into(),
             })?;
     let model: Arc<dyn DeviceModel> = Arc::new(VirtioBlkModel {
-        backend: Mutex::new(Some(backend)),
+        backend_config,
+        capacity_bytes,
         controller,
+        transport: match (transport, host) {
+            (VirtioBlkTransport::Mmio, None) => VirtioBlkTransportConfig::Mmio,
+            (VirtioBlkTransport::Pci, Some(host)) => VirtioBlkTransportConfig::Pci { host },
+            _ => unreachable!("transport and PCI host are validated together"),
+        },
+        read_only,
     });
     let mut node = DeviceNodeSpec::virtual_device(id, model);
     if let Some(controller_node) = context.default_wired_controller_node() {
         node = node.with_dependency(controller_node.clone());
     }
     Ok(node)
+}
+
+fn validate_known_options(request: &VirtualDeviceRequest) -> Result<(), ConfiguredDeviceError> {
+    for key in request.options.keys() {
+        if !matches!(
+            key.as_str(),
+            "transport"
+                | "backend"
+                | "capacity"
+                | "capacity_sectors"
+                | "path"
+                | "read_only"
+                | "filesystem"
+        ) {
+            return Err(invalid_options(
+                request,
+                &format!("unknown virtio-blk option `{key}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_transport(
+    request: &VirtualDeviceRequest,
+) -> Result<VirtioBlkTransport, ConfiguredDeviceError> {
+    match request.options.get("transport") {
+        None => Ok(VirtioBlkTransport::Mmio),
+        Some(value) => match value.as_str() {
+            Some("mmio") => Ok(VirtioBlkTransport::Mmio),
+            Some("pci") => Ok(VirtioBlkTransport::Pci),
+            _ => Err(invalid_options(
+                request,
+                "`transport` must be `mmio` or `pci`",
+            )),
+        },
+    }
+}
+
+fn parse_read_only(request: &VirtualDeviceRequest) -> Result<bool, ConfiguredDeviceError> {
+    request
+        .options
+        .get("read_only")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| invalid_options(request, "`read_only` must be a boolean"))
+        })
+        .transpose()
+        .map(|value| value.unwrap_or(false))
 }
 
 fn invalid_options(request: &VirtualDeviceRequest, detail: &str) -> ConfiguredDeviceError {
@@ -193,29 +250,106 @@ fn allocate_zeroed_backend_buffer(
 }
 
 struct VirtioBlkModel {
-    backend: Mutex<Option<VirtioBlkBackend>>,
+    /// Immutable, run-independent backing selection. The actual backend and its
+    /// worker are opened fresh by every [`DeviceModel::build`]; pure planning
+    /// never opens a backend or spawns a thread.
+    backend_config: BackendConfig,
+    capacity_bytes: Option<u64>,
     controller: axdevice_base::InterruptControllerId,
+    transport: VirtioBlkTransportConfig,
+    read_only: bool,
+}
+
+enum VirtioBlkTransportConfig {
+    Mmio,
+    Pci { host: PciHostKey },
+}
+
+enum VirtioBlkTransport {
+    Mmio,
+    Pci,
+}
+
+impl VirtioBlkModel {
+    fn work_port(
+        &self,
+        context: &DeviceBuildContext<'_>,
+    ) -> DeviceManagerResult<Option<crate::services::DeviceWorkPort>> {
+        match &self.backend_config {
+            BackendConfig::RamDisk => Ok(None),
+            BackendConfig::File { .. } => {
+                let signal = context.work_port().ok_or_else(|| {
+                    invalid_device_config(
+                        "bind virtio-blk work port",
+                        "file backend requires a runtime device work port",
+                    )
+                })?;
+                Ok(Some(crate::services::DeviceWorkPort::from_device_signal(
+                    signal,
+                    context.work_device_id(),
+                )))
+            }
+        }
+    }
+
+    /// Opens a fresh backing backend for one runtime build.
+    ///
+    /// File backends bind their worker to the run-scoped work port copied into
+    /// the build context, so no static plan-time identity is required.
+    fn open_backend(
+        &self,
+        context: &DeviceBuildContext<'_>,
+    ) -> DeviceManagerResult<VirtioBlkBackend> {
+        VirtioBlkBackend::open(
+            &self.backend_config,
+            self.capacity_bytes,
+            self.work_port(context)?,
+        )
+    }
 }
 
 impl DeviceModel for VirtioBlkModel {
     fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
-        DeviceRequirements::new()
-            .with_mmio(
-                ResourceSlot::new(MMIO_SLOT)?,
-                MMIO_SIZE,
-                MMIO_SIZE,
-                ResourceRequest::Auto,
-            )?
-            .with_wired_irq(
-                ResourceSlot::new(IRQ_SLOT)?,
-                self.controller,
-                VIRTIO_BLK_IRQ_TRIGGER,
-                InterruptSharing::Exclusive,
-                ResourceRequest::Auto,
-            )
+        let irq = ResourceSlot::new(PCI_INTX_SLOT)?;
+        match &self.transport {
+            VirtioBlkTransportConfig::Mmio => DeviceRequirements::new()
+                .with_mmio(
+                    ResourceSlot::new(MMIO_SLOT)?,
+                    MMIO_SIZE,
+                    super::super::EMULATED_MMIO_PLACEMENT_ALIGNMENT,
+                    ResourceRequest::Auto,
+                )?
+                .with_wired_irq(
+                    ResourceSlot::new(IRQ_SLOT)?,
+                    self.controller,
+                    VIRTIO_BLK_IRQ_TRIGGER,
+                    InterruptSharing::Exclusive,
+                    ResourceRequest::Auto,
+                ),
+            VirtioBlkTransportConfig::Pci { host } => {
+                let capabilities =
+                    virtio_capabilities(&axvirtio_common::pci::VirtioPciCapabilitySet::new(16))
+                        .map_err(DeviceManagerError::Pci)?;
+                let mut requirement = PciFunctionRequirement::new(
+                    host.clone(),
+                    PciEndpointIdentity::new(0x1af4, 0x1042, PciClass::new(0x01, 0x80, 0x00))
+                        .with_revision(1)
+                        .with_subsystem_ids(0x1af4, 0x1042),
+                )
+                .with_bar(PciMemoryBar::new(PciBarIndex::new(0)?, PCI_BAR_SIZE)?)?
+                .with_intx(PciIntxRequirement::new(PciIntxPin::A, irq))?;
+                for capability in capabilities {
+                    requirement = requirement.with_capability(capability);
+                }
+                DeviceRequirements::new().with_pci_function(requirement)
+            }
+        }
     }
 
     fn firmware(&self) -> DeviceFirmwareSpec {
+        if matches!(&self.transport, VirtioBlkTransportConfig::Pci { .. }) {
+            return DeviceFirmwareSpec::None;
+        }
         let registers = ResourceSlot::new(MMIO_SLOT).expect("static slot is valid");
         let interrupt = ResourceSlot::new(IRQ_SLOT).expect("static slot is valid");
         DeviceFirmwareSpec::interfaces(
@@ -235,53 +369,72 @@ impl DeviceModel for VirtioBlkModel {
     }
 
     fn build(&self, context: &mut DeviceBuildContext<'_>) -> DeviceManagerResult<DeviceBundle> {
-        let (base, size) = context.mmio(MMIO_SLOT)?;
-        let irq = context.irq(IRQ_SLOT)?;
-        let resolved_irq = irq.input().value();
-        let backend = self
-            .backend
-            .lock()
-            .map_err(|_| {
-                invalid_device_config(
-                    "take virtio-blk backing storage",
-                    "backing storage lock is poisoned",
-                )
-            })?
-            .take()
-            .ok_or_else(|| {
-                invalid_device_config(
-                    "take virtio-blk backing storage",
-                    "device model was built more than once",
-                )
-            })?;
+        // Every build opens a brand-new backend and worker so a VM reset can
+        // rebuild the device from the same immutable model.
+        let work_port = self.work_port(context)?;
+        let backend = self.open_backend(context)?;
+        let queue_pending = backend.queue_pending();
         let config = VirtioBlockConfig {
             capacity: backend.capacity_sectors(),
+            read_only: self.read_only,
+            flush_supported: !self.read_only,
             ..Default::default()
         };
-        let model = Arc::new(
-            VirtioMmioBlockDevice::new(
-                GuestPhysAddr::from(base as usize),
-                size as usize,
-                backend,
-                config,
-                NoGuestMemoryAccessor,
-            )
-            .map_err(|error| DeviceManagerError::InvalidConfig {
-                operation: "construct virtio-blk device",
-                detail: format!("{error:?}"),
-            })?,
-        );
-        let grant = DmaGrant::new();
-        let device = Arc::new(VirtioBlkRuntimeDevice {
-            model,
-            irq,
-            grant: grant.clone(),
-            queue_pending: AtomicBool::new(false),
-            resources: runtime_resources(base, size, resolved_irq),
-        });
-        let mut bundle = DeviceBundle::new();
-        bundle.add_dma_pollable_device(device.clone(), device, grant);
-        Ok(bundle)
+        match &self.transport {
+            VirtioBlkTransportConfig::Mmio => {
+                let (base, size) = context.mmio(MMIO_SLOT)?;
+                let irq = context.irq(IRQ_SLOT)?;
+                let resolved_irq = irq.input().value();
+                let model = Arc::new(
+                    VirtioMmioBlockDevice::new(
+                        GuestPhysAddr::from(base as usize),
+                        size as usize,
+                        backend,
+                        config,
+                        NoGuestMemoryAccessor,
+                    )
+                    .map_err(|error| DeviceManagerError::InvalidConfig {
+                        operation: "construct virtio-blk device",
+                        detail: format!("{error:?}"),
+                    })?,
+                );
+                let grant = DmaGrant::new();
+                let device = Arc::new(VirtioBlkRuntimeDevice {
+                    model,
+                    irq,
+                    grant: grant.clone(),
+                    queue_pending,
+                    work_port,
+                    resources: runtime_resources(base, size, resolved_irq),
+                });
+                let mut bundle = DeviceBundle::new();
+                let lifecycle: Arc<dyn DeviceLifecycle> = device.clone();
+                bundle.add_dma_pollable_device(device.clone(), device, grant);
+                bundle.add_lifecycle(lifecycle);
+                Ok(bundle)
+            }
+            VirtioBlkTransportConfig::Pci { .. } => {
+                let irq = context.irq(PCI_INTX_SLOT)?;
+                let grant = DmaGrant::new();
+                let function = Arc::new(
+                    VirtioPciFunction::try_new_with_queue_pending_and_work_port(
+                        VirtioBlockPciAdapter::new(backend, config),
+                        grant.clone(),
+                        irq,
+                        queue_pending,
+                        work_port,
+                    )
+                    .map_err(DeviceManagerError::Device)?,
+                );
+                let mut bundle = DeviceBundle::new();
+                let device_index = bundle.add_pci_function(function.clone())?;
+                // Queue notifications can be deferred by the PCI transport
+                // itself when another vCPU notifies the queue while it is in
+                // flight, even when the block backend is synchronous.
+                bundle.grant_dma_polling_to_device(device_index, function, grant);
+                Ok(bundle)
+            }
+        }
     }
 }
 
@@ -298,7 +451,6 @@ fn runtime_resources(base: u64, size: u64, resolved_irq: usize) -> Box<[Resource
 
 enum VirtioBlkBackend {
     RamDisk(RamDiskBackend),
-    #[cfg(feature = "fs")]
     File(FileBackend),
 }
 
@@ -306,7 +458,7 @@ impl VirtioBlkBackend {
     fn open(
         config: &BackendConfig,
         capacity_bytes: Option<u64>,
-        vm_id: Option<usize>,
+        port: Option<crate::services::DeviceWorkPort>,
     ) -> DeviceManagerResult<Self> {
         match config {
             BackendConfig::RamDisk => {
@@ -314,13 +466,13 @@ impl VirtioBlkBackend {
                 Ok(Self::RamDisk(RamDiskBackend::new(capacity)?))
             }
             BackendConfig::File { path, filesystem } => {
-                let vm_id = vm_id.ok_or_else(|| {
+                let port = port.ok_or_else(|| {
                     invalid_device_config(
                         "open virtio-blk backing file",
-                        "file backend requires a VM identity",
+                        "file backend requires a device work port",
                     )
                 })?;
-                open_file_backend(path, capacity_bytes, *filesystem, vm_id)
+                open_file_backend(path, capacity_bytes, *filesystem, port)
             }
         }
     }
@@ -328,18 +480,23 @@ impl VirtioBlkBackend {
     const fn capacity_sectors(&self) -> u64 {
         match self {
             Self::RamDisk(backend) => backend.capacity_sectors,
-            #[cfg(feature = "fs")]
             Self::File(backend) => backend.capacity_sectors,
+        }
+    }
+
+    fn queue_pending(&self) -> Arc<AtomicBool> {
+        match self {
+            Self::RamDisk(_) => Arc::new(AtomicBool::new(false)),
+            Self::File(backend) => backend.queue_pending(),
         }
     }
 }
 
-#[cfg(feature = "fs")]
 fn open_file_backend(
     path: &str,
     configured_capacity: Option<u64>,
     filesystem: FilesystemFormat,
-    vm_id: usize,
+    port: crate::services::DeviceWorkPort,
 ) -> DeviceManagerResult<VirtioBlkBackend> {
     let mut options = ax_api::fs::AxOpenOptions::new();
     options.read(true);
@@ -358,15 +515,13 @@ fn open_file_backend(
                 &format!("failed to prepare `{path}`: {error}"),
             )
         })?;
-    FileBackend::new(file, capacity / SECTOR_SIZE as u64, vm_id).map(VirtioBlkBackend::File)
+    FileBackend::new(file, capacity / SECTOR_SIZE as u64, port).map(VirtioBlkBackend::File)
 }
 
-#[cfg(feature = "fs")]
 struct AxFileReader<'a> {
     file: &'a ax_api::fs::AxFileHandle,
 }
 
-#[cfg(feature = "fs")]
 impl ImageReader for AxFileReader<'_> {
     fn len(&self) -> Result<u64, String> {
         ax_api::fs::ax_file_attr(self.file)
@@ -379,24 +534,10 @@ impl ImageReader for AxFileReader<'_> {
     }
 }
 
-#[cfg(not(feature = "fs"))]
-fn open_file_backend(
-    path: &str,
-    _configured_capacity: Option<u64>,
-    _filesystem: FilesystemFormat,
-    _vm_id: usize,
-) -> DeviceManagerResult<VirtioBlkBackend> {
-    Err(invalid_device_config(
-        "open virtio-blk backing file",
-        &format!("file backend `{path}` requires the AxVM `fs` feature"),
-    ))
-}
-
 impl BlockBackend for VirtioBlkBackend {
     fn pending_request_ready(&self) -> bool {
         match self {
             Self::RamDisk(backend) => backend.pending_request_ready(),
-            #[cfg(feature = "fs")]
             Self::File(backend) => backend.pending_request_ready(),
         }
     }
@@ -404,7 +545,6 @@ impl BlockBackend for VirtioBlkBackend {
     fn cancel_pending_request(&self) {
         match self {
             Self::RamDisk(backend) => backend.cancel_pending_request(),
-            #[cfg(feature = "fs")]
             Self::File(backend) => backend.cancel_pending_request(),
         }
     }
@@ -412,15 +552,34 @@ impl BlockBackend for VirtioBlkBackend {
     fn reset(&self) {
         match self {
             Self::RamDisk(backend) => backend.reset(),
-            #[cfg(feature = "fs")]
             Self::File(backend) => backend.reset(),
+        }
+    }
+
+    fn suspend(&self) -> VirtioResult<()> {
+        match self {
+            Self::RamDisk(backend) => backend.suspend(),
+            Self::File(backend) => backend.suspend(),
+        }
+    }
+
+    fn resume(&self) -> VirtioResult<()> {
+        match self {
+            Self::RamDisk(backend) => backend.resume(),
+            Self::File(backend) => backend.resume(),
+        }
+    }
+
+    fn stop(&self) -> VirtioResult<()> {
+        match self {
+            Self::RamDisk(backend) => backend.stop(),
+            Self::File(backend) => backend.stop(),
         }
     }
 
     fn requires_deferred_processing(&self) -> bool {
         match self {
             Self::RamDisk(_) => false,
-            #[cfg(feature = "fs")]
             Self::File(_) => true,
         }
     }
@@ -428,7 +587,6 @@ impl BlockBackend for VirtioBlkBackend {
     fn read(&self, sector: u64, buffer: &mut [u8]) -> VirtioResult<usize> {
         match self {
             Self::RamDisk(backend) => backend.read(sector, buffer),
-            #[cfg(feature = "fs")]
             Self::File(backend) => backend.read(sector, buffer),
         }
     }
@@ -436,7 +594,6 @@ impl BlockBackend for VirtioBlkBackend {
     fn write(&self, sector: u64, buffer: &[u8]) -> VirtioResult<usize> {
         match self {
             Self::RamDisk(backend) => backend.write(sector, buffer),
-            #[cfg(feature = "fs")]
             Self::File(backend) => backend.write(sector, buffer),
         }
     }
@@ -444,7 +601,6 @@ impl BlockBackend for VirtioBlkBackend {
     fn flush(&self) -> VirtioResult<()> {
         match self {
             Self::RamDisk(backend) => backend.flush(),
-            #[cfg(feature = "fs")]
             Self::File(backend) => backend.flush(),
         }
     }
@@ -534,7 +690,8 @@ struct VirtioBlkRuntimeDevice {
     model: Arc<VirtioMmioBlockDevice<VirtioBlkBackend, NoGuestMemoryAccessor>>,
     irq: IrqLine,
     grant: DmaGrant,
-    queue_pending: AtomicBool,
+    queue_pending: Arc<AtomicBool>,
+    work_port: Option<crate::services::DeviceWorkPort>,
     resources: Box<[Resource]>,
 }
 
@@ -563,7 +720,7 @@ impl Device for VirtioBlkRuntimeDevice {
                 access.width(),
             )
             .map(|value| value as u64)
-            .map_err(map_virtio_error)
+            .map_err(|error| map_virtio_error(error, "access virtio-blk MMIO transport"))
     }
 
     fn write(
@@ -589,11 +746,17 @@ impl Device for VirtioBlkRuntimeDevice {
                 value as usize,
                 &mut memory,
             )
-            .map_err(map_virtio_error)?;
+            .map_err(|error| map_virtio_error(error, "access virtio-blk MMIO transport"))?;
         match event {
             BlockDeviceEvent::InterruptPending => {}
             BlockDeviceEvent::QueuePending(0) => {
                 self.queue_pending.store(true, Ordering::Release);
+                if let Some(port) = &self.work_port {
+                    port.notify().map_err(|error| DeviceError::Backend {
+                        operation: "notify virtio-blk queue work",
+                        detail: format!("{error}"),
+                    })?;
+                }
             }
             BlockDeviceEvent::QueuePending(_) => {
                 return Err(DeviceError::InvalidInput {
@@ -657,27 +820,80 @@ impl DmaPollableDeviceOps for VirtioBlkRuntimeDevice {
     }
 }
 
-fn map_virtio_error(error: VirtioError) -> DeviceError {
-    DeviceError::InvalidInput {
-        operation: "access virtio-blk MMIO transport",
-        detail: format!("{error:?}"),
+impl DeviceLifecycle for VirtioBlkRuntimeDevice {
+    fn reset(&self) -> DeviceManagerResult {
+        self.queue_pending.store(false, Ordering::Release);
+        self.model.reset_transport();
+        synchronize_interrupt_line(&self.irq, self.model.interrupt_status()).map_err(|error| {
+            DeviceManagerError::InvalidState {
+                operation: "synchronize virtio-blk interrupt after reset",
+                detail: format!("{error}"),
+            }
+        })
+    }
+
+    fn suspend(&self) -> DeviceManagerResult {
+        self.model
+            .suspend_backend()
+            .map_err(|error| DeviceManagerError::InvalidState {
+                operation: "suspend virtio-blk backend",
+                detail: format!("{error:?}"),
+            })
+    }
+
+    fn resume(&self) -> DeviceManagerResult {
+        self.model
+            .resume_backend()
+            .map_err(|error| DeviceManagerError::InvalidState {
+                operation: "resume virtio-blk backend",
+                detail: format!("{error:?}"),
+            })
+    }
+
+    fn stop(&self) -> DeviceManagerResult {
+        self.model
+            .stop_backend()
+            .map_err(|error| DeviceManagerError::InvalidState {
+                operation: "stop virtio-blk backend",
+                detail: format!("{error:?}"),
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use axdevice::DeviceNodeId;
-    use axdevice_base::{InterruptControllerId, InterruptTrigger, Resource};
-    use axvmconfig::VirtualDeviceRequest;
+    use axdevice_base::InterruptControllerId;
+    use toml::map::Map;
 
-    use super::{
-        super::register, VIRTIO_BLK_IRQ_TRIGGER, allocate_zeroed_backend_buffer,
-        interrupt_line_should_be_asserted, parse_capacity_bytes, runtime_resources,
-    };
-    use crate::{ConfiguredDeviceCatalog, DeviceInstantiationContext};
+    use super::{super::register, *};
+    use crate::ConfiguredDeviceCatalog;
+
+    fn request(options: &[(&str, toml::Value)]) -> VirtualDeviceRequest {
+        VirtualDeviceRequest {
+            id: "disk0".into(),
+            model: "virtio-blk".into(),
+            options: options
+                .iter()
+                .map(|(key, value)| ((*key).into(), value.clone()))
+                .collect::<Map<_, _>>(),
+        }
+    }
+
+    fn context(with_pci_host: bool) -> DeviceInstantiationContext {
+        let controller = DeviceNodeId::new("controller").unwrap();
+        let context = DeviceInstantiationContext::new().with_default_wired_controller(
+            controller,
+            axdevice_base::InterruptControllerId::new(0),
+        );
+        if with_pci_host {
+            context.with_default_pci_host_key(PciHostKey::new("x86-q35").unwrap())
+        } else {
+            context
+        }
+    }
 
     #[test]
-    fn ramdisk_catalog_instantiation_does_not_require_vm_id() {
+    fn ramdisk_catalog_instantiation_does_not_require_a_work_port() {
         let mut request = virtual_device_request();
         request
             .options
@@ -685,28 +901,25 @@ mod tests {
 
         assert!(
             registered_catalog()
-                .instantiate_node(&request, &context_without_vm_id())
+                .instantiate_node(&request, &context_without_work_port())
                 .is_ok()
         );
     }
 
     #[test]
-    fn file_catalog_instantiation_requires_vm_id() {
+    fn file_catalog_instantiation_defers_backend_open_to_build() {
         let mut request = virtual_device_request();
         request
             .options
             .insert("filesystem".into(), toml::Value::String("ext4".into()));
-        let error = match registered_catalog().instantiate_node(&request, &context_without_vm_id())
-        {
-            Err(error) => error,
-            Ok(_) => panic!("file backend must require a VM identity"),
-        };
 
-        assert!(matches!(
-            error,
-            crate::ConfiguredDeviceError::Instantiation { detail, .. }
-                if detail.contains("requires a VM identity")
-        ));
+        // Planning must not open the file or bind a run identity; the backend
+        // and its worker are created later by `DeviceModel::build`.
+        assert!(
+            registered_catalog()
+                .instantiate_node(&request, &context_without_work_port())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -750,13 +963,100 @@ mod tests {
         assert!(allocate_zeroed_backend_buffer(u64::MAX, "test virtio-blk allocation").is_err());
     }
 
+    #[test]
+    fn unknown_options_are_rejected_before_backend_creation() {
+        let request = request(&[
+            ("backend", toml::Value::String("ramdisk".into())),
+            ("unknown", toml::Value::Boolean(true)),
+        ]);
+        assert!(matches!(
+            create_device_node(
+                DeviceNodeId::new("disk0").unwrap(),
+                &request,
+                &context(false)
+            ),
+            Err(ConfiguredDeviceError::InvalidOptions { .. })
+        ));
+    }
+
+    #[test]
+    fn pci_file_backend_defers_backend_open_to_build() {
+        let request = request(&[
+            ("transport", toml::Value::String("pci".into())),
+            ("filesystem", toml::Value::String("ext4".into())),
+        ]);
+        let result = create_device_node(
+            DeviceNodeId::new("disk0").unwrap(),
+            &request,
+            &context(true),
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn pci_transport_declares_only_pci_resources() {
+        let request = request(&[
+            ("transport", toml::Value::String("pci".into())),
+            ("backend", toml::Value::String("ramdisk".into())),
+            ("capacity", toml::Value::String("1MiB".into())),
+        ]);
+        let node = create_device_node(
+            DeviceNodeId::new("disk0").unwrap(),
+            &request,
+            &context(true),
+        )
+        .unwrap();
+        let mut builder = DeviceGraphBuilder::new();
+        builder
+            .add(DeviceNodeSpec::firmware_only(
+                DeviceNodeId::new("controller").unwrap(),
+            ))
+            .unwrap();
+        builder.add(node).unwrap();
+        let requests = builder.requests().unwrap();
+        let requirements = requests
+            .iter()
+            .find(|request| request.id() == "disk0")
+            .unwrap()
+            .requirements();
+        assert!(requirements.entries().is_empty());
+        let pci = requirements.pci_function().unwrap();
+        assert_eq!(pci.host(), &PciHostKey::new("x86-q35").unwrap());
+    }
+
+    #[test]
+    fn default_transport_remains_mmio() {
+        let request = request(&[("backend", toml::Value::String("ramdisk".into()))]);
+        let node = create_device_node(
+            DeviceNodeId::new("disk0").unwrap(),
+            &request,
+            &context(false),
+        )
+        .unwrap();
+        let mut builder = DeviceGraphBuilder::new();
+        builder
+            .add(DeviceNodeSpec::firmware_only(
+                DeviceNodeId::new("controller").unwrap(),
+            ))
+            .unwrap();
+        builder.add(node).unwrap();
+        let requests = builder.requests().unwrap();
+        let requirements = requests
+            .iter()
+            .find(|request| request.id() == "disk0")
+            .unwrap()
+            .requirements();
+        assert!(requirements.pci_function().is_none());
+        assert_eq!(requirements.entries().len(), 2);
+    }
+
     fn registered_catalog() -> ConfiguredDeviceCatalog {
         let mut catalog = ConfiguredDeviceCatalog::new();
         register(&mut catalog).expect("register virtio-blk model");
         catalog
     }
 
-    fn context_without_vm_id() -> DeviceInstantiationContext {
+    fn context_without_work_port() -> DeviceInstantiationContext {
         DeviceInstantiationContext::new().with_default_wired_controller(
             DeviceNodeId::new("controller").expect("valid controller node ID"),
             InterruptControllerId::new(0),

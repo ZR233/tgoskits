@@ -18,7 +18,7 @@ endpoint，hard IRQ 工作有固定上限，runtime 接管失败进入确定的�
 稳定 errno，并由确定性测试覆盖关键并发窗口。
 
 本次明确不引入公共 channel、全局 lock-free MPSC、自适应高低水位、串口专用调度类或
-RT priority。RX SPSC、TTY 有界 `SpinLock` 队列、控制队列和 `FixedIrqWorkerSignal` 继续承担原有
+RT priority。RX SPSC、TTY 有界 `RawSpinLock` 队列、控制队列和 `FixedIrqWorkerSignal` 继续承担原有
 职责；普通内核日志改用 runtime 私有的每 CPU 有界 record ring，避免日志生产者争用同一
 TX ingress，并使日志背压不再占用 TTY 容量。扩大调度器或通用通信抽象不能直接修复
 寄存器所有权问题。
@@ -87,12 +87,27 @@ Early -> Preparing -> Runtime
                    -> FailedClosed
 ```
 
-`Preparing` 首先阻止新的 early RX、TX 和 IRQ 寄存器访问，再等待已经进入的 early 访问
-退出。probe 只建立 dormant runtime、注册保持 disabled 的 controller IRQ，不写任何 UART
-寄存器。精确匹配的 firmware console 已经完成线路、FIFO 和波特率配置，handoff 因而直接
-adopt 该状态：只 mask device-local source、启用已注册的 IRQ action 并发布 runtime 输出路由，
-不调用普通串口的 `startup()`，也不清 `UARTEN` 或等待正在按线速排空的 TX FIFO。只有这些
-步骤全部成功后才提交 `Runtime`；其他非 console UART 仍在显式 open 时执行 startup/config。
+probe 只读取固件资源和波特率提示，创建 dormant runtime，并注册保持 disabled 的
+controller IRQ。`SplitUart::runtime_info()` 和 `split()` 不访问 UART 寄存器。
+
+runtime 从 HAL 取得早期 UART 的实际物理寄存器基址或 I/O 端口，与所选设备核对。
+FDT 的 `reg-offset` 计入寄存器基址。候选与早期 UART 不同时，在进入 `Preparing`
+前保留 HAL 所有权，并拒绝通过普通 tty 打开仍由 HAL 持有的硬件。
+
+`Preparing` 阻止新的 early RX、TX 和 IRQ 寄存器访问，并等待在途访问退出。同一台
+UART 由 owner CPU 上的 worker 在独占寄存器事务内执行 `adopt_firmware_console()`。
+缺少波特率提示且输入时钟已知时，worker 在同一事务采样波特率，启动成功后供 axloader 的串口绑定查询。
+NS16550 在此时采样 FIFO 状态，保留线路、分频和排队数据。worker 屏蔽设备来源，
+启用已注册的 IRQ action 后提交 `Runtime`。SBI、EFI 或启动 UART 不可用时，独立的
+runtime UART 在同一事务中按固件提示或默认 115200、8-N-1 进行 `startup()`。
+启动成功后发布配置采用的波特率，axloader 可据此提供串口绑定参数。其他 UART 由显式
+open 启动和配置。
+保留固件线路状态不等于继承其轮询中断配置。设备来源的 `UartPort::rearm()` 必须完成
+该驱动所需的中断输出使能；NS16550 在请求启用非空 IER 来源时，以读改写设置
+`MCR.OUT2`，保留其他 MCR 位，不改 LCR、除数、FIFO 或 RX 内容。没有设备来源的
+重新使能请求不改变该门控；来源已经就绪时仍按原规则立即重新屏蔽并交给 worker，
+不能靠保留虚假的 TX 就绪状态推进。`mask_all()` 和 emergency 接管继续屏蔽全部 IER
+来源，不操作共享控制器线路，也不要求关闭不影响线路配置的 OUT2。
 一旦为已探测的 runtime UART 进入 `Preparing`，提交前任何失败都进入 `FailedClosed`；公共层
 不会把一次 runtime 启动失败重新解释为“未探测到 driver”并回退到 raw HAL。该状态吞掉普通
 输出并禁止输入，避免双 owner 再次触碰未知硬件状态。`FailedClosed` 同时是被选中 UART
@@ -120,6 +135,12 @@ panic/FIQ 不反向调用 platform/runtime callback，也不借用 control endpo
 不等待 worker。成功接管后它轮询硬件直到记录写完并返回源字节数；若首次 gate 接管失败
 则返回 0。该语义优先保留完整 panic/backtrace 诊断，硬件永久不 ready 时可能停在 fatal
 输出，属于同步 emergency console 的明确边界。
+
+致命错误的必要上下文应进入同一条 panic 记录。栈保护页故障由
+`diagnose_current_stack_guard_page_fault()` 在屏蔽本地 IRQ 的范围内复制当前栈边界，
+返回拥有地址值的 `StackGuardPageFault`，再由运行时页故障处理器触发包含该诊断的
+panic。不能先单独写出栈范围、忽略返回 0，再只输出不含这些范围的通用 panic；
+普通 UART 事务短暂占用 gate 时会因此丢失唯一的栈保护判定信息。
 
 ## IRQ 与 worker 协议
 
@@ -296,7 +317,7 @@ Axvisor 在打印 banner、发布普通启动日志或启动任何 vCPU 前取�
 subscription。`TaskConsoleOutput` 随后 move 给唯一的 `axvisor-console-output` 任务；
 GuestConsoleMux、虚拟串口 backend 和其他可能位于 vCPU 禁止抢占区内的 producer 只在
 backend 创建阶段预分配每 guest 的 16 KiB backlog；回调使用无分配的流式格式化，在
-`NoPreemptMutex` 下把同一 transaction 直接写入固定 64 KiB 字节队列，不取得 sleepable
+`RawSpinLock` 下把同一 transaction 直接写入固定 64 KiB 字节队列，不取得 sleepable
 output lock，也不等待 UART 背压。该任务按 512 字节批次调用公共可睡眠 output；队列满时
 完整回滚并丢弃当前 transaction，在下一批前报告丢失总数，已经排队的 transaction 不会被
 截断；物理 output 失败时停止接受新提交并通过 emergency console 报告终态，不创建 timeout
@@ -344,6 +365,8 @@ Starry grouped 回归新增 `test-tty-termios-transaction`，并保留
 `tty-console-input-burst` 的原有断言。合入门槛是在 x86_64、riscv64、aarch64、
 loongarch64 上串行运行 SMP=4 QEMU 用例；当前是否满足以对应 PR head 的终态 CI 为准，
 设计文档不把历史运行结果当成新 head 的验证证据。
+
+以下两段保留 #2108 时的测试名与故障证据；当前入口已迁到 `apps/suite/axvisor/qemu/aarch64/console` 的 `interleave`、`atomic-output` 应用成员，现有步骤与覆盖边界以该目录 README 为准，不能用历史描述扩展当前验收结论。
 
 Axvisor 的 `qemu-console-interleave/interleave` 是 #2108 的确定性红灯：先经公共任务态 output
 直接输出 `rm`，

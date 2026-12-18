@@ -11,10 +11,23 @@ use super::{
             allocate_mapping_id,
         },
     },
-    MappingExecution, MappingOperation, PreparedPteOwner, ProviderPublication, PteMaterialization,
-    occupied_leaf_ranges, pages_in,
+    MappingExecution, MappingMutationContext, MappingOperation, PreparedPteOwner,
+    ProviderPublication, PteMaterialization, occupied_leaf_ranges, pages_in,
+    rollback_live_mapped_pages,
 };
 use crate::{StarryError, StarryResult, sync::Mutex};
+
+/// Persistent permission ceiling carried by a linear mapping fragment.
+///
+/// Ordinary linear mappings are unrestricted. Device payload mappings use a
+/// data-only policy so a later `mprotect` cannot recreate an executable or
+/// writable alias that the device did not approve.
+#[cfg(feature = "ivshmem")]
+#[derive(Clone, Copy)]
+enum LinearAccessPolicy {
+    ReadOnly,
+    ReadWrite,
+}
 
 /// Linear mapping backend.
 ///
@@ -48,12 +61,19 @@ pub struct LinearBackend {
     /// process address space, preventing use-after-free when the fd is closed
     /// before `munmap`.
     anchor: Option<Arc<dyn core::any::Any + Send + Sync>>,
+    #[cfg(feature = "ivshmem")]
+    access_policy: Option<LinearAccessPolicy>,
 }
 
 impl LinearBackend {
     fn pa(&self, va: VirtAddr) -> Option<PhysAddr> {
         let delta = va.checked_sub_addr(self.start)?;
         self.start_paddr.checked_add(delta)
+    }
+
+    #[cfg(all(test, feature = "rknpu"))]
+    pub(super) fn test_physical_address(&self, address: VirtAddr) -> Option<PhysAddr> {
+        self.pa(address)
     }
 
     pub const fn is_shared(&self) -> bool {
@@ -88,6 +108,56 @@ impl LinearBackend {
             None,
             ProviderPublication::Complete,
         ))
+    }
+
+    pub(crate) fn maximum_mapping_flags(&self, current: MappingFlags) -> MappingFlags {
+        #[cfg(feature = "ivshmem")]
+        {
+            let Some(access_policy) = self.access_policy else {
+                return current;
+            };
+            let permission_bits = MappingFlags::READ
+                | MappingFlags::WRITE
+                | MappingFlags::EXECUTE
+                | MappingFlags::USER;
+            let attributes = current - permission_bits;
+            let permissions = match access_policy {
+                LinearAccessPolicy::ReadOnly => MappingFlags::READ | MappingFlags::USER,
+                LinearAccessPolicy::ReadWrite => {
+                    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER
+                }
+            };
+            attributes | permissions
+        }
+        #[cfg(not(feature = "ivshmem"))]
+        {
+            current
+        }
+    }
+
+    pub(crate) fn check_mprotect_flags(&self, flags: MappingFlags) -> StarryResult {
+        #[cfg(feature = "ivshmem")]
+        {
+            if self.access_policy.is_none() {
+                return Ok(());
+            }
+            let permission_bits = MappingFlags::READ
+                | MappingFlags::WRITE
+                | MappingFlags::EXECUTE
+                | MappingFlags::USER;
+            let requested = flags & permission_bits;
+            let maximum = self.maximum_mapping_flags(MappingFlags::empty());
+            if maximum.contains(requested) {
+                Ok(())
+            } else {
+                Err(StarryError::PermissionDenied)
+            }
+        }
+        #[cfg(not(feature = "ivshmem"))]
+        {
+            let _ = flags;
+            Ok(())
+        }
     }
 }
 
@@ -131,29 +201,42 @@ impl MappingExecution for LinearBackend {
         mapped
             .try_reserve(page_count)
             .map_err(|_| StarryError::NoMemory)?;
+        let rollback_context = MappingMutationContext::for_rollback(page_count)?;
         for va in pages_in(range, PAGE_SIZE_4K)? {
             let pa = self.pa(va).ok_or(StarryError::InvalidInput)?;
             if let Err(error) = pt.map_page(va, pa, PAGE_SIZE_4K, flags) {
-                for old_va in mapped.into_iter().rev() {
-                    let _ = pt.unmap_page(old_va);
-                }
+                let _ = rollback_live_mapped_pages(
+                    pt,
+                    mapped.into_iter().rev(),
+                    range,
+                    rollback_context,
+                );
                 return Err(error.into());
             }
-            mapped.push(va);
+            mapped.push((va, pa, PAGE_SIZE_4K));
         }
         materialization.set_satisfied_pages(page_count);
         Ok(materialization)
     }
 
-    fn unmap(&self, range: VirtAddrRange, pt: &mut PageTable) -> StarryResult {
+    fn unmap(
+        &self,
+        range: VirtAddrRange,
+        context: &mut super::MappingMutationContext,
+        pt: &mut PageTable,
+    ) -> StarryResult {
         let pa_start = self.pa(range.start).ok_or(StarryError::InvalidInput)?;
         let pa_range = ax_memory_addr::PhysAddrRange::try_from_start_size(pa_start, range.size())
             .ok_or(StarryError::InvalidInput)?;
         debug!("Linear::unmap: {range:?} -> {pa_range:?}");
         for (vaddr, expected_size) in occupied_leaf_ranges(range, pt)? {
-            match pt.unmap_page(vaddr) {
-                Ok((_, _, page_size)) if page_size == expected_size => {}
-                Ok(_) => return Err(StarryError::BadState),
+            match pt.unmap_page_deferred(vaddr) {
+                Ok((_, _, page_size, deferred)) => {
+                    context.record_unmap(deferred);
+                    if page_size != expected_size {
+                        return Err(StarryError::BadState);
+                    }
+                }
                 Err(PagingError::NotMapped) => {}
                 Err(err) => return Err(err.into()),
             }
@@ -191,6 +274,8 @@ impl MappingExecution for LinearBackend {
             shared: self.shared,
             page_objects: self.page_objects.clone(),
             anchor: self.anchor.clone(),
+            #[cfg(feature = "ivshmem")]
+            access_policy: self.access_policy,
         }))
     }
 
@@ -224,6 +309,8 @@ impl MappingOperation {
             shared,
             page_objects: Arc::new(Mutex::new(BTreeMap::new())),
             anchor: None,
+            #[cfg(feature = "ivshmem")]
+            access_policy: None,
         })
     }
 
@@ -240,6 +327,44 @@ impl MappingOperation {
             shared,
             page_objects: Arc::new(Mutex::new(BTreeMap::new())),
             anchor: Some(anchor),
+            #[cfg(feature = "ivshmem")]
+            access_policy: None,
+        })
+    }
+
+    #[cfg(feature = "ivshmem")]
+    pub(crate) fn new_linear_anchored_device_read_only(
+        start: VirtAddr,
+        start_paddr: PhysAddr,
+        shared: bool,
+        anchor: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Self {
+        Self::from_linear(LinearBackend {
+            start,
+            start_paddr,
+            mapping_id: allocate_mapping_id(),
+            shared,
+            page_objects: Arc::new(Mutex::new(BTreeMap::new())),
+            anchor: Some(anchor),
+            access_policy: Some(LinearAccessPolicy::ReadOnly),
+        })
+    }
+
+    #[cfg(feature = "ivshmem")]
+    pub(crate) fn new_linear_anchored_device_read_write(
+        start: VirtAddr,
+        start_paddr: PhysAddr,
+        shared: bool,
+        anchor: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Self {
+        Self::from_linear(LinearBackend {
+            start,
+            start_paddr,
+            mapping_id: allocate_mapping_id(),
+            shared,
+            page_objects: Arc::new(Mutex::new(BTreeMap::new())),
+            anchor: Some(anchor),
+            access_policy: Some(LinearAccessPolicy::ReadWrite),
         })
     }
 }

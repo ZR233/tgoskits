@@ -8,10 +8,12 @@ pub use crate::{
         ExitPermit, commit_current_exit, exit_current_thread, prepare_current_exit,
         yield_current_cpu,
     },
-    sync::wait_queue::{sleep, sleep_until},
-    thread::current::park::{
-        CurrentParkDisposition, CurrentParkResume, CurrentParkStart, PreparedCurrentPark,
-        begin_current_park,
+    thread::{
+        current::park::{
+            CurrentParkDisposition, CurrentParkPublication, CurrentParkResume, CurrentParkStart,
+            PreparedCurrentPark, begin_current_park, begin_current_park_with_preempt_guard,
+        },
+        execution::exit_current,
     },
 };
 use crate::{
@@ -114,16 +116,52 @@ pub fn validate_blocking_context() -> Result<(), TaskError> {
     acquire_blocking_permit().map(|_| ())
 }
 
+/// RT-lock contention may schedule inside another RT critical section.
+pub(crate) fn validate_rt_lock_context() -> Result<(), TaskError> {
+    validate_schedule_context(RuntimeScheduleOrigin::Block)
+}
+
+pub(crate) fn validate_sleeping_lock_context() -> Result<(), TaskError> {
+    if crate::runtime::task_runtime::in_hard_irq() || current_thread_core_arc()?.holds_rt_lock() {
+        return Err(TaskError::UnsafeContext);
+    }
+    Ok(())
+}
+
 /// One validated opportunity to publish a blocking handshake.
 pub(crate) struct BlockingPermit {
     _not_send: PhantomData<*mut ()>,
 }
 
 pub(crate) fn acquire_blocking_permit() -> Result<BlockingPermit, TaskError> {
-    validate_schedule_context(RuntimeScheduleOrigin::Block)?;
+    let current = validate_park_context()?;
+    if matches!(
+        current.base_policy_snapshot(),
+        crate::sched::SchedulePolicy::KernelStop
+    ) {
+        return Err(TaskError::UnsafeContext);
+    }
     Ok(BlockingPermit {
         _not_send: PhantomData,
     })
+}
+
+/// A fixed worker may idle on its own event even under KernelStop. No
+/// resource, PI donation or shared wait queue is involved in this park.
+pub(crate) fn acquire_worker_park_permit() -> Result<BlockingPermit, TaskError> {
+    validate_park_context()?;
+    Ok(BlockingPermit {
+        _not_send: PhantomData,
+    })
+}
+
+fn validate_park_context() -> Result<Arc<ThreadCore>, TaskError> {
+    validate_schedule_context(RuntimeScheduleOrigin::Block)?;
+    let current = current_thread_core_arc()?;
+    if current.holds_rt_lock() && !current.in_rt_lock_wait() {
+        return Err(TaskError::UnsafeContext);
+    }
+    Ok(current)
 }
 
 /// Returns the opaque extension of the calling scheduler thread.
@@ -175,3 +213,5 @@ pub fn set_current_thread_affinity(affinity: CpuSet) -> Result<(), TaskError> {
     Ok(())
 }
 pub(crate) mod park;
+mod sleep;
+pub use sleep::{sleep, sleep_until, try_sleep_until};

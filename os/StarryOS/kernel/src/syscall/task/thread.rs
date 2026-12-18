@@ -1,25 +1,22 @@
-use crate::{
-    StarryError, StarryResult,
-    task::{PidView, UserTaskRef},
-};
+use crate::task::{PidView, UserTaskRef};
 
+// Keep the PID as a scalar return value so the kret example can observe it.
 #[inline(never)]
-pub fn sys_getpid(current: &UserTaskRef) -> StarryResult<isize> {
-    Ok(current
+pub fn sys_getpid(current: &UserTaskRef) -> isize {
+    current
         .as_thread()
         .proc_data
         .identity()
         .active_number()
-        .get() as isize)
+        .get() as isize
 }
 
 pub fn sys_getppid(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
-    let parent = current
-        .as_thread()
-        .proc_data
-        .proc
-        .parent()
-        .ok_or(StarryError::NoSuchProcess)?;
+    // Global init has no userspace parent. A parent outside the caller's PID
+    // namespace is likewise represented by zero, not an error.
+    let Some(parent) = current.as_thread().proc_data.proc.parent() else {
+        return Ok(0);
+    };
     Ok(PidView::new(current.as_thread().active_pid_namespace())
         .visible_process_number(&parent.identity())
         .map_or(0, |pid| pid.get() as isize))
@@ -95,13 +92,13 @@ pub fn sys_set_tid_address(
 #[cfg(target_arch = "x86_64")]
 pub fn sys_arch_prctl(
     current: &crate::task::UserTaskRef,
-    uctx: &mut ax_runtime::hal::cpu::uspace::UserContext,
+    uctx: &mut ax_runtime::hal::cpu::user::UserContext,
     code: i32,
     addr: usize,
 ) -> crate::StarryResult<isize> {
     use crate::mm::VmMutPtr;
 
-    let code = ArchPrctlCode::try_from(code).map_err(|_| StarryError::InvalidInput)?;
+    let code = ArchPrctlCode::try_from(code).map_err(|_| crate::StarryError::InvalidInput)?;
     debug!("sys_arch_prctl: code = {code:?}, addr = {addr:#x}");
 
     match code {

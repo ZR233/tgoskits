@@ -1,6 +1,6 @@
 [package]
 name = "ax-driver"
-version = "0.14.0"
+version = "0.18.1"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -15,10 +15,18 @@ default = []
 host-test = ["ax-sync?/host-test"]
 
 pci = ["dep:ax-sync", "dep:pcie", "dep:rdif-msi", "dep:rdif-pcie"]
+ivshmem-pci = ["pci"]
+arm-smmu-v3 = ["pci", "dep:arm-smmu-v3", "dep:rdif-iommu", "dep:ax-memory-addr"]
+iommu-dma-test = ["arm-smmu-v3"]
 
 block = ["dep:ax-sync", "dep:rdif-block"]
 net = ["dep:ax-sync", "dep:rd-net"]
-display = ["dep:rdif-display"]
+audio = ["dep:rdif-audio"]
+intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
+sg200x-audio = ["audio", "dep:sg200x-audio"]
+virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd"]
+display = ["dep:rdif-display", "dep:rdif-gpu"]
+gpu = ["display"]
 input = ["dep:rdif-input"]
 vsock = ["dep:rdif-vsock"]
 rtc = []
@@ -26,8 +34,9 @@ pinctrl = ["dep:rdif-pinctrl", "rdif-pinctrl/fdt"]
 
 virtio-core = ["dep:ax-alloc", "dep:virtio-drivers", "virtio-drivers/alloc"]
 virtio = ["virtio-core"]
-virtio-net = ["net", "virtio", "pci", "dep:ax-sync"]
-virtio-gpu = ["display", "virtio", "pci"]
+virtio-blk = ["block", "virtio", "dep:bitflags"]
+virtio-net = ["net", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
+virtio-gpu = ["gpu", "virtio", "pci", "dep:virtio-gpu", "virtio-gpu/rdif", "dep:ax-sync", "dep:zerocopy"]
 virtio-input = ["input", "virtio", "pci"]
 virtio-socket = ["vsock", "virtio", "pci", "dep:bitflags", "dep:zerocopy"]
 
@@ -39,6 +48,7 @@ nvme = ["block", "pci", "dep:nvme-driver"]
 fxmac = ["net", "dep:fxmac_rs"]
 intel-net = ["net", "pci", "dep:eth-intel"]
 realtek-rtl8125 = ["net", "pci", "dep:realtek-rtl8125"]
+motorcomm-yt6801 = ["net", "pci", "dep:motorcomm-yt6801"]
 aic8800-wifi = [
     "net",
     "dep:aic8800",
@@ -66,6 +76,7 @@ rockchip-sdhci = [
     "rockchip-pm",
     "rockchip-soc",
     "dep:ax-sync",
+    "dep:cqhci-host",
     "dep:rdif-clk",
     "dep:sdhci-host",
     "dep:sdmmc-protocol",
@@ -116,7 +127,9 @@ starfive-soc = [
     "dep:rdif-reset",
     "dep:tock-registers",
 ]
-rk3588-pwm = [
+pwm = [
+    "dep:sg200x-pwm",
+    "dep:cv181x-clock",
     "rockchip-soc",
     "dep:rdif-pwm",
     "dep:rockchip-pwm",
@@ -134,26 +147,36 @@ rockchip-soc = [
     "dep:rdif-reset",
     "dep:rockchip-soc",
 ]
-# RK3588 fixed-OPP-at-boot CPU DVFS (voltage-free rung): raises the CPU cluster
-# clocks via the SCMI seam at probe time. Board-only policy; keep it opt-in.
+# RK3588 CPU DVFS hardware driver and shared RDIF registration.
 rk3588-cpufreq = [
     "rockchip-soc",
     "dep:arm-scmi-rs",
+    "dep:ax-lazyinit",
+    "dep:rdif-cpufreq",
+    "dep:smccc",
 ]
+# Test-only additive thermal constraints; real TSADC faults and limits still win.
+rk3588-cpufreq-thermal-test = ["rk3588-cpufreq"]
 rockchip-pm = ["rockchip-soc", "dep:rdif-power", "dep:rockchip-pm"]
 list-pci-devices = ["pci"]
 pci-list-devices = ["list-pci-devices"]
 
 [dependencies]
+rdif-audio = { workspace = true, optional = true }
+intel-hda = { workspace = true, optional = true }
+sg200x-pwm = { workspace = true, optional = true }
+cv181x-clock = { workspace = true, optional = true }
 aic8800 = { workspace = true, optional = true }
 ahci-driver = { workspace = true, optional = true }
-anyhow = { workspace = true }
 arm-scmi-rs = { workspace = true, optional = true }
+smccc = { version = "0.2", optional = true }
+ax-lazyinit = { workspace = true, optional = true }
 ax-alloc = { workspace = true, optional = true }
 ax-sync = { workspace = true, optional = true }
 axklib.workspace = true
 bitflags = { workspace = true, optional = true }
 crab-usb = { workspace = true, optional = true }
+cqhci-host = { workspace = true, optional = true }
 cv181x-sdhci = { workspace = true, optional = true }
 dma-api.workspace = true
 dwmmc-host = { workspace = true, optional = true }
@@ -171,18 +194,24 @@ phytium-mci-host = { workspace = true, optional = true }
 rd-net = { workspace = true, optional = true }
 rdif-block = { workspace = true, optional = true }
 rdif-clk = { workspace = true, optional = true }
+rdif-cpufreq = { workspace = true, optional = true }
 rdif-display = { workspace = true, optional = true }
+rdif-gpu = { workspace = true, optional = true }
 rdif-input = { workspace = true, optional = true }
 rdif-serial = { workspace = true, optional = true }
 rdif-intc.workspace = true
 rdif-msi = { workspace = true, optional = true }
 rdif-pcie = { workspace = true, optional = true }
+rdif-iommu = { workspace = true, optional = true }
+arm-smmu-v3 = { workspace = true, optional = true }
+ax-memory-addr = { workspace = true, optional = true }
 rdif-pinctrl = { workspace = true, optional = true }
 rdif-power = { workspace = true, optional = true }
 rdif-pwm = { workspace = true, optional = true }
 rdif-reset = { workspace = true, optional = true }
 rdif-vsock = { workspace = true, optional = true }
 realtek-rtl8125 = { workspace = true, optional = true }
+motorcomm-yt6801 = { workspace = true, optional = true }
 rdrive.workspace = true
 rdrive-macros.workspace = true
 rk3588-pci = { workspace = true, optional = true }
@@ -195,16 +224,20 @@ rockchip-soc = { workspace = true, optional = true }
 sdhci-host = { workspace = true, optional = true }
 sdmmc-host = { workspace = true, optional = true }
 sdmmc-protocol = { workspace = true, default-features = false, optional = true }
+sg200x-audio = { workspace = true, optional = true }
 sg200x-bsp = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
 some-serial = { workspace = true, optional = true }
 starfive-jh7110-dwmmc = { workspace = true, optional = true }
 tock-registers = { workspace = true, optional = true }
 thiserror.workspace = true
+virtio-gpu = { workspace = true, optional = true }
 virtio-drivers = { workspace = true, optional = true }
+virtio-snd = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 
 [dev-dependencies]
+ax-crate-interface.workspace = true
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]

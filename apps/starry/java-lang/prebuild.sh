@@ -127,6 +127,11 @@ ensure_host_tools() {
     command -v resize2fs >/dev/null 2>&1 || missing+=(e2fsprogs)
     command -v e2fsck    >/dev/null 2>&1 || missing+=(e2fsprogs)
     if [[ ${#missing[@]} -gt 0 ]]; then
+        if [[ "${TGOSKITS_PREBUILT_CONTAINER:-}" = 1 ]]; then
+            echo "error: missing host dependencies in prepared container: ${missing[*]}" >&2
+            exit 1
+        fi
+
         if command -v apt-get >/dev/null 2>&1; then
             echo "prebuild: installing host tools: ${missing[*]}"
             apt-get update && apt-get install -y --no-install-recommends "${missing[@]}"
@@ -294,9 +299,9 @@ stage_test_sources() {
     install -m0644 "$PROG/BackCompat.java"     "$d/"
     install -m0644 "$PROG/java-cli-core.sh"    "$d/"
     install -m0644 "$PROG/java-toolchain-carpet.sh" "$d/"
-    # Stage the on-target gate script (invoked as the ENTIRE shell_init_cmd). Keeping the gate
+    # Stage the on-target gate script (invoked as the entire shell-check step command). Keeping the gate
     # in a staged script — not inline in the toml — avoids the harness false-positive where the
-    # echoed shell_init_cmd text containing `echo "TEST PASSED"` self-matches success_regex
+    # echoed step command text containing `echo "TEST PASSED"` self-matches success_regex
     # (FIX1), and carries the per-arch honest SKIP logic for JDKs that can't run on rv/loong
     # (FIX2). One script serves all 4 arches (it detects the arch + JDK set at run time).
     install -Dm0755 "$PROG/run-java.sh" "$overlay_dir/usr/bin/run-java.sh"

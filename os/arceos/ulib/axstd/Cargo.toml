@@ -1,6 +1,6 @@
 [package]
 name = "ax-std"
-version = "0.6.1"
+version = "0.7.5"
 repository = "https://github.com/rcore-os/tgoskits"
 edition.workspace = true
 authors = [
@@ -24,6 +24,8 @@ default = ["alloc", "tls", "fd"]
 # Baseline required by every ArceOS Rust application. Applications enable this
 # through their own `arceos` feature instead of axbuild completing it at runtime.
 arceos = ["paging", "std-compat", "smp"]
+efi = ["ax-runtime/efi"]
+efi-handoff = ["ax-runtime/efi-handoff"]
 
 # Host-side implementations for OS-specific ArceOS capabilities.
 host-test = [
@@ -45,10 +47,10 @@ fp-simd = ["ax-hal/fp-simd", "ax-runtime/fp-simd"]
 # User space support
 # Enable userspace support without kernel TLS, including when `tls` is enabled.
 # User-space TLS remains available through the userspace context APIs.
-uspace = ["ax-runtime/uspace"]
+uspace = ["paging", "ax-runtime/uspace"]
 
 # Hypervisor support
-hv = ["ax-hal/hv"]
+hv = ["paging", "ax-hal/hv", "fp-simd"]
 
 # Inter-processor interrupts
 ipi = ["ax-api/ipi", "ax-runtime/ipi"]
@@ -65,17 +67,15 @@ tls = ["ax-runtime/tls"]
 # Scheduler configuration
 lockdep = ["ax-posix-api/lockdep", "ax-runtime/lockdep"]
 qperf-metrics = ["ax-runtime/qperf-metrics"]
+rt-trace = ["ax-runtime/rt-trace"]
 task-ext = []
 tracepoint-hooks = []
-stack-guard-page = ["ax-runtime/stack-guard-page"]
-stack-protector = ["ax-runtime/stack-protector"]
 
 # File system
 fs = [
     "ax-api/fs",
     "ax-posix-api/fs",
     "ax-runtime/fs",
-    "ax-driver/nvme",
     "fd",
 ]
 ext4fs = ["fs", "ax-runtime/ext4fs"]
@@ -121,7 +121,6 @@ usb = ["ax-driver/usb"]
 rtc = ["ax-runtime/rtc"]
 # Backtrace
 backtrace = ["axbacktrace/alloc"]
-dwarf = ["axbacktrace/dwarf"]
 
 [dependencies]
 ax-api.workspace = true

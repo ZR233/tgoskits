@@ -4,7 +4,6 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use ax_alloc::{UsageKind, global_allocator};
 use ax_fs_ng::{file::CachedFileIdentity, vfs::CachedFile};
@@ -12,21 +11,22 @@ use ax_memory_addr::{DynPageIter, MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, 
 use ax_memory_set::MappingBackend;
 use ax_runtime::hal::{
     mem::{phys_to_virt, virt_to_phys},
-    paging::{MappingFlags, PageTable},
+    paging::{DeferredPageTableFrames, MappingFlags, PageTable, PageTableEntry},
 };
-use scope_local::scope_local;
 
 use crate::{StarryError, StarryResult};
 
 mod cow;
 mod file;
+mod frame_zero;
 mod linear;
 mod shared;
+mod zero;
 
 pub use self::shared::SharedMemoryObject;
 pub use super::accounting::RssKind;
 use super::{
-    AddressSpaceId,
+    AddressSpaceId, MmPin,
     vma::{MappingId, VmaDescriptor},
 };
 
@@ -46,39 +46,211 @@ fn mincore_file_visible(location: &axfs_ng_vfs::Location, cred: &crate::task::Cr
         })
 }
 
-scope_local! {
-    static DEFER_TLB_RETIRE: AtomicUsize = AtomicUsize::new(0);
-}
-
-/// Marks one backend-unmap scope as owned by an outer address-space receipt.
+/// Intermediate page-table frames detached by one logical mapping mutation.
 ///
-/// The guard is scope-local rather than global: another CPU or a nested
-/// rollback must never inherit a decision to skip its immediate invalidation.
-/// The outer caller has already reserved and retained every affected mapping
-/// owner before entering this scope.
-pub(crate) struct DeferredTlbRetireGuard {
-    previous: usize,
-    _not_send: core::marker::PhantomData<*mut ()>,
+/// Capacity is reserved before the first PTE is changed. One leaf removal can
+/// return at most one token, even when that token owns multiple intermediate
+/// frames, and can defer at most one backend owner. Therefore the number of
+/// affected leaves is an upper bound for both vectors. New mutation paths must
+/// preserve that reservation rule.
+///
+/// The address-space owner then either attaches this context to a published
+/// TLB receipt or reclaims it after a separate quiescence/shootdown proof.
+pub(super) struct MappingMutationContext {
+    deferred_page_tables: Vec<DeferredPageTableFrames>,
+    rollback_cleanups: Vec<RollbackCleanup>,
+    backend_owners_deferred: bool,
+    pte_changed: bool,
 }
 
-impl DeferredTlbRetireGuard {
-    pub(crate) fn enter() -> Self {
-        let previous = DEFER_TLB_RETIRE.with(|state| state.swap(1, Ordering::AcqRel));
-        Self {
-            previous,
-            _not_send: core::marker::PhantomData,
+enum RollbackCleanup {
+    Cow(cow::CowRollbackOwner),
+    File(file::FileRollbackOwner),
+}
+
+impl RollbackCleanup {
+    fn complete(self) -> StarryResult {
+        match self {
+            Self::Cow(owner) => owner.complete(),
+            Self::File(owner) => owner.complete(),
         }
     }
 }
 
-impl Drop for DeferredTlbRetireGuard {
-    fn drop(&mut self) {
-        DEFER_TLB_RETIRE.with(|state| state.store(self.previous, Ordering::Release));
+impl MappingMutationContext {
+    fn with_capacity(capacity: usize, backend_owners_deferred: bool) -> StarryResult<Self> {
+        let mut deferred_page_tables = Vec::new();
+        deferred_page_tables
+            .try_reserve(capacity)
+            .map_err(|_| StarryError::NoMemory)?;
+        let mut rollback_cleanups = Vec::new();
+        if !backend_owners_deferred {
+            rollback_cleanups
+                .try_reserve(capacity)
+                .map_err(|_| StarryError::NoMemory)?;
+        }
+        Ok(Self {
+            deferred_page_tables,
+            rollback_cleanups,
+            backend_owners_deferred,
+            pte_changed: false,
+        })
+    }
+
+    pub(super) fn for_published_mutation(capacity: usize) -> StarryResult<Self> {
+        Self::with_capacity(capacity, true)
+    }
+
+    pub(super) fn for_rollback(capacity: usize) -> StarryResult<Self> {
+        Self::with_capacity(capacity, false)
+    }
+
+    pub(super) const fn backend_owners_deferred(&self) -> bool {
+        self.backend_owners_deferred
+    }
+
+    pub(super) fn record_unmap(&mut self, tables: DeferredPageTableFrames) {
+        self.pte_changed = true;
+        if tables.is_empty() {
+            return;
+        }
+        let slot_reserved = self.deferred_page_tables.len() < self.deferred_page_tables.capacity();
+        debug_assert!(
+            slot_reserved,
+            "page-table reclaim ownership must be reserved before PTE mutation"
+        );
+        if !slot_reserved && let Err(error) = self.deferred_page_tables.try_reserve(1) {
+            warn!(
+                "cannot retain detached page-table ownership after PTE mutation; leaking the \
+                 frames: {error}"
+            );
+            core::mem::forget(tables);
+            return;
+        }
+        self.deferred_page_tables.push(tables);
+    }
+
+    pub(in crate::mm::aspace::backend) fn defer_cow_cleanup(
+        &mut self,
+        owner: cow::CowRollbackOwner,
+    ) {
+        debug_assert!(!self.backend_owners_deferred);
+        self.defer_rollback_cleanup(RollbackCleanup::Cow(owner));
+    }
+
+    pub(in crate::mm::aspace::backend) fn defer_file_cleanup(
+        &mut self,
+        owner: file::FileRollbackOwner,
+    ) {
+        debug_assert!(!self.backend_owners_deferred);
+        self.defer_rollback_cleanup(RollbackCleanup::File(owner));
+    }
+
+    fn defer_rollback_cleanup(&mut self, cleanup: RollbackCleanup) {
+        let slot_reserved = self.rollback_cleanups.len() < self.rollback_cleanups.capacity();
+        debug_assert!(
+            slot_reserved,
+            "backend rollback ownership must be reserved before PTE mutation"
+        );
+        if !slot_reserved && let Err(error) = self.rollback_cleanups.try_reserve(1) {
+            warn!(
+                "cannot retain backend rollback ownership after PTE mutation; leaking the owner: \
+                 {error}"
+            );
+            core::mem::forget(cleanup);
+            return;
+        }
+        self.rollback_cleanups.push(cleanup);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.deferred_page_tables.is_empty()
+    }
+
+    pub(super) const fn pte_changed(&self) -> bool {
+        self.pte_changed
+    }
+
+    pub(super) fn into_page_tables(mut self) -> Vec<DeferredPageTableFrames> {
+        debug_assert!(self.rollback_cleanups.is_empty());
+        core::mem::take(&mut self.deferred_page_tables)
+    }
+
+    /// Reclaims every detached table after the caller proves no hardware
+    /// walker can retain the removed hierarchy.
+    ///
+    /// # Safety
+    ///
+    /// All CPUs that could use the page table must have completed a matching
+    /// invalidation, or the address space must be lifecycle-quiescent.
+    pub(super) unsafe fn reclaim(mut self) {
+        for tables in core::mem::take(&mut self.deferred_page_tables) {
+            // SAFETY: upheld by this method's caller.
+            unsafe { tables.reclaim() };
+        }
+        for cleanup in core::mem::take(&mut self.rollback_cleanups) {
+            if let Err(error) = cleanup.complete() {
+                warn!("failed to finish mapping rollback ownership: {error}");
+            }
+        }
     }
 }
 
-pub(super) fn tlb_retire_is_deferred() -> bool {
-    DEFER_TLB_RETIRE.with(|state| state.load(Ordering::Acquire) != 0)
+impl Drop for MappingMutationContext {
+    fn drop(&mut self) {
+        if self.pte_changed && !self.rollback_cleanups.is_empty() {
+            // The caller did not provide a shootdown proof. Leaking these rare
+            // failure-path owners is safer than releasing a frame still
+            // reachable through a stale translation.
+            core::mem::forget(core::mem::take(&mut self.rollback_cleanups));
+        }
+    }
+}
+
+/// Rolls back PTEs installed into a live address space.
+///
+/// The reclaim context is allocated before the first map attempt.  Cleared
+/// leaves are invalidated on every CPU before detached intermediate tables are
+/// returned to the allocator.  A failure intentionally leaks the detached
+/// tables; callers must likewise retain any backing-page owners.
+pub(super) fn rollback_live_mapped_pages<I>(
+    pt: &mut PageTable,
+    pages: I,
+    range: VirtAddrRange,
+    mut context: MappingMutationContext,
+) -> bool
+where
+    I: IntoIterator<Item = (VirtAddr, PhysAddr, usize)>,
+{
+    let mut complete = true;
+    for (vaddr, expected_paddr, expected_size) in pages {
+        match pt.unmap_page_deferred(vaddr) {
+            Ok((paddr, _, page_size, deferred)) => {
+                context.record_unmap(deferred);
+                if paddr != expected_paddr || page_size != expected_size {
+                    complete = false;
+                    warn!(
+                        "mapping rollback found {paddr:?}/{page_size:#x} instead of \
+                         {expected_paddr:?}/{expected_size:#x} at {vaddr:?}"
+                    );
+                }
+            }
+            Err(error) => {
+                complete = false;
+                warn!("mapping rollback could not unmap {vaddr:?}: {error}");
+            }
+        }
+    }
+    if !context.pte_changed() {
+        return complete;
+    }
+    if let Err(error) = crate::mm::flush_tlb_range_sync(range.start, range.size()) {
+        warn!("mapping rollback could not invalidate {range:?}: {error}");
+        return false;
+    }
+    // SAFETY: synchronous invalidation completed for the full rollback range.
+    unsafe { context.reclaim() };
+    complete
 }
 
 fn divide_page(size: usize, page_size: usize) -> usize {
@@ -94,7 +266,9 @@ pub(crate) fn alloc_frame(zeroed: bool, size: usize) -> StarryResult<PhysAddr> {
             .map_err(|_| StarryError::NoMemory)?,
     );
     if zeroed {
-        unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, size) };
+        // SAFETY: the allocator returned exclusive, aligned Normal RAM and
+        // no PTE or other owner has been published for this allocation.
+        unsafe { frame_zero::clear_owned(vaddr.as_mut_ptr(), size) };
     }
     let paddr = virt_to_phys(vaddr);
 
@@ -121,6 +295,14 @@ fn occupied_leaf_ranges(
     range: VirtAddrRange,
     pt: &PageTable,
 ) -> StarryResult<Vec<(VirtAddr, usize)>> {
+    collect_occupied_leaves(range, pt, |vaddr, page_size, _, _| (vaddr, page_size))
+}
+
+fn collect_occupied_leaves<T>(
+    range: VirtAddrRange,
+    pt: &PageTable,
+    mut collect: impl FnMut(VirtAddr, usize, PhysAddr, bool) -> T,
+) -> StarryResult<Vec<T>> {
     if range.is_empty() || !range.start.is_aligned_4k() || !range.end.is_aligned_4k() {
         return Err(StarryError::InvalidInput);
     }
@@ -146,7 +328,12 @@ fn occupied_leaf_ranges(
             return Err(StarryError::OperationNotSupported);
         }
         leaves.try_reserve(1).map_err(|_| StarryError::NoMemory)?;
-        leaves.push((entry.vaddr, leaf_size));
+        leaves.push(collect(
+            entry.vaddr,
+            leaf_size,
+            entry.pte.paddr(entry.level > 1),
+            entry.pte.present(),
+        ));
     }
     Ok(leaves)
 }
@@ -553,7 +740,12 @@ pub(super) trait MappingExecution {
     }
 
     /// Unmap a memory region.
-    fn unmap(&self, range: VirtAddrRange, pt: &mut PageTable) -> StarryResult;
+    fn unmap(
+        &self,
+        range: VirtAddrRange,
+        context: &mut MappingMutationContext,
+        pt: &mut PageTable,
+    ) -> StarryResult;
 
     /// Read-only unmap preflight. `NotMapped` is valid for lazy mappings;
     /// malformed page-table walks are rejected before any leaf is detached.
@@ -602,6 +794,7 @@ pub(super) trait MappingExecution {
     fn prepare_fault(
         &self,
         _space_id: AddressSpaceId,
+        _mm_pin: Option<&MmPin>,
         _request: PopulateRequest,
         _flags: MappingFlags,
         _access_flags: MappingFlags,
@@ -650,6 +843,15 @@ pub(super) trait MappingExecution {
 #[derive(Clone)]
 pub struct MappingOperation {
     kind: MappingOperationKind,
+    // VMA fragments and rollback snapshots within one MM share this slot.
+    // File/cache executors can outlive the VMA and own neither lease.
+    file_use: Option<Arc<crate::sync::Mutex<MappingFileUse>>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct MappingFileUse {
+    mount: Option<Arc<axfs_ng_vfs::MountUseGuard>>,
+    writer: Option<Arc<ax_fs_ng::file::WriteAccess>>,
 }
 
 #[derive(Clone)]
@@ -750,6 +952,32 @@ impl SharedFileMappingLease {
     }
 }
 
+/// Narrow, owned page-cache prefetch capability that may cross the VMA
+/// publication lock for `madvise(MADV_WILLNEED)` without retaining a general
+/// mapping executor.
+#[derive(Clone)]
+pub(crate) struct CachedFilePrefetchLease {
+    cache: CachedFile,
+    start_pn: u32,
+    end_pn: u32,
+}
+
+impl CachedFilePrefetchLease {
+    pub(crate) fn new(cache: CachedFile, start_pn: u32, end_pn: u32) -> Option<Self> {
+        (start_pn < end_pn).then_some(Self {
+            cache,
+            start_pn,
+            end_pn,
+        })
+    }
+
+    pub(crate) fn prefetch(&self, should_stop: impl FnMut() -> bool) -> StarryResult<usize> {
+        self.cache
+            .prefetch_pages(self.start_pn, self.end_pn, should_stop)
+            .map_err(StarryError::from)
+    }
+}
+
 /// Exact materialized leaf retained by a mapping preimage.
 ///
 /// Grouping identity, PTE shape and accounting ownership prevents rollback
@@ -763,31 +991,72 @@ pub(crate) struct ResidentLeafRestore<'a> {
 }
 
 impl MappingOperation {
+    /// Retains the source open's write lease across every VMA fragment.
+    pub(crate) fn with_write_access(
+        mut self,
+        access: Option<Arc<ax_fs_ng::file::WriteAccess>>,
+    ) -> Self {
+        if let Some(access) = access {
+            self.file_use
+                .get_or_insert_with(Default::default)
+                .lock()
+                .writer = Some(access);
+        }
+        self
+    }
+
+    fn with_mount_use(mut self, mount: axfs_ng_vfs::MountUseGuard) -> Self {
+        self.file_use = Some(Arc::new(crate::sync::Mutex::new(MappingFileUse {
+            mount: Some(Arc::new(mount)),
+            writer: None,
+        })));
+        self
+    }
+
+    /// The last user releases the leases even if a backend snapshot survives.
+    /// Duplicate VMA fragments share the empty slot after the first take.
+    pub(super) fn take_file_use(&self) -> Option<MappingFileUse> {
+        let mut owner = self.file_use.as_ref()?.lock();
+        (owner.mount.is_some() || owner.writer.is_some()).then(|| core::mem::take(&mut *owner))
+    }
+
     fn from_linear(backend: linear::LinearBackend) -> Self {
         Self {
             kind: MappingOperationKind::Linear(backend),
+            file_use: None,
         }
     }
 
     fn from_cow(backend: cow::CowBackend) -> Self {
         Self {
             kind: MappingOperationKind::Cow(backend),
+            file_use: None,
         }
     }
 
     fn from_shared(backend: shared::SharedBackend) -> Self {
         Self {
             kind: MappingOperationKind::Shared(backend),
+            file_use: None,
         }
     }
 
     fn from_file(backend: file::FileBackend) -> Self {
         Self {
             kind: MappingOperationKind::File(backend),
+            file_use: None,
         }
     }
 
     /// Page granularity required by the execution policy.
+    #[cfg(all(test, feature = "rknpu"))]
+    pub(crate) fn test_linear_physical_address(&self, address: VirtAddr) -> Option<PhysAddr> {
+        match &self.kind {
+            MappingOperationKind::Linear(backend) => backend.test_physical_address(address),
+            _ => None,
+        }
+    }
+
     pub fn page_size(&self) -> usize {
         MappingExecution::page_size(self)
     }
@@ -880,6 +1149,20 @@ impl MappingOperation {
         }
     }
 
+    /// Returns a page-cache prefetch lease for cached private or shared file
+    /// mappings over `range`. Non-file mappings and uncached file handles
+    /// return `None`.
+    pub(crate) fn willneed_prefetch_lease(
+        &self,
+        range: VirtAddrRange,
+    ) -> Option<CachedFilePrefetchLease> {
+        match &self.kind {
+            MappingOperationKind::Cow(cow) => cow.willneed_prefetch_lease(range),
+            MappingOperationKind::File(file) => file.willneed_prefetch_lease(range),
+            MappingOperationKind::Shared(_) | MappingOperationKind::Linear(_) => None,
+        }
+    }
+
     pub(crate) fn shared_memory_object(&self) -> Option<Arc<SharedMemoryObject>> {
         match &self.kind {
             MappingOperationKind::Shared(backend) => Some(backend.object().clone()),
@@ -904,8 +1187,21 @@ impl MappingOperation {
         matches!(&self.kind, MappingOperationKind::Linear(_))
     }
 
+    /// Creates an independent lazy anonymous source for a wiped fork VMA.
+    pub(super) fn fork_zeroed(&self, start: VirtAddr) -> StarryResult<Self> {
+        match &self.kind {
+            MappingOperationKind::Cow(cow) if cow.is_anonymous() => Ok(cow.fork_zeroed(start)),
+            _ => Err(StarryError::InvalidInput),
+        }
+    }
+
     pub(crate) fn is_private_anonymous(&self) -> bool {
         self.supports_mremap_dontunmap()
+    }
+
+    pub(super) fn is_unnamed_base_anonymous(&self) -> bool {
+        self.file_use.is_none()
+            && matches!(&self.kind, MappingOperationKind::Cow(cow) if cow.is_unnamed_base_anonymous())
     }
 
     /// Derive the Linux `VM_MAY*`-equivalent permission envelope from the
@@ -926,13 +1222,14 @@ impl MappingOperation {
                 }
                 maximum
             }
-            MappingOperationKind::Linear(_) => current,
+            MappingOperationKind::Linear(linear) => linear.maximum_mapping_flags(current),
         }
     }
 
     pub(crate) fn check_mprotect_flags(&self, flags: MappingFlags) -> StarryResult {
         match &self.kind {
             MappingOperationKind::File(file) => file.check_flags(flags),
+            MappingOperationKind::Linear(linear) => linear.check_mprotect_flags(flags),
             _ => Ok(()),
         }
     }
@@ -976,15 +1273,51 @@ impl MappingOperation {
         MappingExecution::populate(self, space_id, request, flags, access_flags, pt)
     }
 
+    pub(super) fn prepare_swap_fault(
+        &self,
+        address: VirtAddr,
+        flags: MappingFlags,
+        stored: &super::swap::SwapPage,
+    ) -> StarryResult<FaultMaterialization> {
+        match &self.kind {
+            MappingOperationKind::Cow(backend) => {
+                backend.prepare_swap_fault(address, flags, stored)
+            }
+            _ => Err(StarryError::BadState),
+        }
+    }
+
     pub(super) fn prepare_fault(
         &self,
         space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
         preimage: FaultPteSnapshot,
     ) -> StarryResult<FaultMaterialization> {
-        MappingExecution::prepare_fault(self, space_id, request, flags, access_flags, preimage)
+        MappingExecution::prepare_fault(
+            self,
+            space_id,
+            mm_pin,
+            request,
+            flags,
+            access_flags,
+            preimage,
+        )
+    }
+
+    /// Revalidates private cache backing before the caller takes PTE locks.
+    /// Provider completion and cleanup must happen after this callback returns.
+    pub(super) fn with_current_page_backing<T, E>(
+        &self,
+        page: &super::objects::PageObject,
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        match &self.kind {
+            MappingOperationKind::Cow(cow) => cow.with_current_page_backing(page, publish),
+            _ => publish().map(Some),
+        }
     }
 
     pub(super) fn clone_map(
@@ -1001,8 +1334,13 @@ impl MappingOperation {
         MappingExecution::validate_unmap(self, range, pt)
     }
 
-    pub(crate) fn unmap_range(&self, range: VirtAddrRange, pt: &mut PageTable) -> StarryResult {
-        MappingExecution::unmap(self, range, pt)
+    pub(super) fn unmap_range(
+        &self,
+        range: VirtAddrRange,
+        context: &mut MappingMutationContext,
+        pt: &mut PageTable,
+    ) -> StarryResult {
+        MappingExecution::unmap(self, range, context, pt)
     }
 
     /// Resolve a process-shared futex against its backing object rather than
@@ -1164,12 +1502,17 @@ impl MappingOperation {
             .checked_sub(src_offset)
             .map(VirtAddr::from)
             .ok_or(StarryError::InvalidInput)?;
-        Ok(match &self.kind {
-            MappingOperationKind::Cow(cb) => Self::from_cow(cb.with_start(adjusted)),
+        let mut operation = match &self.kind {
+            MappingOperationKind::Cow(cb) => Self::from_cow(cb.with_start(adjusted)?),
             MappingOperationKind::Shared(sb) => Self::from_shared(sb.with_start(adjusted)),
+            // Linear device mappings are eager and may carry a persistent
+            // access policy. Moving them is unsupported so mremap cannot drop
+            // that policy by constructing an unrestricted backend.
             MappingOperationKind::Linear(_) => return Err(StarryError::OperationNotSupported),
             MappingOperationKind::File(fb) => Self::from_file(fb.with_start(adjusted)?),
-        })
+        };
+        operation.file_use = self.file_use.clone();
+        Ok(operation)
     }
 
     /// Adjusts the logical extent for an `mremap` destination.  The operation
@@ -1180,12 +1523,14 @@ impl MappingOperation {
         if size == 0 {
             return Err(StarryError::InvalidInput);
         }
-        Ok(match &self.kind {
+        let mut operation = match &self.kind {
             MappingOperationKind::Cow(cow) => Self::from_cow(cow.for_extent(size)?),
             MappingOperationKind::Shared(shared) => Self::from_shared(shared.with_size(size)?),
             MappingOperationKind::Linear(_) => return Err(StarryError::OperationNotSupported),
             MappingOperationKind::File(file) => Self::from_file(file.clone()),
-        })
+        };
+        operation.file_use = self.file_use.clone();
+        Ok(operation)
     }
 }
 
@@ -1251,12 +1596,25 @@ impl MappingExecution for MappingOperation {
         }
     }
 
-    fn unmap(&self, range: VirtAddrRange, pt: &mut PageTable) -> StarryResult {
+    fn unmap(
+        &self,
+        range: VirtAddrRange,
+        context: &mut MappingMutationContext,
+        pt: &mut PageTable,
+    ) -> StarryResult {
         match &self.kind {
-            MappingOperationKind::Linear(backend) => MappingExecution::unmap(backend, range, pt),
-            MappingOperationKind::Cow(backend) => MappingExecution::unmap(backend, range, pt),
-            MappingOperationKind::Shared(backend) => MappingExecution::unmap(backend, range, pt),
-            MappingOperationKind::File(backend) => MappingExecution::unmap(backend, range, pt),
+            MappingOperationKind::Linear(backend) => {
+                MappingExecution::unmap(backend, range, context, pt)
+            }
+            MappingOperationKind::Cow(backend) => {
+                MappingExecution::unmap(backend, range, context, pt)
+            }
+            MappingOperationKind::Shared(backend) => {
+                MappingExecution::unmap(backend, range, context, pt)
+            }
+            MappingOperationKind::File(backend) => {
+                MappingExecution::unmap(backend, range, context, pt)
+            }
         }
     }
 
@@ -1343,6 +1701,7 @@ impl MappingExecution for MappingOperation {
     fn prepare_fault(
         &self,
         space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
@@ -1352,6 +1711,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Linear(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1360,6 +1720,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Cow(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1368,6 +1729,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Shared(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1376,6 +1738,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::File(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1391,7 +1754,7 @@ impl MappingExecution for MappingOperation {
         old_pt: &mut PageTable,
         new_pt: &mut PageTable,
     ) -> StarryResult<(MappingOperation, PteMaterialization)> {
-        match &self.kind {
+        let (operation, materialization) = match &self.kind {
             MappingOperationKind::Linear(backend) => {
                 MappingExecution::clone_map(backend, range, flags, old_pt, new_pt)
             }
@@ -1404,16 +1767,24 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::File(backend) => {
                 MappingExecution::clone_map(backend, range, flags, old_pt, new_pt)
             }
-        }
+        }?;
+        // Fork owns an independent slot so retirement of either MM leaves
+        // the other MM's mount use and writer exclusion intact.
+        let file_use = self.file_use.as_ref().map(|owner| owner.lock().clone());
+        let mut operation = operation;
+        operation.file_use = file_use.map(|leases| Arc::new(crate::sync::Mutex::new(leases)));
+        Ok((operation, materialization))
     }
 
     fn split(&mut self, align_diff: usize) -> Option<MappingOperation> {
-        match &mut self.kind {
+        let mut operation = match &mut self.kind {
             MappingOperationKind::Linear(backend) => MappingExecution::split(backend, align_diff),
             MappingOperationKind::Cow(backend) => MappingExecution::split(backend, align_diff),
             MappingOperationKind::Shared(backend) => MappingExecution::split(backend, align_diff),
             MappingOperationKind::File(backend) => MappingExecution::split(backend, align_diff),
-        }
+        }?;
+        operation.file_use = self.file_use.clone();
+        Some(operation)
     }
 
     fn shrink_left(&mut self, shrink_size: usize) -> bool {
@@ -1489,7 +1860,31 @@ impl MappingBackend for MappingOperation {
 
     fn unmap(&self, start: VirtAddr, size: usize, _context: &mut (), pt: &mut PageTable) -> bool {
         let range = VirtAddrRange::from_start_size(start, size);
-        if let Err(err) = MappingExecution::unmap(self, range, pt) {
+        let capacity = match occupied_leaf_ranges(range, pt) {
+            Ok(leaves) => leaves.len(),
+            Err(err) => {
+                warn!("Failed to prepare area unmap: {err:?}");
+                return false;
+            }
+        };
+        let mut context = match MappingMutationContext::for_rollback(capacity) {
+            Ok(context) => context,
+            Err(err) => {
+                warn!("Failed to reserve area-unmap ownership: {err:?}");
+                return false;
+            }
+        };
+        let result = MappingExecution::unmap(self, range, &mut context, pt);
+        if context.pte_changed() {
+            if let Err(err) = crate::mm::flush_tlb_range_sync(start, size) {
+                warn!("Failed to confirm area unmap: {err:?}");
+                return false;
+            }
+            // SAFETY: synchronous invalidation completed for the complete
+            // range before MemorySet can release its backend metadata.
+            unsafe { context.reclaim() };
+        }
+        if let Err(err) = result {
             warn!("Failed to unmap area: {:?}", err);
             false
         } else {

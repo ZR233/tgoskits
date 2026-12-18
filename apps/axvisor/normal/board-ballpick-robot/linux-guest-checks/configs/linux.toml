@@ -1,0 +1,52 @@
+# Single passthrough Linux guest for the OrangePi-5-Plus board checks.
+#
+# The standard image provides the shared kernel under /guest/linux/.
+# Boot the board root directly; the standard initramfs starts a separate BusyBox shell.
+
+[base]
+id = 1
+name = "linux"
+guest_type = "passthrough"
+cpu_num = 1
+phys_cpu_ids = [0x00]
+
+[kernel]
+entry_point = 0x2_4008_0000
+kernel_load_addr = 0x2_4008_0000
+# Read the standard image kernel directly from the AxVisor host filesystem.
+kernel_path = "/guest/linux/orangepi-5-plus"
+dtb_load_addr = 0x2_4000_0000
+# This manual check boots the physical board root through storage passthrough.
+# robot-real-linux instead boots its private VirtIO image with root=/dev/vda;
+# that application's host still uses /dev/mmcblk0p2.
+# Verify the native Linux root device before using this configuration on another board.
+# pci=nomsi: physical PCI MSI/ITS assignment is not wired into the AxVM host
+# backend, so the passed-through RTL8125 NICs must use the controller's INTx
+# cascade (the device tree carries a legacy-interrupt-controller child).
+# Without it the NIC misses link-change interrupts and stays NO-CARRIER.
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off rootwait rootfstype=ext4 ignore_loglevel loglevel=8 cma=128M pci=nomsi"
+memory_regions = [
+  [0xb000_0000, 0x1000_0000, 0x7, 2],
+  [0xc000_0000, 0x3000_0000, 0x7, 2],
+  [0x2_4000_0000, 0x4000_0000, 0x7, 1],
+]
+
+[devices]
+# "/" names the root baseline explicitly: every guest-assignable device (the
+# RK3588 NPU among them), minus the PCI host bridges the baseline always strips.
+# Writing it is the same as leaving the list empty. The paths next to it are
+# appended on top, so naming the two PCIe host bridges and their PHYs hands the
+# RTL8125 NICs to the guest as well. The bridges must be named explicitly: a
+# selector that only names an endpoint below a stripped bridge is rejected,
+# because keeping that endpoint would also expose the bridge's other endpoints.
+passthrough = [
+    { path = "/" },
+    { path = "/pcie@fe180000" },
+    { path = "/pcie@fe190000" },
+    { path = "/phy@fee00000" },
+    { path = "/phy@fee20000" },
+]
+# "/" is not valid here. An empty passthrough list still keeps the baseline, so
+# a guest that keeps no physical devices needs guest_type = "virtualized"; every
+# disabled entry must name a concrete device.
+disabled = []

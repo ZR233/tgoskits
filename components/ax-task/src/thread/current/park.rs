@@ -1,5 +1,7 @@
 use alloc::sync::Arc;
 use core::num::NonZeroU64;
+#[cfg(feature = "fault-injection")]
+use core::sync::atomic::Ordering;
 
 use crate::{
     runtime::{
@@ -37,6 +39,39 @@ pub enum CurrentParkStart {
     Notified,
     /// The current thread entered `Parking` and must be committed or cancelled.
     Prepared(PreparedCurrentPark),
+}
+
+/// Owns a prepared current-thread park and the preemption exclusion needed to
+/// publish its external waiter.
+///
+/// The scheduler park and the domain waiter are one publication transaction.
+/// Callers inspect the start state through [`Self::start`], publish or
+/// cancel their domain record, release the domain lock, and then call
+/// [`Self::into_start`] to end preemption exclusion before using the park.
+#[must_use = "a current-park publication must be completed or dropped after the domain waiter is \
+              resolved"]
+pub struct CurrentParkPublication {
+    start: CurrentParkStart,
+    preempt: crate::sync::PreemptGuard,
+}
+
+impl CurrentParkPublication {
+    /// Borrows the scheduler start while keeping publication preemption-disabled.
+    pub fn start(&self) -> &CurrentParkStart {
+        &self.start
+    }
+
+    /// Releases preemption exclusion and returns the scheduler park state.
+    ///
+    /// The caller must release its external waiter lock before calling this
+    /// method. This ordering keeps the queue publication atomic with respect
+    /// to same-CPU scheduler activity without extending the guard lifetime
+    /// into the blocking commit.
+    pub fn into_start(self) -> CurrentParkStart {
+        let Self { start, preempt } = self;
+        drop(preempt);
+        start
+    }
 }
 
 /// Move-only ownership of one prepared current-thread park transaction.
@@ -92,7 +127,33 @@ impl CurrentParkResume {
     }
 }
 
+#[cfg(feature = "fault-injection")]
+static FAIL_NEXT_TIMER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "fault-injection")]
+/// Injects the next park timer-registration failure for a real-runtime test.
+pub fn fail_next_park_timer_registration() {
+    FAIL_NEXT_TIMER.store(
+        super::current_thread_id()
+            .expect("timer fault probe requires a task")
+            .as_u64(),
+        Ordering::Release,
+    );
+}
+
 impl PreparedCurrentPark {
+    pub(crate) fn from_ticket(
+        system: &'static TaskSystem,
+        thread: Arc<ThreadCore>,
+        ticket: crate::thread::ParkTicket,
+    ) -> Self {
+        Self {
+            thread,
+            ticket: Some(ticket),
+            system,
+        }
+    }
+
     /// Returns the generation-bearing scheduler identity being parked.
     pub fn thread_id(&self) -> ThreadId {
         self.thread.id()
@@ -119,6 +180,18 @@ impl PreparedCurrentPark {
             .ticket
             .as_mut()
             .expect("prepared park ticket remains owned");
+        #[cfg(feature = "fault-injection")]
+        if FAIL_NEXT_TIMER
+            .compare_exchange(
+                self.thread.id().as_u64(),
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Err(TaskError::TimerCapacity);
+        }
         arm_current_park_deadline(&self.thread, ticket, deadline)
     }
 
@@ -182,6 +255,38 @@ impl Drop for PreparedCurrentPark {
     }
 }
 
+/// Wait for a producer that already owns a direct thread wake capability.
+/// Recheck the non-blocking predicate inside Parking, so a notification that
+/// raced preparation cannot strand this generation. No object is enqueued.
+pub(crate) fn wait_for_direct_wake(
+    permit: &BlockingPermit,
+    deadline: Option<MonotonicDeadline>,
+    ready: impl Fn() -> bool,
+) -> Result<bool, TaskError> {
+    loop {
+        if ready() {
+            return Ok(false);
+        }
+        if deadline.is_some_and(|end| task_runtime::monotonic_now().reached(end)) {
+            return Ok(!ready());
+        }
+        let CurrentParkStart::Prepared(mut park) = begin_current_park_with_permit(permit)? else {
+            continue;
+        };
+        if ready() {
+            park.cancel()?;
+            return Ok(false);
+        }
+        if let Some(end) = deadline
+            && let Err(error) = park.arm_deadline(end)
+        {
+            park.cancel()?;
+            return Err(error);
+        }
+        park.commit()?;
+    }
+}
+
 /// Begins a scheduler-owned park transaction for an OS-owned waiter queue.
 ///
 /// The caller must serialize its condition check and waiter publication so a
@@ -191,6 +296,23 @@ impl Drop for PreparedCurrentPark {
 pub fn begin_current_park() -> Result<CurrentParkStart, TaskError> {
     let permit = acquire_blocking_permit()?;
     begin_current_park_with_permit(&permit)
+}
+
+/// Begins a scheduler-owned park while retaining preemption exclusion for the
+/// caller's domain-waiter publication.
+///
+/// The blocking-context check must run before the returned guard is acquired:
+/// preparing a park itself is a scheduler entry and therefore rejects an
+/// already guarded task context. The caller must keep the returned guard alive
+/// until its domain waiter has been linked or the prepared park has been
+/// cancelled. The returned publication must be finalized with
+/// [`CurrentParkPublication::into_start`] only after the domain lock is
+/// released.
+pub fn begin_current_park_with_preempt_guard() -> Result<CurrentParkPublication, TaskError> {
+    let permit = acquire_blocking_permit()?;
+    let preempt = crate::sync::PreemptGuard::new();
+    let start = begin_current_park_with_permit(&permit)?;
+    Ok(CurrentParkPublication { start, preempt })
 }
 
 pub(crate) fn begin_current_park_with_permit(
@@ -206,11 +328,9 @@ pub(crate) fn begin_current_park_with_permit(
     let prepare = system.prepare_current_park(&thread);
     match prepare? {
         ParkPrepare::Notified => Ok(CurrentParkStart::Notified),
-        ParkPrepare::Prepared(ticket) => Ok(CurrentParkStart::Prepared(PreparedCurrentPark {
-            thread,
-            ticket: Some(ticket),
-            system,
-        })),
+        ParkPrepare::Prepared(ticket) => Ok(CurrentParkStart::Prepared(
+            PreparedCurrentPark::from_ticket(system, thread, ticket),
+        )),
     }
 }
 
@@ -269,10 +389,14 @@ pub fn on_clock_event(
     let runtime_deadline = cpu.scheduler_runtime_deadline_for_rq_observation(rq_observation);
     let update = cpu
         .as_mut()
-        .next_scheduler_deadline_update_from_rq_observation(
-            rq_observation,
-            SchedulerDeadlineDerivationSource::ClockEvent,
-        )?;
+        .next_scheduler_deadline_update(SchedulerDeadlineDerivationSource::ClockEvent)?;
+    // Class ticks (including RR quantum expiration) publish logical requests
+    // while rq is owned. Fold newly immediate work into the architecture's
+    // IRQ-return preemption word as well; a sticky rq bit alone cannot make
+    // that boundary enter the scheduler.
+    if cpu.remote().needs_immediate_scheduler_work() {
+        let _self_serviced = task_runtime::publish_local_scheduler_work();
+    }
     Ok(TaskClockEventOutcome {
         slice_expired: charge.slice_expired(),
         deadline_overrun: charge.deadline_overrun(),
@@ -392,14 +516,6 @@ pub fn publish_scheduler_tick(
         });
     }
     system.publish_current_scheduler_tick_work(&cpu, stamp.thread, stamp.observed_ns, mode, tick_ns)
-}
-
-pub(crate) fn commit_current_park(
-    current: &Arc<ThreadCore>,
-    ticket: &mut crate::thread::ParkTicket,
-) -> Result<CurrentParkDisposition, TaskError> {
-    let system = runtime_task_system()?;
-    commit_current_park_with_system(system, current, ticket)
 }
 
 fn commit_current_park_with_system(

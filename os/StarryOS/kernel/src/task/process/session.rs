@@ -1,13 +1,13 @@
-use alloc::sync::{Arc, Weak};
-#[cfg(all(test, axtest))]
-use alloc::vec::Vec;
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{any::Any, fmt};
 
-#[cfg(all(test, axtest))]
-use super::ProcessGroup;
-use super::{RelationLock, SessionGroups};
+use super::{ProcessGroup, SessionGroups};
 use crate::{
     StarryResult,
+    sync::Mutex,
     task::{PidIdentity, PidRoleLease, Sid, SidNumber},
 };
 
@@ -16,8 +16,8 @@ pub struct Session {
     sid: SidNumber,
     identity: Weak<PidIdentity>,
     _role: PidRoleLease<Sid>,
-    pub(crate) process_groups: RelationLock<SessionGroups>,
-    terminal: RelationLock<Option<Arc<dyn Any + Send + Sync>>>,
+    pub(crate) process_groups: Mutex<SessionGroups>,
+    terminal: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
 }
 
 impl Session {
@@ -29,8 +29,8 @@ impl Session {
             sid,
             identity: Arc::downgrade(&identity),
             _role: role,
-            process_groups: RelationLock::new(SessionGroups::with_capacity(1)),
-            terminal: RelationLock::new(None),
+            process_groups: Mutex::new(SessionGroups::with_capacity(1)),
+            terminal: Mutex::new(None),
         });
         identity.bind_session(&session);
         Ok(session)
@@ -56,6 +56,11 @@ impl Session {
     /// The [`ProcessGroup`]s that belong to this [`Session`].
     #[cfg(all(test, axtest))]
     pub fn process_groups(&self) -> Vec<Arc<ProcessGroup>> {
+        self.process_groups_snapshot()
+    }
+
+    /// Returns a stable snapshot of the process groups in this session.
+    pub(crate) fn process_groups_snapshot(&self) -> Vec<Arc<ProcessGroup>> {
         loop {
             let group_count = self.process_groups.lock().len();
             let mut groups = Vec::with_capacity(group_count);
@@ -69,14 +74,31 @@ impl Session {
         }
     }
 
-    /// Sets the terminal for this session with a fallible terminal initializer.
-    pub fn try_set_terminal_with<E>(
+    /// Clears a terminal binding from every live process in this session.
+    pub(crate) fn clear_terminal_from_processes(&self, terminal: &Arc<dyn Any + Send + Sync>) {
+        for group in self.process_groups_snapshot() {
+            for process in group.processes() {
+                if let Some(proc_data) = process.identity().live_data() {
+                    proc_data.clear_controlling_terminal_if(terminal);
+                }
+            }
+        }
+    }
+
+    /// Acquires a terminal or accepts the session's existing matching binding.
+    ///
+    /// Ownership comparison and installation share one serialization boundary.
+    /// The initializer runs only for an unbound session and must publish its
+    /// process/TTY state before returning. Neither callback may re-enter this
+    /// session's terminal operations; notifications belong after this returns.
+    pub fn try_acquire_terminal_with<E>(
         &self,
+        matches_existing: impl FnOnce(&Arc<dyn Any + Send + Sync>) -> bool,
         terminal: impl FnOnce() -> Result<Arc<dyn Any + Send + Sync>, E>,
     ) -> Result<bool, E> {
         let mut guard = self.terminal.lock();
-        if guard.is_some() {
-            return Ok(false);
+        if let Some(existing) = guard.as_ref() {
+            return Ok(matches_existing(existing));
         }
         *guard = Some(terminal()?);
         Ok(true)
@@ -91,11 +113,6 @@ impl Session {
         } else {
             false
         }
-    }
-
-    /// Gets the terminal for this session, if it exists.
-    pub fn terminal(&self) -> Option<Arc<dyn Any + Send + Sync>> {
-        self.terminal.lock().clone()
     }
 }
 

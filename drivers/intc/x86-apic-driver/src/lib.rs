@@ -97,10 +97,18 @@ impl From<*mut u8> for VirtAddr {
 pub enum ApicError {
     /// The APIC id cannot be encoded in the 8-bit xAPIC destination field.
     #[error("APIC id {0:#x} exceeds the 8-bit xAPIC destination field")]
-    XapicDestinationOverflow(u32),
+    XapicDestinationOverflow(
+        /// APIC identifier that does not fit in the eight-bit destination field.
+        u32,
+    ),
 
-    /// The local APIC ICR stayed busy past the delivery-wait budget.
-    #[error("timed out waiting for local APIC IPI delivery")]
+    /// The xAPIC ICR delivery-status bit stayed set past the polling budget.
+    ///
+    /// This may be returned while waiting for a previous command before a new
+    /// write, or while waiting for the current command's status after writing
+    /// it. A post-write timeout does not establish that the IPI was not
+    /// delivered.
+    #[error("timed out waiting for local APIC ICR delivery status")]
     IpiDeliveryTimeout,
 
     /// The local APIC did not retain the mask bit for both local interrupt pins.
@@ -117,9 +125,15 @@ pub enum ApicError {
 
     /// The I/O APIC input pin is outside this chip's redirection table.
     #[error("I/O APIC input {0} is outside the redirection table")]
-    InvalidIoApicInput(u8),
+    InvalidIoApicInput(
+        /// Redirection-table input index that exceeded the reported entry count.
+        u8,
+    ),
 
     /// The CPU does not expose a usable local APIC.
     #[error("local APIC unsupported: {0}")]
-    ApicUnsupported(&'static str),
+    ApicUnsupported(
+        /// Static explanation of the unsupported local APIC configuration.
+        &'static str,
+    ),
 }

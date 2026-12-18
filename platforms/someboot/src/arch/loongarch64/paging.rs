@@ -3,123 +3,43 @@
 //! 参考 Linux kernel arch/loongarch/mm/tlb.c 和 arch/loongarch/include/asm/loongarch.h
 //! 实现页表寄存器初始化和相关数据类型定义。
 
-use core::arch::naked_asm;
-
-use loongArch64::register::MemoryAccessType;
-use num_align::NumAlign;
 use page_table_generic::{MapConfig, TableMeta, VirtAddr};
 
 // 导入 tock-registers 风格的页表项
 pub use super::pte::Entry;
 use crate::{
     arch::addrspace::to_phys,
-    console::print_mapping,
     consts::PAGE_SIZE,
-    mem::{__kimage_va, __va, MB, MemAttributes, PageTableInfo, PteConfig},
+    mem::{
+        __kimage_va, __va, BootMapView, BootMappingMemory, MemoryCache, MemoryDescriptor,
+        NoMapError, PageTableInfo, PteConfig,
+    },
     smp::PerCpuMeta,
 };
-
-/// 4KB 页大小的 PS 值
-#[cfg(page_size_4k)]
-const PS: usize = 0x0c;
-/// 16KB 页大小的 PS 值
-#[cfg(page_size_16k)]
-const PS: u64 = 0x0e;
 
 /// 页内偏移位数
 pub const PAGE_SHIFT: usize = PAGE_SIZE.trailing_zeros() as usize;
 
-const PWCL_VALUE: usize = 12 | (9 << 5) | (21 << 10) | (9 << 15) | (30 << 20) | (9 << 25);
-const PWCH_VALUE: usize = 39 | (9 << 6);
-
-// ============================================================================
-// 页表层级配置
-// ============================================================================
-
 /// 每个页表索引的位数 = PAGE_SHIFT - 3 (页表项为8字节)
 pub const PTE_INDEX_BITS: usize = PAGE_SHIFT - 3;
 
-/// 无效化所有 TLB 条目
+/// Invalidates the local boot translation state through the CPU owner.
 #[inline(always)]
-#[cfg_attr(axtest_coverage, coverage(off))]
 pub fn local_flush_tlb_all() {
-    unsafe {
-        core::arch::asm!("dbar 0; tlbflush", options(nomem, nostack));
-    }
+    ax_cpu::mmu::flush_tlb(None);
 }
 
-/// 无效化指定虚拟地址的 TLB 条目
+/// Invalidates the current ASID's even/odd pair, including global mappings.
 #[inline(always)]
 pub fn local_flush_tlb_page(vaddr: usize) {
-    unsafe {
-        // invtlb op=0x5 (按地址无效化, 不考虑 ASID)
-        core::arch::asm!(
-            "invtlb 0x5, $zero, {}",
-            in(reg) vaddr,
-            options(nomem, nostack)
-        );
-    }
+    ax_cpu::mmu::flush_tlb(Some(vaddr.into()));
 }
 
-// /// 无效化指定 ASID 的所有 TLB 条目
-// #[inline(always)]
-// pub fn local_flush_tlb_asid(asid: u64) {
-//     unsafe {
-//         // invtlb op=0x4 (按 ASID 无效化)
-//         core::arch::asm!(
-//             "invtlb 0x4, {}, $zero",
-//             in(reg) asid,
-//             options(nomem, nostack)
-//         );
-//     }
-// }
-
-// /// 无效化指定 ASID 和虚拟地址的 TLB 条目
-// #[inline(always)]
-// pub fn local_flush_tlb_page_asid(vaddr: usize, asid: u64) {
-//     unsafe {
-//         // invtlb op=0x6 (按地址和 ASID 无效化)
-//         core::arch::asm!(
-//             "invtlb 0x6, {}, {}",
-//             in(reg) asid,
-//             in(reg) vaddr,
-//             options(nomem, nostack)
-//         );
-//     }
-// }
-
-/// Installs the kernel page table and page-walker geometry.
-///
-/// This function is also used before a secondary CPU can address the final
-/// kernel image. Keep it self-contained and free of calls into instrumented
-/// register-access crates: coverage counters live at final kernel addresses.
 #[cfg_attr(axtest_coverage, coverage(off))]
 fn setup(root_paddr: usize) {
     assert_eq!(root_paddr & (PAGE_SIZE - 1), 0);
-    unsafe {
-        core::arch::asm!(
-            "csrrd {stlbps}, {csr_stlbps}",
-            "bstrins.d {stlbps}, {ps}, 5, 0",
-            "csrwr {root}, {csr_pgdh}",
-            "csrwr {root}, {csr_pgdl}",
-            "dbar 0",
-            "csrwr {stlbps}, {csr_stlbps}",
-            "csrwr {pwcl}, {csr_pwcl}",
-            "csrwr {pwch}, {csr_pwch}",
-            stlbps = out(reg) _,
-            ps = in(reg) PS,
-            root = in(reg) root_paddr,
-            pwcl = in(reg) PWCL_VALUE,
-            pwch = in(reg) PWCH_VALUE,
-            csr_pgdl = const 0x19,
-            csr_pgdh = const 0x1a,
-            csr_pwcl = const 0x1c,
-            csr_pwch = const 0x1d,
-            csr_stlbps = const 0x1e,
-            options(nostack),
-        );
-    }
-    local_flush_tlb_all();
+    // SAFETY: the boot owner retains its complete 4-KiB tree and executing mappings.
+    unsafe { ax_cpu::boot::install_boot_page_table(root_paddr.into()) };
 }
 
 // ============================================================================
@@ -158,40 +78,109 @@ impl TableMeta for Generic {
     }
 }
 
-pub fn relocate_kernel_to_vm_code() -> ! {
-    let k_start = crate::mem::kimage_range().start;
-    let mut table = crate::mem::mmu::new_boot_table();
-
+// Runtime RAM and MMIO use DMWs with segment-wide cache and privilege settings.
+// Per-page inventory permissions and exclusions govern software-created
+// mappings and allocation. A DMW access does not consult those page tables.
+pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
+    _map: BootMapView<'_>,
+    inputs: &crate::mem::mmu::MappingInputs<'_>,
+    mut visit: impl FnMut(crate::mem::mmu::MappingPurpose, MapConfig<PteConfig>) -> Result<(), E>,
+) -> Result<(), E> {
+    use crate::mem::mmu::MappingPurpose;
+    let excluded = inputs.excluded;
+    let kernel = inputs.kernel.clone();
     let pte = PteConfig {
         read: true,
         writable: true,
         executable: true,
-        mem_attr: MemAttributes::Normal,
+        cache: MemoryCache::Normal,
         ..Default::default()
     };
-
-    println!("Page table entry flags: {:?}", pte);
-
-    let v_start = __kimage_va(k_start);
-    let v_end = v_start as usize + crate::mem::kimage_range().len();
-    let size = v_end.align_up(2 * MB) - v_start as usize;
-
-    print_mapping("KImage", v_start as _, k_start, size);
-    println!(
-        "Mapping: vaddr={:#x}, paddr={:#x}, size={:#x}",
-        v_start as usize, k_start, size
-    );
-
-    table
-        .map(&MapConfig {
-            vaddr: VirtAddr::from_usize(v_start as usize),
-            paddr: k_start.into(),
-            size,
+    visit(
+        MappingPurpose::Memory(crate::mem::MemoryType::KImage),
+        MapConfig {
+            vaddr: VirtAddr::from_usize(inputs.kernel_va),
+            paddr: kernel.start.into(),
+            size: kernel.len(),
             pte,
             allow_huge: true,
             flush: false,
-        })
-        .unwrap();
+        },
+    )?;
+
+    if let Some(core::ops::Range { start, end }) = inputs.native_stack.clone() {
+        excluded.ensure_mappable(start..end)?;
+        visit(
+            MappingPurpose::FirmwareStack,
+            MapConfig {
+                vaddr: start.into(),
+                paddr: start.into(),
+                size: end.checked_sub(start).ok_or(NoMapError::InvalidRange)?,
+                pte: PteConfig {
+                    executable: false,
+                    ..pte
+                },
+                allow_huge: false,
+                flush: false,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn boot_mapping_inputs(
+    source: crate::source::BootSource,
+) -> Result<BootMappingInputs, NoMapError> {
+    use crate::source::BootSource;
+    if !matches!(source, BootSource::Efi) {
+        return Ok(BootMappingInputs {
+            native_stack: None,
+            reserve_low_dma: !matches!(source, BootSource::Inherited),
+        });
+    }
+    // The native EFI stack remains identity-mapped through the final jump.
+    let start = to_phys(sym_running_addr!(__cpu0_stack)) & !(PAGE_SIZE - 1);
+    let end = to_phys(sym_running_addr!(__cpu0_stack_top))
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(NoMapError::InvalidRange)?;
+    Ok(BootMappingInputs {
+        native_stack: Some(start..end),
+        reserve_low_dma: true,
+    })
+}
+
+pub(crate) struct BootMappingInputs {
+    pub(crate) native_stack: Option<core::ops::Range<usize>>,
+    reserve_low_dma: bool,
+}
+
+impl BootMappingInputs {
+    pub(crate) fn fixed_ram(&self) -> Option<core::ops::Range<usize>> {
+        self.reserve_low_dma.then_some(0..0x1000_0000)
+    }
+}
+
+pub(crate) fn reserve_fixed_resources(
+    map: &mut crate::mem::MemoryMap,
+    inputs: &BootMappingInputs,
+) -> Result<(), NoMapError> {
+    if let Some(range) = inputs.fixed_ram() {
+        // QEMU virt's low DMA RAM remains identity-addressable. Inherited
+        // handoffs already describe the previous context and backing RAM.
+        crate::mem::reserve_platform_region(
+            map,
+            MemoryDescriptor::new_with_range(range, crate::mem::MemoryType::Reserved),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn relocate_kernel_to_vm_code(memory: BootMappingMemory) -> ! {
+    let table = memory.mappings.build().unwrap_or_else(|error| {
+        crate::entry::abort_boot(format_args!(
+            "failed to build LoongArch page tables: {error}"
+        ))
+    });
 
     let tb_addr = table.root_paddr();
     crate::mem::mmu::set_boot_table(table);
@@ -218,24 +207,18 @@ pub fn relocate_kernel_to_vm_code() -> ! {
 
     println!("Setting up page table...");
 
-    println!("Enabling MMU...");
-    // 配置页大小并启用 MMU
+    println!("Enabling MMU and jumping to {v_entry:#x}, sp={v_sp:#x}");
+    // SAFETY: the boot CPU owns the console and local IRQs are masked.
+    unsafe { crate::entry::begin_mmu_switch(Ok(())) };
     setup(tb.addr);
-
-    println!("MMU enabled, jumping to {v_entry:#x}, sp={v_sp:#x}");
 
     // 在跳转到虚拟地址之前完成重定位重置
     // 这样可以避免修改正在执行的代码导致的指令缓存不一致问题
     crate::arch::relocate::reset();
 
-    // 刷新指令缓存，确保跳转后执行的是正确位置的指令
-    unsafe {
-        core::arch::asm!("ibar 0", options(nomem, nostack));
-        core::arch::asm!("dbar 0", options(nomem, nostack));
-    }
-
-    relocate_kernel(v_entry, v_sp);
-    unreachable!()
+    ax_cpu::cache::flush_icache_all();
+    // SAFETY: relocation completed and the owner retained the mapped entry/stack.
+    unsafe { ax_cpu::boot::jump_to(0, v_sp.into(), v_entry.into()) }
 }
 
 #[cfg_attr(axtest_coverage, coverage(off))]
@@ -248,40 +231,14 @@ pub fn enable_mmu_secondary(cpu_meta_paddr: usize) -> ! {
     setup(meta.boot_table_paddr);
     super::trap::init_entries_for_secondary();
 
-    let mut crmd_bits: usize;
+    // SAFETY: setup installed the retained boot tree and secondary vectors;
+    // metadata remains live through the final stack and instruction transfer.
     unsafe {
-        core::arch::asm!("csrrd {}, {}", out(reg) crmd_bits, const 0x0);
+        ax_cpu::boot::enable_paged_translation();
+        ax_cpu::boot::jump_to(
+            cpu_meta_paddr,
+            meta.stack_top_virt.into(),
+            meta.entry_virt.into(),
+        )
     }
-    crmd_bits &= !(1 << 3);
-    crmd_bits |= 1 << 4;
-    crmd_bits &= !(0b11 << 5);
-    crmd_bits |= (MemoryAccessType::CoherentCached as usize) << 5;
-    crmd_bits &= !(0b11 << 7);
-    crmd_bits |= (MemoryAccessType::CoherentCached as usize) << 7;
-    unsafe {
-        core::arch::asm!("csrwr {}, {}", in(reg) crmd_bits, const 0x0);
-    }
-    jump_to_secondary_entry(cpu_meta_paddr, meta.stack_top_virt, meta.entry_virt)
-}
-
-#[unsafe(naked)]
-extern "C" fn jump_to_secondary_entry(_arg: usize, _sp: usize, _entry: usize) -> ! {
-    naked_asm!(
-        "
-        ibar 0
-        dbar 0
-        move $sp, $a1
-        jr $a2
-        "
-    )
-}
-
-#[unsafe(naked)]
-extern "C" fn relocate_kernel(entry: usize, sp: usize) {
-    naked_asm!(
-        "
-        move $sp, $a1
-        jr $a0
-        ",
-    )
 }

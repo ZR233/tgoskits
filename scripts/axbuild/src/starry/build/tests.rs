@@ -1,244 +1,42 @@
-use std::{
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use tempfile::tempdir;
 
 use super::*;
 use crate::{
-    context::{ResolvedStarryRequest, STARRY_PACKAGE},
+    context::{ResolvedStarryRequest, STARRY_PACKAGE, WorkspaceContext},
     starry::build::LogLevel,
 };
 
-fn write_minimal_package_manifest(path: &Path, name: &str) {
-    let src_dir = path.parent().unwrap().join("src");
-    fs::create_dir_all(&src_dir).unwrap();
-    fs::write(src_dir.join("lib.rs"), "").unwrap();
-    fs::write(
-        path,
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-    )
-    .unwrap();
+fn workspace() -> WorkspaceContext {
+    WorkspaceContext::discover(None).unwrap()
 }
 
 fn request(path: PathBuf, arch: &str, target: &str) -> ResolvedStarryRequest {
-    ResolvedStarryRequest {
-        package: STARRY_PACKAGE.to_string(),
-        arch: arch.to_string(),
-        target: target.to_string(),
-        smp: None,
-        debug: false,
-        build_info_path: path,
-        build_info_override: None,
-        qemu_config: None,
-        uboot_config: None,
-    }
+    crate::starry::test_request(&path, arch, target)
 }
 
 #[test]
-fn resolve_build_info_path_uses_default_starry_location() {
-    let root = tempdir().unwrap();
-    let starry_dir = root.path().join("os/StarryOS/starryos");
-    fs::create_dir_all(&starry_dir).unwrap();
-    write_minimal_package_manifest(&starry_dir.join("Cargo.toml"), STARRY_PACKAGE);
-    fs::write(
-        root.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"os/StarryOS/starryos\"]\n",
-    )
-    .unwrap();
-    let path =
-        resolve_build_info_path(root.path(), "aarch64-unknown-none-softfloat", None).unwrap();
-
-    assert_eq!(
-        path,
-        root.path()
-            .join("tmp/axbuild/config/starryos/build-aarch64-unknown-none-softfloat.toml")
-    );
-}
-
-#[test]
-fn resolve_build_info_path_ignores_source_tree_defaults() {
-    let root = tempdir().unwrap();
-    let starry_dir = root.path().join("os/StarryOS/starryos");
-    fs::create_dir_all(&starry_dir).unwrap();
-    write_minimal_package_manifest(&starry_dir.join("Cargo.toml"), STARRY_PACKAGE);
-    fs::write(
-        root.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"os/StarryOS/starryos\"]\n",
-    )
-    .unwrap();
-    let bare = starry_dir.join("build-aarch64-unknown-none-softfloat.toml");
-    let dotted = starry_dir.join(".build-aarch64-unknown-none-softfloat.toml");
-    fs::write(&bare, "").unwrap();
-    fs::write(&dotted, "").unwrap();
-
-    let path =
-        resolve_build_info_path(root.path(), "aarch64-unknown-none-softfloat", None).unwrap();
-
-    assert_eq!(
-        path,
-        root.path()
-            .join("tmp/axbuild/config/starryos/build-aarch64-unknown-none-softfloat.toml")
-    );
-}
-
-#[test]
-fn resolve_build_info_path_prefers_explicit_path() {
-    let root = tempdir().unwrap();
-    let starry_dir = root.path().join("os/StarryOS/starryos");
-    fs::create_dir_all(&starry_dir).unwrap();
-    write_minimal_package_manifest(&starry_dir.join("Cargo.toml"), STARRY_PACKAGE);
-    fs::write(
-        root.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"os/StarryOS/starryos\"]\n",
-    )
-    .unwrap();
-    let explicit = root.path().join("custom/build.toml");
-    let path = resolve_build_info_path(root.path(), "x86_64-unknown-none", Some(explicit.clone()))
-        .unwrap();
-
-    assert_eq!(path, explicit);
-}
-
-#[test]
-fn load_build_info_writes_default_template_when_missing() {
-    let root = tempdir().unwrap();
-    let path = root.path().join(".build-target.toml");
-    let request = request(path.clone(), "aarch64", "aarch64-unknown-none-softfloat");
-
-    let build_info = load_build_info(&request).unwrap();
-
-    assert!(build_info.features.is_empty());
-    assert!(build_info.env.is_empty());
-    assert!(path.exists());
-}
-
-#[test]
-fn load_build_info_reads_existing_file() {
-    let root = tempdir().unwrap();
-    let path = root.path().join(".build-target.toml");
-    fs::write(
-        &path,
-        r#"
-log = "Info"
-features = ["net"]
-
-[env]
-HELLO = "world"
-"#,
-    )
-    .unwrap();
-
-    let request = request(path, "aarch64", "aarch64-unknown-none-softfloat");
-    let build_info = load_build_info(&request).unwrap();
-
-    assert_eq!(build_info.log, LogLevel::Info);
-    assert!(build_info.features.iter().any(|feature| feature == "net"));
-    assert_eq!(
-        build_info.env.get("HELLO").map(String::as_str),
-        Some("world")
-    );
-}
-
-#[test]
-fn load_target_from_build_config_rejects_removed_std_field() {
-    let root = tempdir().unwrap();
-    let path = root.path().join(".build-target.toml");
-    fs::write(
-        &path,
-        r#"
-std = false
-features = []
-log = "Info"
-
-"#,
-    )
-    .unwrap();
-
-    let err = load_target_from_build_config(&path).unwrap_err();
-
-    assert!(
-        err.to_string().contains("uses removed `std` field"),
-        "{err:#}"
-    );
-}
-
-#[test]
-fn load_target_from_build_config_rejects_arceos_app_c_field() {
-    let root = tempdir().unwrap();
-    let path = root.path().join(".build-target.toml");
-    fs::write(
-        &path,
-        r#"
-app-c = "c"
-features = []
-log = "Info"
-
-"#,
-    )
-    .unwrap();
-
-    let err = load_target_from_build_config(&path).unwrap_err();
-
-    assert!(
-        err.to_string().contains("uses ArceOS-only `app-c` field"),
-        "{err:#}"
-    );
-}
-
-#[test]
-fn load_target_from_plain_build_config_returns_none() {
-    let root = tempdir().unwrap();
-    let path = root.path().join(".build-target.toml");
-    fs::write(
-        &path,
-        r#"
-features = ["net"]
-log = "Info"
-"#,
-    )
-    .unwrap();
-
-    assert_eq!(load_target_from_build_config(&path).unwrap(), None);
-}
-
-#[test]
-fn load_build_info_prefers_request_override_without_writing_file() {
-    let root = tempdir().unwrap();
-    let path = root.path().join(".build-target.toml");
-    let mut request = request(path.clone(), "aarch64", "aarch64-unknown-none-softfloat");
-    request.build_info_override = Some(StarryBuildInfo {
-        log: LogLevel::Info,
-        features: vec!["net".to_string()],
-        ..default_starry_build_info()
-    });
-
-    let build_info = load_build_info(&request).unwrap();
-
-    assert_eq!(build_info.log, LogLevel::Info);
-    assert!(build_info.features.iter().any(|feature| feature == "net"));
-    assert!(!path.exists());
-}
-
-#[test]
-fn patch_starry_cargo_config_injects_required_features_and_env() {
+fn patch_starry_cargo_config_sets_environment() {
     let request = request(
         PathBuf::from("/tmp/.build.toml"),
         "aarch64",
         "aarch64-unknown-none-softfloat",
     );
-    let build_info = StarryBuildInfo {
-        env: HashMap::from([(String::from("CUSTOM"), String::from("1"))]),
+    let build_info = CommonConfig {
+        env: BTreeMap::from([(String::from("CUSTOM"), String::from("1"))]),
+        rustflags: Vec::new(),
         features: vec!["net".to_string()],
         log: LogLevel::Info,
         max_cpu_num: None,
+        ..CommonConfig::default()
     };
-    let mut cargo = build_info.into_base_cargo_config_with_log(
+    let mut cargo = crate::build::into_base_cargo_config(
+        build_info,
         STARRY_PACKAGE.to_string(),
         request.target.clone(),
         vec![],
+        request.runtime,
     );
     let metadata = crate::build::workspace_metadata().unwrap();
     patch_starry_cargo_config(&mut cargo, &request, &metadata).unwrap();
@@ -262,35 +60,33 @@ fn patch_starry_cargo_config_injects_required_features_and_env() {
 }
 
 #[test]
-fn patch_starry_cargo_config_preserves_request_package() {
-    let request = ResolvedStarryRequest {
-        package: STARRY_PACKAGE.to_string(),
-        arch: "x86_64".to_string(),
-        target: "x86_64-unknown-none".to_string(),
-        smp: None,
-        debug: false,
-        build_info_path: PathBuf::from("/tmp/.build.toml"),
-        build_info_override: None,
-        qemu_config: None,
-        uboot_config: None,
-    };
-    let build_info = default_starry_build_info();
-    let mut cargo = build_info.into_base_cargo_config_with_log(
-        "placeholder".to_string(),
-        request.target.clone(),
-        vec![],
+fn load_cargo_config_enables_target_symbolization_by_default() {
+    let mut request = request(
+        PathBuf::from("/tmp/.build.toml"),
+        "x86_64",
+        "x86_64-unknown-none",
     );
+    request.config.common = CommonConfig::default();
+    request.config.common.target = Some(request.target.clone());
+    request.runtime = ax_config::resolve_runtime(
+        request.config.common.max_cpu_num,
+        request.config.common.runtime,
+        &request.runtime_env,
+    )
+    .unwrap();
 
-    let metadata = crate::build::workspace_metadata().unwrap();
-    patch_starry_cargo_config(&mut cargo, &request, &metadata).unwrap();
+    let cargo = load_cargo_config(&request, &workspace()).unwrap();
+    let flags = cargo
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--config")
+        .map(|pair| pair[1].clone())
+        .or_else(|| cargo.env.get("CARGO_ENCODED_RUSTFLAGS").cloned())
+        .unwrap_or_default();
 
-    assert_eq!(cargo.package, STARRY_PACKAGE);
-    assert!(
-        cargo
-            .args
-            .windows(2)
-            .any(|args| { args == ["--bin", STARRY_PACKAGE] })
-    );
+    assert!(flags.contains("-Cdebuginfo=2"), "{flags}");
+    assert!(flags.contains("-Cstrip=none"), "{flags}");
+    assert!(flags.contains("-Cforce-frame-pointers=yes"), "{flags}");
 }
 
 #[test]
@@ -300,8 +96,9 @@ fn load_cargo_config_rejects_removed_dynamic_platform_feature() {
         "aarch64",
         "aarch64-unknown-none-softfloat",
     );
-    request.build_info_override = Some(StarryBuildInfo {
-        env: HashMap::new(),
+    request.config.common = CommonConfig {
+        env: BTreeMap::new(),
+        rustflags: Vec::new(),
         features: vec![
             "common".to_string(),
             "plat-dyn".to_string(),
@@ -310,9 +107,17 @@ fn load_cargo_config_rejects_removed_dynamic_platform_feature() {
         ],
         log: LogLevel::Info,
         max_cpu_num: Some(8),
-    });
+        ..CommonConfig::default()
+    };
+    request.config.common.target = Some(request.target.clone());
+    request.runtime = ax_config::resolve_runtime(
+        request.config.common.max_cpu_num,
+        request.config.common.runtime,
+        &request.runtime_env,
+    )
+    .unwrap();
 
-    let err = load_cargo_config(&request).unwrap_err();
+    let err = load_cargo_config(&request, &workspace()).unwrap_err();
 
     assert!(
         err.to_string()
@@ -322,20 +127,7 @@ fn load_cargo_config_rejects_removed_dynamic_platform_feature() {
 }
 
 #[test]
-fn uimage_generation_plan_is_absent_without_companion_its() {
-    let root = tempdir().unwrap();
-    let config = root.path().join("board/foo.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, "target = \"riscv64gc-unknown-none-elf\"\n").unwrap();
-    let elf = root.path().join("target/kernel.elf");
-
-    assert!(
-        uimage_generation_plan(&config, "riscv64", "riscv64gc-unknown-none-elf", &elf).is_none()
-    );
-}
-
-#[test]
-fn uimage_generation_plan_uses_mkimage_f_for_companion_its() {
+fn uimage_generation_plan_follows_final_file_resource_selection() {
     let root = tempdir().unwrap();
     let config = root.path().join("board/foo.toml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
@@ -346,9 +138,23 @@ fn uimage_generation_plan_uses_mkimage_f_for_companion_its() {
     )
     .unwrap();
     let elf = root.path().join("target/kernel.elf");
+    let its = root.path().join("board/foo.its");
 
-    let plan = uimage_generation_plan(&config, "riscv64", "riscv64gc-unknown-none-elf", &elf)
-        .expect("companion ITS should request uImage generation");
+    let error = crate::build::load_build_config::<StarryConfig>(&config).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("ambiguous companion ITS"),
+        "{error:#}"
+    );
+    fs::write(
+        &config,
+        "target = 'riscv64gc-unknown-none-elf'\nfit_its = 'board/foo.its'\n",
+    )
+    .unwrap();
+    let loaded: StarryConfig = crate::build::load_build_config(&config).unwrap();
+    loaded.validate().unwrap();
+    let plan = uimage_generation_plan(&loaded, root.path(), &elf)
+        .unwrap()
+        .expect("explicit ITS should request uImage generation");
 
     assert_eq!(plan.source_its, root.path().join("board/foo.its"));
     assert_eq!(
@@ -367,6 +173,36 @@ fn uimage_generation_plan_uses_mkimage_f_for_companion_its() {
             plan.rendered_its.display().to_string(),
             plan.output_uimg.display().to_string(),
         ]
+    );
+
+    let replacement = root.path().join("resources/replacement.its");
+    fs::create_dir_all(replacement.parent().unwrap()).unwrap();
+    fs::write(&replacement, "replacement template").unwrap();
+    fs::write(
+        &config,
+        "target = 'riscv64gc-unknown-none-elf'\nfit_its = 'resources/replacement.its'\n",
+    )
+    .unwrap();
+    let overridden: StarryConfig = crate::build::load_build_config(&config).unwrap();
+    let plan = uimage_generation_plan(&overridden, root.path(), &elf)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.source_its, replacement);
+    fs::remove_file(&replacement).unwrap();
+    assert!(uimage_generation_plan(&overridden, root.path(), &elf).is_err());
+
+    fs::write(
+        &config,
+        "target = 'riscv64gc-unknown-none-elf'\nunset = ['fit_its']\n",
+    )
+    .unwrap();
+    let cleared: StarryConfig = crate::build::load_build_config(&config).unwrap();
+    cleared.validate().unwrap();
+    assert!(its.exists(), "the old template remains available");
+    assert!(
+        uimage_generation_plan(&cleared, root.path(), &elf)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -402,214 +238,25 @@ fn render_uimage_its_template_replaces_build_placeholders() {
 }
 
 #[test]
-fn load_cargo_config_uses_shared_bare_target_for_dynamic_platform_request() {
-    let target = "aarch64-unknown-none-softfloat";
-    let mut request = request(PathBuf::from("/tmp/.build.toml"), "aarch64", target);
-    request.build_info_override = Some(StarryBuildInfo {
-        features: vec!["ax-driver/nvme".to_string()],
-        ..default_starry_build_info()
-    });
-
-    let cargo = load_cargo_config(&request).unwrap();
-
-    assert_eq!(cargo.target, format!("scripts/targets/bare/{target}.json"));
-    assert_eq!(cargo.env.get("AX_TARGET"), Some(&target.to_string()));
-}
-
-#[test]
-fn load_cargo_config_keeps_starry_smp_capability_for_single_or_unspecified_cpu_limits() {
-    for requested_smp in [None, Some(1)] {
-        let target = "riscv64gc-unknown-none-elf";
-        let mut request = request(PathBuf::from("/tmp/.build.toml"), "riscv64", target);
-        request.smp = requested_smp;
-        request.build_info_override = Some(default_starry_build_info());
-
-        let cargo = load_cargo_config(&request).unwrap();
-
-        assert!(cargo.features.contains(&"smp".to_string()));
-        match requested_smp {
-            Some(cpu_count) => assert_eq!(cargo.env.get("SMP"), Some(&cpu_count.to_string())),
-            None => assert!(!cargo.env.contains_key("SMP")),
-        }
-    }
-}
-
-#[test]
-fn load_cargo_config_uses_bare_no_std_pie_contract() {
-    let target = "aarch64-unknown-none-softfloat";
-    let mut request = request(PathBuf::from("/tmp/.build.toml"), "aarch64", target);
-    request.build_info_override = Some(default_starry_build_info());
-
-    let cargo = load_cargo_config(&request).unwrap();
-    let args = cargo.args.join("\n");
-
-    assert_eq!(cargo.target, format!("scripts/targets/bare/{target}.json"));
-    assert!(
-        cargo
-            .args
-            .windows(2)
-            .any(|pair| pair == ["-Z", "build-std=core,alloc"])
-    );
-    for flag in [
-        "-Crelocation-model=pic",
-        "-Clink-args=-pie",
-        "-Clink-args=--gc-sections",
-        "-Clink-args=-znorelro",
-        "-Clink-args=-znostart-stop-gc",
-        "-Clink-args=-Tlinker.x",
-        "-Clink-args=-u _head",
-    ] {
-        assert!(args.contains(flag), "missing Starry PIE rustflag {flag}");
-    }
-    assert!(cargo.extra_config.is_none());
-    assert!(cargo.pre_build_cmds.is_empty());
-    assert!(cargo.target.starts_with("scripts/targets/bare/"));
-    assert!(
-        cargo
-            .args
-            .windows(2)
-            .any(|pair| pair == ["-Z", "json-target-spec"])
-    );
-    assert_eq!(
-        cargo.env.get("CARGO_UNSTABLE_JSON_TARGET_SPEC"),
-        Some(&"true".to_string())
-    );
-    assert!(
-        cargo
-            .features
-            .iter()
-            .all(|feature| !feature.contains("std-compat"))
-    );
-}
-
-#[test]
-fn load_cargo_config_derives_to_bin_from_original_bare_target() {
-    for (arch, target, expected_to_bin) in [
-        ("x86_64", "x86_64-unknown-none", false),
-        ("loongarch64", "loongarch64-unknown-none-softfloat", false),
-        ("aarch64", "aarch64-unknown-none-softfloat", true),
-        ("riscv64", "riscv64gc-unknown-none-elf", true),
-    ] {
-        let mut request = request(PathBuf::from("/tmp/.build.toml"), arch, target);
-        request.build_info_override = Some(default_starry_build_info());
-
-        let cargo = load_cargo_config(&request).unwrap();
-        assert_eq!(cargo.target, format!("scripts/targets/bare/{target}.json"));
-        assert_eq!(cargo.env.get("AX_TARGET"), Some(&target.to_string()));
-        assert_eq!(
-            cargo.env.get("CARGO_UNSTABLE_JSON_TARGET_SPEC"),
-            Some(&"true".to_string())
-        );
-        assert_eq!(cargo.to_bin, expected_to_bin);
-    }
-}
-
-#[test]
-fn load_cargo_config_applies_arch_specific_bare_pie_flags() {
-    for (arch, target, expected_flag) in [(
-        "riscv64",
-        "riscv64gc-unknown-none-elf",
-        "-Clink-args=--no-relax",
-    )] {
-        let mut request = request(PathBuf::from("/tmp/.build.toml"), arch, target);
-        request.build_info_override = Some(default_starry_build_info());
-
-        let cargo = load_cargo_config(&request).unwrap();
-        assert!(cargo.args.join("\n").contains(expected_flag));
-    }
-}
-
-#[test]
-fn load_cargo_config_denies_warnings() {
-    let mut request = request(
-        PathBuf::from("/tmp/.build.toml"),
-        "x86_64",
-        "x86_64-unknown-none",
-    );
-    request.build_info_override = Some(default_starry_build_info());
-
-    let cargo = load_cargo_config(&request).unwrap();
-
-    assert!(cargo.args.join("\n").contains("\"-D\", \"warnings\""));
-}
-
-#[test]
 fn load_cargo_config_rejects_std_compat_for_freestanding_kernel() {
     for feature in ["std-compat", "ax-std/std-compat"] {
         let target = "x86_64-unknown-none";
         let mut request = request(PathBuf::from("/tmp/.build.toml"), "x86_64", target);
-        request.build_info_override = Some(StarryBuildInfo {
+        request.config.common = CommonConfig {
             features: vec![feature.to_string()],
-            ..default_starry_build_info()
-        });
+            ..CommonConfig::default()
+        };
+        request.config.common.target = Some(request.target.clone());
+        request.runtime = ax_config::resolve_runtime(
+            request.config.common.max_cpu_num,
+            request.config.common.runtime,
+            &request.runtime_env,
+        )
+        .unwrap();
 
-        let err = load_cargo_config(&request).unwrap_err();
+        let err = load_cargo_config(&request, &workspace()).unwrap_err();
         assert!(err.to_string().contains("freestanding no_std build"));
     }
-}
-
-#[test]
-fn resolve_build_info_path_supports_starry_subworkspace_root() {
-    let root = tempdir().unwrap();
-    let starry_dir = root.path().join("starryos");
-    fs::create_dir_all(&starry_dir).unwrap();
-    write_minimal_package_manifest(&starry_dir.join("Cargo.toml"), STARRY_PACKAGE);
-    fs::write(
-        root.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"starryos\"]\n",
-    )
-    .unwrap();
-
-    let path =
-        resolve_build_info_path(root.path(), "aarch64-unknown-none-softfloat", None).unwrap();
-
-    assert_eq!(
-        path,
-        root.path()
-            .join("tmp/axbuild/config/starryos/build-aarch64-unknown-none-softfloat.toml")
-    );
-}
-
-#[test]
-fn patch_starry_cargo_config_preserves_json_target() {
-    let request = ResolvedStarryRequest {
-        package: STARRY_PACKAGE.to_string(),
-        arch: "aarch64".to_string(),
-        target: "aarch64-unknown-none-softfloat".to_string(),
-        smp: None,
-        debug: false,
-        build_info_path: PathBuf::from(
-            "/tmp/os/StarryOS/starryos/.build-aarch64-unknown-none-softfloat.toml",
-        ),
-        build_info_override: None,
-        qemu_config: None,
-        uboot_config: None,
-    };
-    let build_info = default_starry_build_info();
-    let mut cargo = build_info.into_base_cargo_config_with_log(
-        request.package.clone(),
-        "scripts/targets/std/aarch64-unknown-linux-musl.json".to_string(),
-        vec!["-Z".to_string(), "json-target-spec".to_string()],
-    );
-
-    let metadata = crate::build::workspace_metadata().unwrap();
-    patch_starry_cargo_config(&mut cargo, &request, &metadata).unwrap();
-
-    assert_eq!(
-        cargo.target,
-        "scripts/targets/std/aarch64-unknown-linux-musl.json"
-    );
-    assert_eq!(cargo.env.get("AX_TARGET"), Some(&request.target));
-}
-
-#[test]
-fn ensure_starry_bin_arg_adds_bin_for_starryos_package() {
-    let mut args = Vec::new();
-
-    let metadata = crate::build::workspace_metadata().unwrap();
-    ensure_starry_bin_arg(&mut args, "starryos", &metadata).unwrap();
-
-    assert!(args.windows(2).any(|pair| pair == ["--bin", "starryos"]));
 }
 
 #[test]
@@ -635,6 +282,70 @@ fn riscv_image_header_rejects_legacy_sixteen_byte_entry() {
     let error = validate_riscv_image_header(&image).unwrap_err();
 
     assert!(error.to_string().contains("code1"), "{error:#}");
+}
+
+#[test]
+fn aarch64_image_header_requires_image_size_to_cover_bss_and_boot_stack() {
+    let head_addr = 0xffff_ffff_8000_0000_u64;
+    let load_end_addr = head_addr + 0x40_0000;
+    let code_end_addr = head_addr + 0x48_0000;
+    let valid = aarch64_image_fixture(code_end_addr - head_addr);
+
+    validate_aarch64_image_header(
+        &valid,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap();
+
+    let load_only = aarch64_image_fixture(load_end_addr - head_addr);
+    let err = validate_aarch64_image_header(
+        &load_only,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("__kernel_code_end - _head"),
+        "{err:#}"
+    );
+
+    let mut bad_magic = valid.clone();
+    bad_magic[0x38..0x3c].copy_from_slice(b"NOPE");
+    let err = validate_aarch64_image_header(
+        &bad_magic,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("ARM\\x64"), "{err:#}");
+
+    let err = validate_aarch64_image_header(
+        &valid,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(code_end_addr - head_addr),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("must exceed"), "{err:#}");
+}
+
+fn aarch64_image_fixture(image_size: u64) -> Vec<u8> {
+    let mut head = vec![0_u8; 0x40];
+    put_u32(&mut head, 0x00, 0xd503_201f); // nop
+    put_u32(&mut head, 0x04, 0x9400_0000); // bl kernel_entry
+    put_u64(&mut head, 0x08, 0); // text_offset
+    put_u64(&mut head, 0x10, image_size);
+    put_u64(&mut head, 0x18, 0x0a); // flags
+    head[0x38..0x3c].copy_from_slice(b"ARM\x64");
+    head
 }
 
 fn riscv_image_fixture(code0: u32, code1: u32) -> Vec<u8> {

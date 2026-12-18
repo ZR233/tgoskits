@@ -3,6 +3,7 @@
 use core::fmt::{Arguments, Result, Write};
 
 use bitflags::bitflags;
+pub use rdif_serial::SerialAddress;
 pub use rdrive::DeviceId as ConsoleDeviceId;
 
 /// Why the platform could not provide a hardware console device id.
@@ -60,6 +61,12 @@ pub trait ConsoleIf {
     /// [`ConsoleDeviceIdError::NotSpecified`].
     fn device_id() -> ConsoleDeviceIdResult;
 
+    /// Returns the hardware UART held by the early console, if any.
+    ///
+    /// This value identifies the active early hardware independently of the
+    /// runtime console selected by [`Self::device_id`].
+    fn early_serial_address() -> Option<SerialAddress>;
+
     /// Stops new low-level console accesses and drains in-flight accesses.
     fn begin_runtime_handoff() -> ConsoleHandoffResult;
 
@@ -115,7 +122,7 @@ pub fn write_text_bytes(bytes: &[u8]) {
 }
 
 /// Lock for console operations to prevent mixed output from concurrent execution
-pub static CONSOLE_LOCK: ax_sync::SpinLock<()> = ax_sync::SpinLock::new(());
+pub static CONSOLE_LOCK: ax_sync::RawSpinLock<()> = ax_sync::RawSpinLock::new(());
 
 /// Simple console print operation.
 #[macro_export]

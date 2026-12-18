@@ -43,8 +43,12 @@ mod build_info {
     include!(concat!(env!("OUT_DIR"), "/build_info.rs"));
 }
 
+mod address_space;
 pub mod boot;
 pub mod cache;
+mod cpu_diagnostics;
+#[cfg(target_arch = "x86_64")]
+mod cpu_trap_storage;
 pub mod dtb;
 pub mod mem;
 pub mod percpu;
@@ -63,9 +67,10 @@ pub mod paging;
 pub mod console {
     pub use ax_plat::console::{
         ConsoleDeviceId, ConsoleDeviceIdError, ConsoleDeviceIdResult, ConsoleHandoffError,
-        ConsoleHandoffResult, ConsoleIrqEvent, begin_runtime_handoff, commit_runtime_handoff,
-        device_id, fail_runtime_handoff_closed, handle_irq, irq_num, read_bytes,
-        rollback_runtime_handoff, set_input_irq_enabled, write_bytes, write_text_bytes,
+        ConsoleHandoffResult, ConsoleIrqEvent, SerialAddress, begin_runtime_handoff,
+        commit_runtime_handoff, device_id, early_serial_address, fail_runtime_handoff_closed,
+        handle_irq, irq_num, read_bytes, rollback_runtime_handoff, set_input_irq_enabled,
+        write_bytes, write_text_bytes,
     };
 }
 
@@ -85,7 +90,13 @@ pub mod topology {
     }
 
     #[cfg(not(any(test, feature = "host-test")))]
-    pub use ax_plat::cpu::resolve_cpu_index;
+    pub use ax_plat::cpu::{cpu_capacity, resolve_cpu_index};
+
+    /// Returns the dummy boot CPU's capacity, or `None` for an invalid index.
+    #[cfg(any(test, feature = "host-test"))]
+    pub const fn cpu_capacity(cpu_index: usize) -> Option<u16> {
+        if cpu_index == 0 { Some(1024) } else { None }
+    }
 }
 
 /// Trap handling.
@@ -101,36 +112,65 @@ pub mod trap {
 ///
 /// There are two types of context:
 ///
-/// - [`TaskContext`][ax_cpu::TaskContext]: The context of a task.
-/// - [`UserRegisters`][ax_cpu::UserRegisters]: User-owned registers saved at a trap boundary.
-/// - [`KernelTrapFrame`][ax_cpu::KernelTrapFrame]: A CPU-pinned view of a kernel trap.
+/// - [`TaskContext`][ax_cpu::context::TaskContext]: The context of a task.
+/// - [`UserRegisters`][ax_cpu::context::UserRegisters]: User-owned registers saved at a trap boundary.
+/// - [`KernelTrapFrame`][ax_cpu::context::KernelTrapFrame]: A CPU-pinned view of a kernel trap.
 pub mod context {
     pub use ax_cpu::{
-        InstalledAddressSpace, InstalledAddressSpaceMode, KernelTlsBase, KernelTrapFrame,
-        TaskContext, UserRegisters,
+        PhysAddr,
+        context::{KernelTlsBase, KernelTrapFrame, TaskContext, UserRegisters},
+        mmu::HardwareAddressSpace,
     };
+
+    pub use crate::address_space::{InstalledAddressSpace, InstalledAddressSpaceMode};
 }
 
 pub use ax_cpu as cpu;
-pub use ax_cpu::asm;
-#[cfg(feature = "uspace")]
-pub use ax_cpu::uspace;
 #[cfg(feature = "smp")]
 pub use ax_plat::init::init_later_secondary;
 pub use ax_plat::{init::init_later, platform::platform_name};
+
+core::cfg_select! {
+    all(target_arch = "aarch64", feature = "hv") => {
+        /// Kernel translation regime selected by the platform's EL2 handoff.
+        pub use ax_cpu::mmu::El2 as KernelMmu;
+    }
+    _ => {
+        /// Kernel translation regime selected by the native platform handoff.
+        pub use ax_cpu::mmu::Native as KernelMmu;
+    }
+}
+
+fn init_cpu_traps() {
+    core::cfg_select! {
+        all(target_arch = "aarch64", feature = "hv") => {
+            // SAFETY: someboot's hypervisor handoff retains non-VHE EL2,
+            // masks IRQs and installs the runtime CPU anchor before HAL init.
+            unsafe { ax_cpu::boot::El2::init_trap() };
+        }
+        target_arch = "aarch64" => {
+            // SAFETY: the normal handoff enters EL1 on the high kernel mapping
+            // with IRQs masked and the runtime CPU anchor already installed.
+            unsafe { ax_cpu::boot::El1::init_trap() };
+        }
+        _ => {
+            ax_cpu::boot::init_trap();
+        }
+    }
+}
 
 /// Initializes the platform and boot argument.
 /// This function should be called as early as possible.
 pub fn init_early(cpu_id: usize, arg: usize) {
     dtb::init(arg);
-    ax_cpu::init::init_trap();
+    init_cpu_traps();
     ax_plat::init::init_early(cpu_id, arg);
 }
 
 /// Initializes the CPU trap vector and platform early state for a secondary CPU.
 #[cfg(feature = "smp")]
 pub fn init_early_secondary(cpu_id: usize) {
-    ax_cpu::init::init_trap();
+    init_cpu_traps();
     ax_plat::init::init_early_secondary(cpu_id);
 }
 

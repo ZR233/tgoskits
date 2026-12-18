@@ -7,6 +7,8 @@ sidebar_label: "might_sleep 后续计划"
 
 本文档记录 `might_sleep` 原子上下文检查的后续增强计划，用作逐项讨论和拆分实现任务的基础。
 
+测试规范更新：下文保留原计划及已完成验证的历史记录；“新增最小回归”“每类新增判定至少一个回归”等旧建议由仓库 [test-quality](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md) 取代。后续先复用或增强完整功能验证，仅在缺少独立行为证明时新增。MS-8 的矩阵是候选故障面，不要求逐项新建 feature/case；已选定且会终止系统的预期 panic 行为仍须隔离启动，保证每项实际执行并正确传播结果。
+
 当前实现已经覆盖基础睡眠入口：调度让出、定时睡眠、任务退出、
 `WaitQueue::wait*`、`ax_runtime::task::block_on`、`ax_sync::Mutex::lock`、
 Starry 用户内存访问和 page fault slow path。核心调度入口通过
@@ -37,7 +39,7 @@ Starry 用户内存访问和 page fault slow path。核心调度入口通过
 
 - `ax_sync::Mutex::lock` 会调用 `might_sleep()`。
 - `ax_sync::Mutex::try_lock` 不调用 `might_sleep()`；它是单次 CAS，不会阻塞，语义接近 Linux `mutex_trylock`。
-- `SpinNoIrq` / `SpinNoPreempt` / `SpinRaw` / `SpinRwLock` 自身不睡眠，但持有这些锁时进入睡眠路径应被发现。
+- `SpinNoIrq` / `SpinNoPreempt` / `SpinRaw` / `RawSpinRwLock` 自身不睡眠，但持有这些锁时进入睡眠路径应被发现。
 - async future 本身不直接阻塞；ArceOS 由 `ax_runtime::task::block_on()` 接入
   核心 `LocalExecutor`，StarryOS 的 signal interruption 包装保留在
   `os/StarryOS/kernel/src/task/future.rs`。
@@ -104,12 +106,12 @@ held lock。这个信息可以用于增强 `might_sleep()` 诊断和判定。
 - `ax-sync` 的 spin / spin-rwlock 记录为 `sleep_forbidden=true`。
 - `ax-sync::Mutex` 记录为 `sleep_forbidden=false`，避免把 sleepable mutex 本身误标成 non-sleep lock。
 - `might_sleep()` 在 `lockdep` feature 下 panic 时会打印当前 held-lock snapshot。
-- 当前完成的是诊断增强；raw `SpinLock` / `SpinRwLock` 持锁睡眠的直接判定仍留给第二阶段 `non_sleep_lock_depth` 或等价状态。
+- 当前完成的是诊断增强；raw `RawSpinLock` / `RawSpinRwLock` 持锁睡眠的直接判定仍留给第二阶段 `non_sleep_lock_depth` 或等价状态。
 
 需要重点覆盖的锁：
 
-- `SpinLock::{lock, lock_irqsave, lock_raw}`
-- `SpinRwLock` 的 read/write 三种获取模式
+- `RawSpinLock::{lock, lock_irqsave, lock_raw}`
+- `RawSpinRwLock` 的 read/write 三种获取模式
 - 后续可能新增的项目内 non-sleep rwlock
 
 建议方向：
@@ -125,7 +127,7 @@ held lock。这个信息可以用于增强 `might_sleep()` 诊断和判定。
 - 第二阶段再增加可选的轻量 `non_sleep_lock_depth` 或等价状态，由 `ax-kspin`
   acquire/release 通过 capability 边界通知 task runtime。
 - 第二阶段应通过 feature 控制，避免无条件增加所有 spin lock 快路径成本。
-- 不把 `SpinRwLock` read guard 直接机械塞进 lockdep dependency stack 来解决睡眠检查。读写锁依赖检查和“持锁禁止睡眠”是相关但不同的语义，应共享诊断信息而不是强行共用同一个判定模型。
+- 不把 `RawSpinRwLock` read guard 直接机械塞进 lockdep dependency stack 来解决睡眠检查。读写锁依赖检查和“持锁禁止睡眠”是相关但不同的语义，应共享诊断信息而不是强行共用同一个判定模型。
 
 讨论点：
 
@@ -138,7 +140,7 @@ held lock。这个信息可以用于增强 `might_sleep()` 诊断和判定。
 - 持有 non-sleep lock 后调用 `might_sleep()` 能报告问题。
 - 报告能指出至少一个持有锁的 acquire 位置。
 - 不改变正常锁快路径的默认开销，或开销可通过 feature 控制。
-- 已新增 host 单测覆盖持 `SpinLock` 时 `might_sleep()` 输出 held-lock stack。
+- 已新增 host 单测覆盖持 `RawSpinLock` 时 `might_sleep()` 输出 held-lock stack。
 
 ## MS-3：改进 panic 诊断
 
@@ -320,7 +322,7 @@ Starry 用户内存访问和 page fault slow path 目前直接调用 `might_slee
 已确认方向：
 
 - 新增 ArceOS rust debug 类测试 feature，不把预期 panic 用例塞进普通通过型 suite。
-- 对“应该触发 `might_sleep()` panic”的用例，沿用 `lockdep-detect` 这类 xtask feature override：`success_regex` 匹配明确诊断文本，`fail_regex` 只匹配“未触发预期诊断”的兜底错误。
+- 对“应该触发 `might_sleep()` panic”的用例，沿用 `lockdep-detect` 这类 xtask feature override：shell-check 步骤的 `success_regex` 匹配明确诊断文本，根 `fail_regex` 只匹配“未触发预期诊断”的兜底错误。
 - 预期 panic 会终止系统，因此每个预期 panic 场景单独一个 feature/case，不放在同一个 boot 里。
 - `ax_sync::Mutex::try_lock()` 在原子上下文不触发属于通过型反例，可以放进普通 smoke case。
 - Starry user copy / `might_fault()` 回归放到 MS-4 实现之后补，不抢在核心 `might_sleep()` 判定测试之前。
@@ -329,8 +331,8 @@ Starry 用户内存访问和 page fault slow path 目前直接调用 `might_slee
 
 - IRQ handler 内调用 `ax_task::sleep()` 或 `WaitQueue::wait()` 应触发。
 - preempt disabled 后调用睡眠入口应触发，覆盖现有基础路径。
-- 持 IRQ-save `SpinLock` 后调用 `ax_sync::Mutex::lock()` 应触发，覆盖 IRQ/preempt 路径。
-- `lockdep` feature 下持 raw `SpinLock` / `SpinRwLock` 后调用睡眠入口应触发，覆盖 MS-2 的 held non-sleep lock 判定。
+- 持 IRQ-save `RawSpinLock` 后调用 `ax_sync::Mutex::lock()` 应触发，覆盖 IRQ/preempt 路径。
+- `lockdep` feature 下持 raw `RawSpinLock` / `RawSpinRwLock` 后调用睡眠入口应触发，覆盖 MS-2 的 held non-sleep lock 判定。
 - `ax_sync::Mutex::try_lock()` 在原子上下文中不应触发，防止把 non-blocking fast path 误判为 sleepable 操作。
 
 讨论点：
@@ -366,7 +368,7 @@ Starry 用户内存访问和 page fault slow path 目前直接调用 `might_slee
 rg -n "might_sleep|might_fault|might_alloc|cant_sleep|non_block" \
   --glob '*.rs' --glob '!target/**'
 
-rg -n "SpinLock|SpinRwLock|lock_irqsave\(|lock_raw\(" \
+rg -n "RawSpinLock|RawSpinRwLock|lock_irqsave\(|lock_raw\(" \
   os components drivers net memory virtualization --glob '*.rs'
 
 rg -n "access_user_memory|handle_page_fault|vm_read|vm_write|IoDst::write" \

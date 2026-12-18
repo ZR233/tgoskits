@@ -45,14 +45,7 @@ cargo test -p axfs-ng-vfs --features host-test
 - root selector、只读 transient mountpoint、逆序 shutdown；
 - block runtime publication、batching、flush barrier、teardown 和资源 rollback。
 
-常用命令：
-
-```bash
-cargo test -p ax-fs-ng --features host-test,vfs,ext4,fat
-cargo test -p ax-fs-ng --test root_selector --features host-test,vfs,ext4,fat
-```
-
-具体 feature 组合应以 workspace/CI 当前定义为准；若完整组合因外部格式库 host feature 不兼容，应分别运行最小 ext4、FAT 和 VFS 组合，不能直接跳过对应域。
+用 `cargo xtask test --since <base-ref>` 运行受影响的宿主测试。用例配置由 `scripts/test/std_crates.csv` 和 `scripts/axbuild/src/test/std.rs` 提供，包含 `ax-fs-ng` 的启动选择和 `axfs-backends` 的 ext4、VFAT 镜像测试。
 
 ## 2. 系统行为
 
@@ -94,13 +87,18 @@ StarryOS system 分组从用户态调用 Linux syscall，覆盖公共 VFS 无法
 
 | 测试类别 | 代表位置/名称 | 主要契约 |
 | --- | --- | --- |
-| mount namespace | `test-unshare-fs` | clone/unshare 后 topology visibility |
-| sync | `test-syncfs`、`syscall-test-syncfs` | page cache + filesystem flush 和错误传播 |
-| overlay | `syscall-test-overlayfs` | 多层 lookup/copy-up/mount 行为 |
+| namespace | `ltp-syscalls-unshare01`、`ltp-syscalls-unshare02`、`ltp-syscalls-setns02` | 创建命名空间的参数及权限，以及加入 UTS、IPC 命名空间 |
+| sync | `syscall-test-syncfs` | `SYS_sync` 返回 0；`syncfs` 对普通文件、目录和 pipe fd 返回 0，对无效或关闭 fd 返回 `EBADF` |
 | mount/umount | system mount cases | busy、flags、bind/move/lazy detach、mountinfo |
 | path/open | openat2、symlink、chroot/pivot cases | no-follow/beneath/root boundary |
 | file I/O | read/write/truncate/mmap/fsync cases | cache、EOF、MAP_SHARED 一致性 |
 | metadata | stat/xattr/link/rename cases | Linux-visible inode、mode、link count、errno |
+
+`syscall-test-syncfs` 只验证公共 ABI 的返回值和部分 fd 错误，不证明 page cache 或文件系统数据已写入块设备，也不覆盖写回失败的错误传播。LTP `sync01` 可检查块设备写出，但当前 guest 缺少它所需的 `/sys/block`，尚未接入运行集合。
+
+原 `syscall-test-overlayfs` 已部分迁移到 LTP `getxattr01`，仅承接扩展属性读取等行为。
+该程序的多层 lookup、copy-up 和 mount 断言随原程序清理，不再由这项替代提供；
+具体覆盖损失记录在 `scripts/test/ltp-syscalls/migration.csv`。
 
 基础运行入口：
 
@@ -119,9 +117,9 @@ mount、page cache 和 block runtime 都涉及 SMP，相关变更不能只跑单
 块 runtime 的 deterministic mock tests 位于：
 
 ```text
-fs/ax-fs-ng/src/block/runtime/hctx/tests/
-fs/ax-fs-ng/src/block/runtime/lifecycle/tests/
-fs/ax-fs-ng/src/block/runtime/irq.rs tests
+fs/ax-block/src/block/runtime/hctx/tests/
+fs/ax-block/src/block/runtime/lifecycle/tests/
+fs/ax-block/src/block/runtime/irq.rs tests
 ```
 
 应按变更类型选择：

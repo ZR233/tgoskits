@@ -1,21 +1,123 @@
 //! vCPU CPU-interface lifecycle binding.
 
-use ax_sync::SpinLockIrqSaveGuard;
+use core::marker::PhantomData;
 
-use super::{ControllerState, GicV3Controller, state::DeliveryRetirement};
-use crate::{CpuInterfaceState, GicVcpuId, IntId, VgicError, VgicResult, backend_result};
+use super::{
+    CpuInterfacePhase, GicV3Native,
+    state::{LoadPathFailure, RetirementBatch},
+};
+use crate::{
+    CpuInterfaceState, GicVcpuId, HostGicVersion, IntId, InterruptState, ListRegisterBacking,
+    ListRegisterState, PhysicalIrqId, PpiId, VgicError, VgicResult, backend_result,
+};
 
-/// Per-vCPU lifecycle handle returned by [`GicV3Controller::attach_vcpu`].
+/// Proof that one platform entry holds its CPU pin and local IRQ mask.
+pub struct LocalCpuContext<'cpu> {
+    cpu: usize,
+    _scope: PhantomData<&'cpu mut &'cpu ()>,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl<'cpu> LocalCpuContext<'cpu> {
+    /// Creates a scoped capability for the current CPU's interrupt interface.
+    ///
+    /// # Safety
+    ///
+    /// The borrowed scope must exclude migration, local IRQ re-entry, and
+    /// competing CPU-interface access until the context is dropped. `cpu`
+    /// must be the logical ID validated by that scope's CPU pin.
+    pub unsafe fn from_pinned_irq_scope<T: ?Sized>(cpu: usize, _scope: &'cpu T) -> Self {
+        Self {
+            cpu,
+            _scope: PhantomData,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// The host logical CPU owning this scope.
+    pub const fn cpu(&self) -> usize {
+        self.cpu
+    }
+}
+
+/// Device samples and an optional hardware mapping for one guest entry.
+pub struct EntryInputs<'a> {
+    /// Private inputs sampled before entering the guest.
+    pub ppi_levels: &'a [(PpiId, bool)],
+    /// Guest PPI and the already acknowledged host PPI that may back it.
+    pub local_ppi: Option<(PpiId, PpiId)>,
+}
+
+struct LocalMapping {
+    index: usize,
+    software: ListRegisterState,
+    hardware: ListRegisterState,
+}
+
+/// The unique live CPU-interface loan passed to the guest-entry closure.
+pub struct LoadedCpuInterface<'entry> {
+    binding: &'entry VcpuInterruptBinding,
+    mapping: Option<LocalMapping>,
+    committed: bool,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl LoadedCpuInterface<'_> {
+    /// The LR holding the borrowed physical PPI, if any.
+    pub fn mapped_list_register(&self) -> Option<usize> {
+        self.mapping.as_ref().map(|mapping| mapping.index)
+    }
+}
+
+impl Drop for LoadedCpuInterface<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.binding.mark_faulted(true);
+        }
+    }
+}
+
+/// Compatibility surface for hosted backend harnesses. Native entry uses the
+/// scoped transaction so a loaded hardware loan cannot leave the CPU pin.
+#[cfg(any(test, feature = "host-test"))]
+#[doc(hidden)]
+pub struct LoadedLocalPpi<'binding> {
+    binding: &'binding VcpuInterruptBinding,
+    mapping: LocalMapping,
+}
+
+#[cfg(any(test, feature = "host-test"))]
+impl LoadedLocalPpi<'_> {
+    /// Returns the LR index for hosted observations.
+    pub const fn list_register_index(&self) -> usize {
+        self.mapping.index
+    }
+
+    /// Saves the hosted mock interface.
+    pub fn save(self) -> VgicResult {
+        self.save_with_ppi_levels([]).map(|_| ())
+    }
+
+    /// Folds sampled inputs while saving the hosted mock interface.
+    pub fn save_with_ppi_levels<const N: usize>(
+        self,
+        levels: [(PpiId, bool); N],
+    ) -> VgicResult<[InterruptState; N]> {
+        self.binding.save_inner(Some(self.mapping), Some(levels))
+    }
+}
+
+/// Per-vCPU lifecycle handle returned by `attach_vcpu`.
 #[must_use = "dropping the binding detaches the vCPU from its Redistributor"]
-pub struct GicV3VcpuBinding {
-    controller: GicV3Controller,
+pub struct VcpuInterruptBinding {
+    controller: GicV3Native,
     vcpu: GicVcpuId,
 }
 
-impl core::fmt::Debug for GicV3VcpuBinding {
+impl core::fmt::Debug for VcpuInterruptBinding {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
-            .debug_struct("GicV3VcpuBinding")
+            .debug_struct("VcpuInterruptBinding")
             .field("vcpu", &self.vcpu)
             .field(
                 "spi_ownership",
@@ -25,16 +127,22 @@ impl core::fmt::Debug for GicV3VcpuBinding {
     }
 }
 
-impl Drop for GicV3VcpuBinding {
+impl Drop for VcpuInterruptBinding {
     fn drop(&mut self) {
-        let mut state = self.controller_state();
-        state.active_vcpus.remove(&self.vcpu);
-        state.redistributors.remove(&self.vcpu);
+        let vcpus = &self.controller.inner.vcpus;
+        if vcpus
+            .get(self.vcpu)
+            .is_some_and(|state| state.phase != CpuInterfacePhase::Idle)
+        {
+            return;
+        }
+        let retired = vcpus.remove(self.vcpu);
+        drop(retired);
     }
 }
 
-impl GicV3VcpuBinding {
-    pub(super) const fn new(controller: GicV3Controller, vcpu: GicVcpuId) -> Self {
+impl VcpuInterruptBinding {
+    pub(super) fn new(controller: GicV3Native, vcpu: GicVcpuId) -> Self {
         Self { controller, vcpu }
     }
 
@@ -43,65 +151,251 @@ impl GicV3VcpuBinding {
         self.vcpu
     }
 
-    fn controller_state(&self) -> SpinLockIrqSaveGuard<'_, ControllerState> {
-        self.controller.inner.state.lock_irqsave()
+    /// Loads, lends, then harvests the CPU-local interface as one transaction.
+    ///
+    /// The closure publishes its exit samples without releasing the pin. A
+    /// missing sample still harvests and retires the hardware interface.
+    pub fn with_loaded_interface<R, const N: usize>(
+        &self,
+        _cpu: &LocalCpuContext<'_>,
+        inputs: EntryInputs<'_>,
+        run: impl FnOnce(&mut LoadedCpuInterface<'_>) -> (R, Option<[(PpiId, bool); N]>),
+    ) -> VgicResult<(R, [InterruptState; N])> {
+        let mapping = self.load_inner(inputs.local_ppi, inputs.ppi_levels)?;
+        let mut loaded = LoadedCpuInterface {
+            binding: self,
+            mapping,
+            committed: false,
+            _not_send: PhantomData,
+        };
+        let (result, levels) = run(&mut loaded);
+        let observation = self.save_inner(loaded.mapping.take(), levels);
+        loaded.committed = true;
+        Ok((result, observation?))
     }
 
-    /// Restores ICH state and refills empty LRs.
+    #[cfg(any(test, feature = "host-test"))]
+    #[doc(hidden)]
     pub fn load(&self) -> VgicResult {
-        let state = {
-            let mut controller = self.controller_state();
-            controller.redistributor(self.vcpu, "load CPU interface")?;
-            if !controller.active_vcpus.insert(self.vcpu) {
-                return Err(VgicError::ResourceConflict {
-                    resource: "vCPU interrupt binding",
-                    detail: alloc::format!("vCPU {} is already loaded", self.vcpu.raw()),
-                });
-            }
-            match controller.refill_cpu_interface(self.vcpu) {
-                Ok(state) => state,
-                Err(error) => {
-                    let rollback = controller.rollback_cpu_interface_load(self.vcpu);
-                    controller.active_vcpus.remove(&self.vcpu);
-                    rollback?;
-                    return Err(error);
-                }
-            }
-        };
+        self.load_with_ppi_levels(&[])
+    }
+
+    #[cfg(any(test, feature = "host-test"))]
+    #[doc(hidden)]
+    pub fn load_with_ppi_levels(&self, levels: &[(PpiId, bool)]) -> VgicResult {
+        self.load_inner(None, levels).map(drop)
+    }
+
+    #[cfg(any(test, feature = "host-test"))]
+    #[doc(hidden)]
+    pub fn load_with_local_ppi(
+        &self,
+        mapping: (PpiId, PpiId),
+        levels: &[(PpiId, bool)],
+    ) -> VgicResult<Option<LoadedLocalPpi<'_>>> {
+        Ok(self
+            .load_inner(Some(mapping), levels)?
+            .map(|mapping| LoadedLocalPpi {
+                binding: self,
+                mapping,
+            }))
+    }
+
+    fn mark_faulted(&self, bank_live: bool) {
+        if let Ok(mut state) = self
+            .controller
+            .local_state(self.vcpu, "fault CPU interface")
+        {
+            state.phase = CpuInterfacePhase::Faulted;
+            state.fault_bank_live = bank_live;
+        }
+    }
+
+    /// Verifies that the current hardware bank has been released.
+    pub fn check_unloaded(&self) -> VgicResult {
+        let state = self
+            .controller
+            .local_state(self.vcpu, "release CPU interface bank")?;
+        if state.phase == CpuInterfacePhase::Loaded || state.fault_bank_live {
+            return Err(VgicError::NativeState {
+                operation: "release CPU interface bank",
+                vcpu: Some(self.vcpu.raw()),
+                intid: None,
+                reason: "the hardware bank must still be retired on its CPU",
+                kind: crate::StateErrorKind::InvalidState,
+                detail: crate::NativeStateDetail::None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks that no failed guest transaction retains interrupt ownership.
+    pub fn check_retired(&self) -> VgicResult {
+        let state = self
+            .controller
+            .local_state(self.vcpu, "retire CPU interface")?;
+        if state.phase != CpuInterfacePhase::Idle {
+            return Err(VgicError::NativeState {
+                operation: "retire CPU interface",
+                vcpu: Some(self.vcpu.raw()),
+                intid: None,
+                reason: "the interface has an outstanding or faulted transaction",
+                kind: crate::StateErrorKind::InvalidState,
+                detail: crate::NativeStateDetail::None,
+            });
+        }
+        Ok(())
+    }
+
+    fn load_inner(
+        &self,
+        ppi: Option<(PpiId, PpiId)>,
+        levels: &[(PpiId, bool)],
+    ) -> VgicResult<Option<LocalMapping>> {
+        if let Some((guest, _)) = ppi
+            && self.controller.inner.backend.capabilities().host_version() != HostGicVersion::V3
+        {
+            return Err(VgicError::NativeState {
+                operation: "load local physical PPI",
+                vcpu: Some(self.vcpu.raw()),
+                intid: Some(IntId::Ppi(guest)),
+                reason: "local PPI mapping requires GICv3",
+                kind: crate::StateErrorKind::InvalidState,
+                detail: crate::NativeStateDetail::None,
+            });
+        }
+        let load_outcome = self
+            .controller
+            .delivery(self.vcpu, "load CPU interface")
+            .and_then(|mut delivery| delivery.load(levels));
+        let mut state = load_outcome.map_err(LoadPathFailure::into_vgic_error)?;
+        let mapped = ppi.and_then(|(guest, host)| map_local_ppi(&mut state, guest, host));
         if let Err(error) = backend_result(
             self.controller
                 .inner
                 .backend
                 .load_cpu_interface(self.vcpu, &state),
         ) {
-            let mut controller = self.controller_state();
-            let rollback = controller.rollback_cpu_interface_load(self.vcpu);
-            controller.active_vcpus.remove(&self.vcpu);
-            rollback?;
+            let rollback =
+                backend_result(self.controller.inner.backend.reset_cpu_interface(self.vcpu))
+                    .and_then(|()| {
+                        self.controller
+                            .delivery(self.vcpu, "restore failed CPU interface load")
+                            .and_then(|mut delivery| {
+                                delivery.rollback_load()?;
+                                delivery.state.phase = CpuInterfacePhase::Idle;
+                                Ok(())
+                            })
+                            .map_err(LoadPathFailure::into_vgic_error)
+                    });
+            if let Err(rollback) = rollback {
+                self.mark_faulted(true);
+                return Err(rollback);
+            }
             return Err(error);
         }
-        Ok(())
+        Ok(mapped)
     }
 
-    /// Saves ICH state after guest execution.
+    #[cfg(any(test, feature = "host-test"))]
+    #[doc(hidden)]
     pub fn save(&self) -> VgicResult {
-        let mut saved = self.cpu_interface_snapshot()?;
+        self.save_with_ppi_levels([]).map(|_| ())
+    }
+
+    #[cfg(any(test, feature = "host-test"))]
+    #[doc(hidden)]
+    pub fn save_with_ppi_levels<const N: usize>(
+        &self,
+        levels: [(PpiId, bool); N],
+    ) -> VgicResult<[InterruptState; N]> {
+        self.save_inner(None, Some(levels))
+    }
+
+    fn save_inner<const N: usize>(
+        &self,
+        mapping: Option<LocalMapping>,
+        levels: Option<[(PpiId, bool); N]>,
+    ) -> VgicResult<[InterruptState; N]> {
+        let mut saved = self
+            .controller
+            .delivery(self.vcpu, "save CPU interface")
+            .and_then(|delivery| {
+                if delivery.state.phase == CpuInterfacePhase::Loaded {
+                    Ok(delivery.state.cpu_interface().clone())
+                } else {
+                    Err(LoadPathFailure::NativeState {
+                        vcpu: self.vcpu.raw(),
+                        intid: None,
+                        operation: "save CPU interface",
+                        reason: "the CPU interface has no live entry",
+                    })
+                }
+            })
+            .map_err(LoadPathFailure::into_vgic_error)?;
+        if let Some(mapping) = &mapping {
+            saved.list_registers_mut()[mapping.index] = Some(mapping.hardware);
+        }
         let save_result = backend_result(
             self.controller
                 .inner
                 .backend
                 .save_cpu_interface(self.vcpu, &mut saved),
         );
-        let merge_result = match save_result {
-            Ok(()) => self
-                .merge_saved_state(saved, false)
-                .and_then(|retirements| self.apply_retirements(retirements)),
-            Err(error) => Err(error),
+        if let Err(error) = save_result {
+            let reset =
+                backend_result(self.controller.inner.backend.reset_cpu_interface(self.vcpu));
+            self.mark_faulted(reset.is_err());
+            reset?;
+            return Err(error);
+        }
+        if let Some(mapping) = mapping
+            && let Some(live) = &mut saved.list_registers_mut()[mapping.index]
+        {
+            let state = live.state();
+            *live = mapping.software;
+            live.set_state(state);
+        }
+        // The batch lives on the stack, so the merge below never reaches the
+        // allocator while raw state is locked.
+        let mut retirements = RetirementBatch::new();
+        let (fold, retiring) = {
+            let mut delivery = self
+                .controller
+                .delivery(self.vcpu, "fold CPU interface")
+                .map_err(LoadPathFailure::into_vgic_error)?;
+            let fold = delivery.fold(saved, levels, &mut retirements);
+            let retiring = !retirements.is_empty();
+            delivery.state.phase = if fold.is_err() {
+                CpuInterfacePhase::Faulted
+            } else if retiring {
+                CpuInterfacePhase::Retiring
+            } else {
+                CpuInterfacePhase::Idle
+            };
+            (fold, retiring)
         };
-        self.controller_state().active_vcpus.remove(&self.vcpu);
-        merge_result
+        let completion = self.apply_retirements(&mut retirements);
+        if let Err(error) = completion {
+            let mut delivery = self
+                .controller
+                .delivery(self.vcpu, "retain failed retirements")
+                .map_err(LoadPathFailure::into_vgic_error)?;
+            delivery.state.fault_retirements = Some(retirements);
+            delivery.state.phase = CpuInterfacePhase::Faulted;
+            return Err(error);
+        }
+        let (samples, observation) = fold.map_err(LoadPathFailure::into_vgic_error)?;
+        if retiring {
+            self.controller
+                .local_state(self.vcpu, "close CPU interface retirement")?
+                .phase = CpuInterfacePhase::Idle;
+        }
+        samples.map_err(LoadPathFailure::into_vgic_error)?;
+        Ok(observation)
     }
 
+    #[cfg(any(test, feature = "host-test"))]
     /// Harvests completed LRs, refills software pending work, and reloads ICH state.
     pub fn synchronize(&self) -> VgicResult {
         let mut saved = self.cpu_interface_snapshot()?;
@@ -111,37 +405,48 @@ impl GicV3VcpuBinding {
                 .backend
                 .save_cpu_interface(self.vcpu, &mut saved),
         )?;
-        let retirements = self.merge_saved_state(saved, true)?;
-        let state = self.cpu_interface_snapshot()?;
+        let mut retirements = RetirementBatch::new();
+        self.controller
+            .delivery(self.vcpu, "synchronize CPU interface")
+            .and_then(|mut delivery| delivery.merge(saved, &mut retirements))
+            .map_err(LoadPathFailure::into_vgic_error)?;
+        self.apply_retirements(&mut retirements)?;
+        let state = self
+            .controller
+            .delivery(self.vcpu, "refill CPU interface")
+            .and_then(|mut delivery| delivery.refill())
+            .map_err(LoadPathFailure::into_vgic_error)?;
         backend_result(
             self.controller
                 .inner
                 .backend
                 .load_cpu_interface(self.vcpu, &state),
         )?;
-        self.apply_retirements(retirements)
+        Ok(())
     }
 
+    #[cfg(any(test, feature = "host-test"))]
     /// Applies one trapped guest deactivation to this vCPU's interrupt state.
     ///
     /// This operation is separate from interrupt injection: it consumes an
     /// architectural CPU-interface action and preserves whether the active
     /// delivery is software-owned or backed by an assigned physical IRQ.
     pub fn deactivate(&self, intid: IntId) -> VgicResult {
-        let mut saved = {
-            let controller = self.controller_state();
-            if !controller.active_vcpus.contains(&self.vcpu) {
-                return Err(VgicError::InvalidStateTransition {
-                    intid,
-                    operation: "deactivate virtual interrupt",
-                    detail: alloc::format!("vCPU {} is not loaded", self.vcpu.raw()),
-                });
-            }
-            controller
-                .redistributor(self.vcpu, "deactivate virtual interrupt")?
-                .cpu_interface()
-                .clone()
-        };
+        let saved = self
+            .controller
+            .delivery(self.vcpu, "deactivate virtual interrupt")
+            .and_then(|delivery| {
+                if delivery.state.phase == CpuInterfacePhase::Loaded {
+                    Ok(delivery.state.cpu_interface().clone())
+                } else {
+                    Err(LoadPathFailure::CpuInterfaceNotLoaded {
+                        vcpu: self.vcpu,
+                        intid,
+                        operation: "deactivate virtual interrupt",
+                    })
+                }
+            });
+        let mut saved = saved.map_err(LoadPathFailure::into_vgic_error)?;
 
         // TDIR can exit immediately after hardware changes an LR from Pending
         // to Active. Harvest ICH state here so this architectural operation
@@ -152,44 +457,41 @@ impl GicV3VcpuBinding {
                 .backend
                 .save_cpu_interface(self.vcpu, &mut saved),
         )?;
-
-        let (retirements, state) = {
-            let mut controller = self.controller_state();
-            let mut retirements = controller.merge_cpu_interface(self.vcpu, saved, false)?;
-            if let Some(retirement) = controller.deactivate_interrupt(self.vcpu, intid)? {
-                retirements.push(retirement);
-            }
-            let state = controller.refill_cpu_interface(self.vcpu)?;
-            (retirements, state)
-        };
+        let mut retirements = RetirementBatch::new();
+        let result = self
+            .controller
+            .delivery(self.vcpu, "deactivate virtual interrupt")
+            .and_then(|mut delivery| {
+                delivery.merge(saved, &mut retirements)?;
+                if let Some(retired) = delivery.deactivate(intid)? {
+                    retirements.push(retired);
+                }
+                Ok(())
+            });
+        result.map_err(LoadPathFailure::into_vgic_error)?;
+        self.apply_retirements(&mut retirements)?;
+        let state = self
+            .controller
+            .delivery(self.vcpu, "refill CPU interface")
+            .and_then(|mut delivery| delivery.refill())
+            .map_err(LoadPathFailure::into_vgic_error)?;
         backend_result(
             self.controller
                 .inner
                 .backend
                 .load_cpu_interface(self.vcpu, &state),
         )?;
-        self.apply_retirements(retirements)
+        Ok(())
     }
 
     /// Applies a trapped DIR after the run loop has already saved ICH state.
     pub fn deactivate_saved(&self, intid: IntId) -> VgicResult {
-        let retirements = {
-            let mut controller = self.controller_state();
-            if controller.active_vcpus.contains(&self.vcpu) {
-                return Err(VgicError::InvalidStateTransition {
-                    intid,
-                    operation: "deactivate saved virtual interrupt",
-                    detail: alloc::format!("vCPU {} is still loaded", self.vcpu.raw()),
-                });
-            }
-            let mut retirements = alloc::vec::Vec::new();
-            if let Some(retirement) = controller.deactivate_interrupt(self.vcpu, intid)? {
-                retirements.push(retirement);
-            }
-            controller.refill_cpu_interface(self.vcpu)?;
-            retirements
-        };
-        self.apply_retirements(retirements)
+        self.controller.retire_saved_interrupt(
+            self.vcpu,
+            intid,
+            "deactivate saved virtual interrupt",
+            |delivery| delivery.deactivate(intid),
+        )
     }
 
     /// Sends a trapped ICC_SGI1R_EL1 request from this vCPU.
@@ -200,16 +502,16 @@ impl GicV3VcpuBinding {
     /// Reads the common guest ICC control register from saved state.
     pub fn read_icc_control(&self) -> VgicResult<u64> {
         Ok(self
-            .controller_state()
-            .redistributor(self.vcpu, "read ICC_CTLR_EL1")?
+            .controller
+            .local_state(self.vcpu, "read ICC_CTLR_EL1")?
             .cpu_interface()
             .icc_control())
     }
 
     /// Writes the common guest ICC control register in saved state.
     pub fn write_icc_control(&self, value: u64) -> VgicResult {
-        self.controller_state()
-            .redistributor_mut(self.vcpu, "write ICC_CTLR_EL1")?
+        self.controller
+            .local_state(self.vcpu, "write ICC_CTLR_EL1")?
             .cpu_interface_mut()
             .set_icc_control(value);
         Ok(())
@@ -218,8 +520,8 @@ impl GicV3VcpuBinding {
     /// Reads the guest virtual priority mask from saved state.
     pub fn read_icc_priority_mask(&self) -> VgicResult<u64> {
         Ok(u64::from(
-            self.controller_state()
-                .redistributor(self.vcpu, "read ICC_PMR_EL1")?
+            self.controller
+                .local_state(self.vcpu, "read ICC_PMR_EL1")?
                 .cpu_interface()
                 .icc_priority_mask(),
         ))
@@ -227,8 +529,8 @@ impl GicV3VcpuBinding {
 
     /// Writes the guest virtual priority mask in saved state.
     pub fn write_icc_priority_mask(&self, value: u64) -> VgicResult {
-        self.controller_state()
-            .redistributor_mut(self.vcpu, "write ICC_PMR_EL1")?
+        self.controller
+            .local_state(self.vcpu, "write ICC_PMR_EL1")?
             .cpu_interface_mut()
             .set_icc_priority_mask(value as u8);
         Ok(())
@@ -237,8 +539,8 @@ impl GicV3VcpuBinding {
     /// Reads the virtual running priority from saved LR state.
     pub fn read_icc_running_priority(&self) -> VgicResult<u64> {
         Ok(u64::from(
-            self.controller_state()
-                .redistributor(self.vcpu, "read ICC_RPR_EL1")?
+            self.controller
+                .local_state(self.vcpu, "read ICC_RPR_EL1")?
                 .cpu_interface()
                 .icc_running_priority()
                 .raw(),
@@ -248,8 +550,8 @@ impl GicV3VcpuBinding {
     /// Returns a snapshot useful to checked architecture adapters and tests.
     pub fn cpu_interface_snapshot(&self) -> VgicResult<CpuInterfaceState> {
         Ok(self
-            .controller_state()
-            .redistributor(self.vcpu, "snapshot CPU interface")?
+            .controller
+            .local_state(self.vcpu, "snapshot CPU interface")?
             .cpu_interface()
             .clone())
     }
@@ -259,87 +561,63 @@ impl GicV3VcpuBinding {
         self.controller.has_pending_interrupt(self.vcpu)
     }
 
-    fn merge_saved_state(
-        &self,
-        saved: CpuInterfaceState,
-        refill: bool,
-    ) -> VgicResult<alloc::vec::Vec<DeliveryRetirement>> {
-        self.controller_state()
-            .merge_cpu_interface(self.vcpu, saved, refill)
+    /// Runs the backend callbacks of one reserved retirement batch.
+    ///
+    /// Called only after every canonical raw guard is released, so device
+    /// callbacks and wakes never execute under raw state.
+    /// Checks guest interrupt signalling before a trapped WFI may sleep.
+    pub fn wfi_wakeup_pending(&self) -> VgicResult<bool> {
+        let state = self
+            .controller
+            .local_state(self.vcpu, "check WFI interrupt wakeup")?;
+        let interface = state.cpu_interface();
+        let (enabled, mask) = match self.controller.inner.backend.capabilities().host_version() {
+            HostGicVersion::V2 => (
+                interface.v2_enabled() && self.controller.inner.distributor.enabled(),
+                interface.v2_priority_mask(),
+            ),
+            HostGicVersion::V3 => (
+                interface.guest_group_enabled(),
+                crate::Priority::new(interface.icc_priority_mask()),
+            ),
+        };
+        Ok(enabled && state.highest_pending(mask).is_some())
     }
 
-    fn apply_retirements(
-        &self,
-        retirements: impl IntoIterator<Item = DeliveryRetirement>,
-    ) -> VgicResult {
-        let mut first_error = None;
-        for retirement in retirements {
-            let result = match retirement {
-                DeliveryRetirement::Emulated { intid } => backend_result(
-                    self.controller
-                        .inner
-                        .backend
-                        .retire_emulated_interrupt(self.vcpu, intid),
-                ),
-                DeliveryRetirement::Physical { binding } => {
-                    self.controller.complete_physical_spi(self.vcpu, binding)
-                }
-            };
-            if let Err(error) = result
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+    fn apply_retirements(&self, retirements: &mut RetirementBatch) -> VgicResult {
+        retirements.complete(|retirement| self.controller.apply_retirement(self.vcpu, retirement))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::sync::Arc;
-
-    use super::*;
-    use crate::{
-        GicAffinity, GicV3Config, GicV3MmioRegion, GicV3SpiOwnership, SoftwareGicV3Backend,
-    };
-
-    struct NoopWake;
-
-    impl crate::GicV3VcpuWake for NoopWake {
-        fn wake(&self) -> VgicResult {
-            Ok(())
+fn map_local_ppi(state: &mut CpuInterfaceState, guest: PpiId, host: PpiId) -> Option<LocalMapping> {
+    // Split deactivation requires the trapped DIR path. Keep it software
+    // backed, as well as pending work already folded into an active LR.
+    if state.icc_control() != 0 {
+        return None;
+    }
+    for (index, slot) in state.list_registers_mut().iter_mut().enumerate() {
+        let Some(software) = *slot else {
+            continue;
+        };
+        if software.intid() != IntId::Ppi(guest)
+            || software.backing() != ListRegisterBacking::Software
+            || !software.maintenance_on_eoi()
+            || software.state() != InterruptState::Pending
+        {
+            continue;
         }
+        let hardware = ListRegisterState::new_physical(
+            software.intid(),
+            software.priority(),
+            software.state(),
+            PhysicalIrqId::new(u64::from(host.raw())),
+        );
+        *slot = Some(hardware);
+        return Some(LocalMapping {
+            index,
+            software,
+            hardware,
+        });
     }
-
-    #[test]
-    fn controller_state_access_requires_irq_save_guard() {
-        let config = GicV3Config::new(
-            GicV3SpiOwnership::AllGuestOwned,
-            GicV3MmioRegion::new(0x0800_0000, 0x1_0000).unwrap(),
-            GicV3MmioRegion::new(0x080a_0000, 0x2_0000).unwrap(),
-            0x2_0000,
-            1,
-        )
-        .unwrap();
-        let controller = GicV3Controller::new(config, Arc::new(SoftwareGicV3Backend)).unwrap();
-        let binding = controller
-            .attach_vcpu(
-                GicVcpuId::new(0),
-                GicAffinity::new(0, 0, 0, 0),
-                Arc::new(NoopWake),
-            )
-            .unwrap();
-
-        let guard = binding.controller_state();
-        let irq_state = ax_sync::irq_save_and_disable();
-        // SAFETY: `irq_state` is restored exactly once on the same test thread.
-        unsafe { ax_sync::irq_restore(irq_state) };
-        drop(guard);
-
-        assert_eq!(irq_state, 0, "controller state access left IRQs enabled");
-    }
+    None
 }

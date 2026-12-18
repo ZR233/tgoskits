@@ -2,11 +2,7 @@
 
 use core::ptr::NonNull;
 
-use sdmmc_protocol::{
-    CommandProgress, DataDirection,
-    cmd::{cmd7, cmd17},
-    sdio::host::SdMmcIrqHandle,
-};
+use sdmmc_host::legacy::{CommandProgress, DataDirection, irq_capabilities::SdMmcIrqHandle};
 
 use super::*;
 
@@ -69,6 +65,9 @@ fn issued_command_keeps_irq_generation_active_for_completion_cache() {
     .unwrap();
     assert_ne!(host.irq.state.generation(), 0);
 
+    // Plain memory does not implement W1C; model the error status cleared by
+    // command submission before delivering an error-free completion.
+    host.write_u16(REG_ERROR_INT_STATUS, 0);
     host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CMD_COMPLETE);
     let mut irq = host.irq_endpoint();
     assert_eq!(irq.handle_irq(), crate::Event::CommandComplete);
@@ -129,6 +128,9 @@ fn r1b_command_completes_when_dat0_is_already_released_at_command_irq() {
 
     host.submit_command(&cmd7(1)).unwrap();
     host.write_u32(REG_PRESENT_STATE, PRESENT_DAT0_LINE_SIGNAL_LEVEL);
+    // Plain memory does not implement W1C; model the error status cleared by
+    // command submission before delivering an error-free completion.
+    host.write_u16(REG_ERROR_INT_STATUS, 0);
     host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CMD_COMPLETE);
     let mut irq = host.irq_endpoint();
     assert_eq!(irq.handle_irq(), crate::Event::CommandComplete);
@@ -148,6 +150,9 @@ fn r1b_busy_release_is_register_progress_after_command_irq() {
     host.enable_completion_irq();
 
     host.submit_command(&cmd7(1)).unwrap();
+    // Plain memory does not implement W1C; model the error status cleared by
+    // command submission before delivering an error-free completion.
+    host.write_u16(REG_ERROR_INT_STATUS, 0);
     host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CMD_COMPLETE);
     let mut irq = host.irq_endpoint();
     assert_eq!(irq.handle_irq(), crate::Event::CommandComplete);
@@ -157,7 +162,7 @@ fn r1b_busy_release_is_register_progress_after_command_irq() {
     ));
     assert_eq!(
         host.progress_wait_kind(),
-        sdmmc_protocol::sdio::HostProgressWait::Register {
+        sdmmc_host::HostProgressWait::Register {
             retry_after: crate::SDHCI_REGISTER_RETRY_DELAY,
         }
     );
@@ -185,4 +190,11 @@ fn irq_cache_drops_events_from_previous_generation() {
         .cache_if_current(old_generation, NORMAL_INT_CMD_COMPLETE, 0);
 
     assert_eq!(host.irq.state.pending_normal(), 0);
+}
+
+fn cmd7(rca: u16) -> sdmmc_host::Command {
+    sdmmc_host::Command::new(7, u32::from(rca) << 16, sdmmc_host::ResponseType::R1b)
+}
+fn cmd17(address: u32) -> sdmmc_host::Command {
+    sdmmc_host::Command::new(17, address, sdmmc_host::ResponseType::R1)
 }
