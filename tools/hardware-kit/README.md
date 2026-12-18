@@ -38,10 +38,10 @@ Linux 或 macOS 的浏览器主机可以运行下面的脚本。脚本会建立�
 tools/hardware-kit/studio-ssh dev-box /home/user/tgoskits [LOCAL_PORT]
 ```
 
-Windows 浏览器主机不需要下载仓库文件。直接复制下面的一条 PowerShell 命令即可建立转发、打开浏览器并自动完成配对。把 `dev-box` 和 checkout 路径替换成实际值。
+Windows 浏览器主机不需要下载仓库文件。若已经有仓库文件，也可以运行脚本。目标主机必须同时满足三个条件，它是工作区所在 Linux 主机，SSH 用户可以运行 `cargo xtask studio`，checkout 路径在该主机上存在。板卡 server 不能代替 Studio 主机。
 
 ```powershell
-$h='dev-box';$c='/home/user/tgoskits';$p=55900;$j=(ssh -T -o BatchMode=yes $h "cd '$c' && cargo xtask studio --browser 127.0.0.1:$p --json"|ConvertFrom-Json);$s=Start-Process ssh -ArgumentList @('-N','-o','ExitOnForwardFailure=yes','-L',"127.0.0.1:$p`:127.0.0.1:$($j.port)",$h) -PassThru;Start-Sleep -Milliseconds 800;Start-Process "http://localhost:$p/#pair=$($j.ticket)";Wait-Process $s.Id
+$h='10.3.10.9';$u='zhourui';$c='/home/zhourui/.codex/worktrees/7cb8/tgoskits-dev';$p=50996;& .\tools\hardware-kit\studio-ssh.ps1 -HostName $h -UserName $u -Checkout $c -LocalPort $p
 ```
 
 配对令牌只允许使用一次，短时间内有效。页面完成配对后会从地址栏移除令牌。关闭 PowerShell 或按脚本输出的命令停止转发即可结束本次会话。
