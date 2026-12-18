@@ -32,21 +32,21 @@ cargo xtask hardware export --format zip --output studio.zip
 
 ### 直接打开远程 Studio
 
-Linux 或 macOS 的浏览器主机可以运行下面的脚本。脚本会建立回环 SSH 转发，并输出带一次性配对令牌的链接。复制链接到同一台浏览器主机即可直接进入 Studio。
+Linux 或 macOS 的浏览器主机可以直接复制下面的一条命令。它会探测远端能力、启动 Studio、建立回环 SSH 转发并输出可点击链接，不需要本地仓库文件。
 
 ```sh
-tools/hardware-kit/studio-ssh dev-box /home/user/tgoskits [LOCAL_PORT]
+h=10.3.10.9;u=zhourui;c=/home/zhourui/.codex/worktrees/7cb8/tgoskits-dev;p=50996;t=$u@$h;j=$(ssh -T -o BatchMode=yes "$t" "export PATH=\$HOME/.cargo/bin:\$PATH; command -v cargo >/dev/null || { echo cargo_missing >&2; exit 41; }; test -d '$c' || { echo checkout_missing >&2; exit 42; }; cd '$c' && cargo xtask studio --json") || { echo "Studio 主机探测失败，请检查 SSH 用户、主机和 checkout 路径" >&2; exit 1; }; r=$(printf '%s' "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)["port"])'); k=$(printf '%s' "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)["ticket"])'); ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -fNT -L 127.0.0.1:$p:127.0.0.1:$r "$t" || { echo "SSH 转发失败" >&2; exit 1; }; echo "http://localhost:$p/#pair=$k"
 ```
 
-Windows 浏览器主机不需要下载仓库文件。若已经有仓库文件，也可以运行脚本。目标主机必须同时满足三个条件，它是工作区所在 Linux 主机，SSH 用户可以运行 `cargo xtask studio`，checkout 路径在该主机上存在。板卡 server 不能代替 Studio 主机。
+Windows 浏览器主机也不需要下载仓库文件。直接复制下面的一条 PowerShell 命令即可完成探测、启动、转发和打开浏览器。目标主机必须是真正运行 Studio 的 Linux 主机，板卡 server 不能代替 Studio 主机。
 
 ```powershell
-$h='10.3.10.9';$u='zhourui';$c='/home/zhourui/.codex/worktrees/7cb8/tgoskits-dev';$p=50996;& .\tools\hardware-kit\studio-ssh.ps1 -HostName $h -UserName $u -Checkout $c -LocalPort $p
+$h='10.3.10.9';$u='zhourui';$c='/home/zhourui/.codex/worktrees/7cb8/tgoskits-dev';$p=50996;$t="$u@$h";try{$j=ssh -T -o BatchMode=yes $t "export PATH=\`$HOME/.cargo/bin:\`$PATH;command -v cargo>/dev/null||{echo cargo_missing>&2;exit 41;};test -d '$c'||{echo checkout_missing>&2;exit 42;};cd '$c'&&cargo xtask studio --json"|ConvertFrom-Json;if(!$j.port -or !$j.ticket){throw '远端 Studio 返回无效'};$s=Start-Process ssh -ArgumentList @('-N','-o','ExitOnForwardFailure=yes','-o','ServerAliveInterval=30','-L',"127.0.0.1:$p`:127.0.0.1:$($j.port)",$t)-PassThru;Start-Sleep -Milliseconds 800;if($s.HasExited){throw 'SSH 转发失败'};Start-Process "http://localhost:$p/#pair=$($j.ticket)";Write-Host "Studio 已打开，关闭此窗口结束转发";Wait-Process $s.Id}catch{Write-Error "Studio 连接失败。请确认主机、用户名、checkout 路径和 cargo xtask studio。$($_.Exception.Message)"}
 ```
 
 配对令牌只允许使用一次，短时间内有效。页面完成配对后会从地址栏移除令牌。关闭 PowerShell 或按脚本输出的命令停止转发即可结束本次会话。
 
-仓库中的 `studio-ssh.ps1` 适合已经检出 TGOSKits 的 Windows 用户。远程协作时优先使用上面的可复制命令。
+仓库中的 `studio-ssh.ps1` 适合已经检出 TGOSKits 的 Windows 用户。远程用户优先使用上面的单行命令。
 
 实体板运行可以在单次实验命令中传入 `--server SERVER` 和可选的 `--board-type BOARD_TYPE`。查询板型使用 `cargo xtask experiment boards --server SERVER`。不传 server 时才沿用项目已有配置。不要把凭据放入命令行。
 
